@@ -996,80 +996,118 @@ async function main() {
     });
 
     await test('main.js deadline guard & fast uri-guard protect 2s turn budget', async () => {
+      const ghostJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
+      const statusbarContrib = ghostJson.mcpApps?.host?.contributions?.find((c) => c.id === 'statusbar-ov');
+      assert.ok(statusbarContrib, 'statusbar-ov contribution missing in ghost.json');
+      assert.equal(statusbarContrib.position, 'statusbar');
+      assert.equal(statusbarContrib.title, 'OV ⚪');
+      assert.equal(statusbarContrib.fontSize, 12);
+
       const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
-      const sent = [];
-      const dbBatches = [];
-      const dbMigrations = [];
-      const rpcCalls = [];
-      const badgeTitles = [];
-      const confirmPrompts = [];
-      let confirmReply = { ok: true, confirmed: false };
-      let hostHandler = null;
-      let hostSettings = { endpoint: mock.baseUrl };
-      const sandbox = {
-        BroadcastChannel: undefined,
-        fetch: async () => ({ ok: true, json: async () => hostSettings }),
-        cindy: {
-          ping: async () => ({}),
-          confirm: async (req) => {
-            confirmPrompts.push(req);
-            return confirmReply;
-          },
-          library: async (req) => {
-            if (req.op === 'open') return { ok: true, state: 'ready' };
-            if (req.op === 'db.open') return { ok: true };
-            if (req.op === 'db.userVersion') return { ok: true, userVersion: 1 };
-            if (req.op === 'db.migrate') {
-              dbMigrations.push(req);
-              return { ok: true };
-            }
-            if (req.op === 'db.exec') return { ok: true, rows: [] };
-            if (req.op === 'db.batch') {
-              dbBatches.push(req.statements || []);
-              return { ok: true };
-            }
-            return { ok: false };
-          },
-          ui: {
-            updateContribution: (id, build, target) => {
-              if (typeof build === 'function') badgeTitles.push({ id, ...build(), target });
+      const footerStore = new Map();
+      function createMainHarness({ execDelayMs = 0 } = {}) {
+        const sent = [];
+        const dbBatches = [];
+        const dbMigrations = [];
+        const rpcCalls = [];
+        const badgeTitles = [];
+        const confirmPrompts = [];
+        const harness = {
+          sent,
+          dbBatches,
+          dbMigrations,
+          rpcCalls,
+          badgeTitles,
+          confirmPrompts,
+          confirmReply: { ok: true, confirmed: false },
+          hostHandler: null,
+          hostSettings: { endpoint: mock.baseUrl },
+        };
+        const sandbox = {
+          BroadcastChannel: undefined,
+          fetch: async () => ({ ok: true, json: async () => harness.hostSettings }),
+          cindy: {
+            ping: async () => ({}),
+            confirm: async (req) => {
+              confirmPrompts.push(req);
+              return harness.confirmReply;
             },
-          },
-          node: {
-            request: async ({ method, params }) => {
-              rpcCalls.push({ method, params });
-              if (method === 'ov/recall-context') {
-                // Simulate hung worker beyond 2s deadline
-                await new Promise((r) => setTimeout(r, 2500));
-                return { ok: true, result: { action: 'context', blocks: [{ id: 'late', text: 'late' }] } };
+            library: async (req) => {
+              if (req.op === 'open') return { ok: true, state: 'ready' };
+              if (req.op === 'db.open') return { ok: true };
+              if (req.op === 'db.userVersion') return { ok: true, userVersion: 1 };
+              if (req.op === 'db.migrate') {
+                dbMigrations.push(req);
+                return { ok: true };
               }
-              if (method === 'ov/tool') {
-                return { ok: true, result: { content: [{ type: 'text', text: 'ok' }] } };
+              if (req.op === 'db.exec') {
+                if (execDelayMs > 0) await new Promise((r) => setTimeout(r, execDelayMs));
+                if (String(req.sql || '').includes('FROM ov_turn_footers')) {
+                  return {
+                    ok: true,
+                    rows: Array.from(footerStore.values()).sort((a, b) => b.updated_at - a.updated_at),
+                  };
+                }
+                return { ok: true, rows: [] };
               }
-              return { ok: true, result: { ok: true, config: {}, latencyMs: 5 } };
+              if (req.op === 'db.batch') {
+                const stmts = req.statements || [];
+                dbBatches.push(stmts);
+                for (const st of stmts) {
+                  if (String(st.sql || '').includes('INSERT OR REPLACE INTO ov_turn_footers') && Array.isArray(st.params)) {
+                    const [footer_key, session_id, client_id, title, updated_at] = st.params;
+                    footerStore.set(footer_key, { footer_key, session_id, client_id, title, updated_at });
+                  }
+                }
+                return { ok: true };
+              }
+              return { ok: false };
             },
+            ui: {
+              updateContribution: (id, build, target) => {
+                if (typeof build === 'function') badgeTitles.push({ id, ...build(), target });
+              },
+            },
+            node: {
+              request: async ({ method, params }) => {
+                rpcCalls.push({ method, params });
+                if (method === 'ov/recall-context') {
+                  // Simulate hung worker beyond 2s deadline
+                  await new Promise((r) => setTimeout(r, 2500));
+                  return { ok: true, result: { action: 'context', blocks: [{ id: 'late', text: 'late' }] } };
+                }
+                if (method === 'ov/tool' || method === 'ov/ui-action') {
+                  return { ok: true, result: { content: [{ type: 'text', text: 'ok' }] } };
+                }
+                return { ok: true, result: { ok: true, config: {}, latencyMs: 5 } };
+              },
+            },
+            send: async (msg) => { sent.push(msg); },
+            onHostMessage: (fn) => { harness.hostHandler = fn; },
           },
-          send: async (msg) => { sent.push(msg); },
-          onHostMessage: (fn) => { hostHandler = fn; },
-        },
-        setTimeout,
-        clearTimeout,
-        setInterval,
-        clearInterval,
-        Promise,
-        Map,
-        Set,
-        Date,
-        JSON,
-        Number,
-        String,
-        Array,
-        Object,
-        Math,
-        Boolean,
-        Error,
-      };
-      vm.runInNewContext(mainCode, sandbox, { filename: 'main.js' });
+          setTimeout,
+          clearTimeout,
+          setInterval,
+          clearInterval,
+          Promise,
+          Map,
+          Set,
+          Date,
+          JSON,
+          Number,
+          String,
+          Array,
+          Object,
+          Math,
+          Boolean,
+          Error,
+        };
+        vm.runInNewContext(mainCode, sandbox, { filename: 'main.js' });
+        return harness;
+      }
+
+      const h1 = createMainHarness();
+      const { sent, dbBatches, dbMigrations, rpcCalls, badgeTitles, confirmPrompts, hostHandler } = h1;
       assert.equal(typeof hostHandler, 'function');
       await new Promise((r) => setTimeout(r, 20));
 
@@ -1118,41 +1156,78 @@ async function main() {
         assert.equal(verdict.tool?.decision || verdict.action, expected);
       }
 
-      // Sensitive call_tool operations require explicit cindy.confirm approval
+      // Sensitive call_tool & ui_memory_action operations require explicit cindy.confirm approval
       assert.equal(dbMigrations.length, 1);
-      assert.equal(dbMigrations[0].targetVersion, 2);
-      const rpcCountBeforeConfirm = rpcCalls.length;
-      confirmReply = { ok: true, confirmed: false };
-      await hostHandler({
-        type: 'tool-call',
-        callId: 'tc-confirm-deny',
-        tool: 'call_tool',
-        args: { name: 'forget', args: { uri: virtualPath } },
-      });
-      assert.equal(confirmPrompts.length, 1);
-      assert.equal(confirmPrompts[0].danger, true);
-      assert.equal(rpcCalls.length, rpcCountBeforeConfirm);
-      assert.equal(sent.findLast((x) => x.callId === 'tc-confirm-deny').result.isError, true);
+      assert.equal(dbMigrations[0].targetVersion, 3);
+      assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 3 && step.sql.some((s) => s.includes('ov_turn_footers'))));
 
-      confirmReply = { ok: false, errorCode: 'UNAVAILABLE' };
+      const rpcCountBeforeConfirm = rpcCalls.length;
+      h1.confirmReply = { ok: true, confirmed: false };
+      for (const [tcId, tool, args, expectDanger] of [
+        ['tc-confirm-forget-empty', 'call_tool', { name: 'forget' }, true],
+        ['tc-confirm-forget', 'call_tool', { name: 'forget', args: { uri: virtualPath } }, true],
+        ['tc-confirm-write-replace', 'call_tool', { name: 'write', args: { uri: virtualPath, content: 'x', mode: 'replace' } }, true],
+        ['tc-confirm-edit', 'call_tool', { name: 'edit', args: { uri: virtualPath, old_string: 'a', new_string: 'b' } }, true],
+        ['tc-confirm-remember', 'call_tool', { name: 'remember', args: { messages: [{ role: 'user', content: 'hi' }] } }, false],
+        ['tc-confirm-add-res', 'call_tool', { name: 'add_resource', args: { path: 'https://example.com/a.md' } }, false],
+        ['tc-confirm-add-skill', 'call_tool', { name: 'add_skill', args: { data: 'zipdata' } }, false],
+        ['tc-confirm-ui-forget', 'ui_memory_action', { action: 'forget', uri: virtualPath }, true],
+        ['tc-confirm-ui-discard', 'ui_memory_action', { action: 'discard_pending', msgKey: 's1::m1' }, true],
+        ['tc-confirm-ui-write', 'ui_memory_action', { action: 'write', uri: virtualPath, content: 'x' }, true],
+        ['tc-confirm-ui-remember', 'ui_memory_action', { action: 'remember', content: 'pref' }, false],
+        ['tc-confirm-ui-tags', 'ui_memory_action', { action: 'set_tags', uri: virtualPath, mode: 'rewrite', content: 'tag' }, false],
+        ['tc-confirm-ui-res', 'ui_memory_action', { action: 'add_resource', source: 'https://example.com/doc.md' }, false],
+        ['tc-confirm-ui-skill', 'ui_memory_action', { action: 'add_skill', mode: 'import', content: '---\nname: x\n---' }, false],
+        ['tc-confirm-ui-reindex', 'ui_memory_action', { action: 'reindex', uri: virtualPath, mode: 'reindex' }, false],
+      ]) {
+        const prevPrompts = confirmPrompts.length;
+        await hostHandler({ type: 'tool-call', callId: tcId, tool, args });
+        assert.equal(confirmPrompts.length, prevPrompts + 1, `${tcId} did not prompt cindy.confirm`);
+        assert.equal(confirmPrompts.at(-1).danger, expectDanger, `${tcId} danger flag mismatch`);
+        assert.equal(rpcCalls.length, rpcCountBeforeConfirm, `${tcId} leaked RPC on cancel`);
+        assert.equal(sent.findLast((x) => x.callId === tcId).result.isError, true);
+      }
+
+      // Non-mutating actions skip cindy.confirm and forward immediately
+      const promptsBeforeReads = confirmPrompts.length;
+      for (const [tcId, tool, args] of [
+        ['tc-read-call', 'call_tool', { name: 'read', args: { uris: [virtualPath] } }],
+        ['tc-skill-list-only', 'call_tool', { name: 'add_skill', args: { data: 'zip', list_only: true } }],
+        ['tc-ui-list', 'ui_memory_action', { action: 'list', category: 'memories' }],
+        ['tc-ui-commit', 'ui_memory_action', { action: 'commit', sessionId: 's1' }],
+      ]) {
+        await hostHandler({ type: 'tool-call', callId: tcId, tool, args });
+      }
+      assert.equal(confirmPrompts.length, promptsBeforeReads);
+      assert.equal(rpcCalls.length, rpcCountBeforeConfirm + 4);
+
+      h1.confirmReply = { ok: false, errorCode: 'UNAVAILABLE' };
       await hostHandler({
         type: 'tool-call',
         callId: 'tc-confirm-unavail',
         tool: 'call_tool',
         args: { name: 'privacy_resolve', args: { reference: '{{ov_privacy:api:key}}' } },
       });
-      assert.equal(rpcCalls.length, rpcCountBeforeConfirm);
+      assert.equal(rpcCalls.length, rpcCountBeforeConfirm + 4);
       assert.equal(sent.findLast((x) => x.callId === 'tc-confirm-unavail').result.isError, true);
 
-      confirmReply = { ok: true, confirmed: true };
+      h1.confirmReply = { ok: true, confirmed: true };
       await hostHandler({
         type: 'tool-call',
         callId: 'tc-confirm-allow',
         tool: 'call_tool',
         args: { name: 'set_acl', args: { uri: virtualPath, acl: { read: 'all' } } },
       });
-      assert.equal(rpcCalls.length, rpcCountBeforeConfirm + 1);
-      assert.equal(rpcCalls.at(-1).params.args.name, 'set_acl');
+      await hostHandler({
+        type: 'tool-call',
+        callId: 'tc-confirm-ui-allow',
+        tool: 'ui_memory_action',
+        args: { action: 'forget', uri: virtualPath },
+      });
+      assert.equal(rpcCalls.length, rpcCountBeforeConfirm + 6);
+      assert.equal(rpcCalls.at(-2).params.args.name, 'set_acl');
+      assert.equal(rpcCalls.at(-1).method, 'ov/ui-action');
+      assert.equal(rpcCalls.at(-1).params.action, 'forget');
 
       const workdir = 'C:\\workspace\\sample-project';
       for (const workdir_is_local of [true, false]) {
@@ -1189,7 +1264,10 @@ async function main() {
         params: { sessionId: 's-fast', clientId: 'reply-1', title: 'OpenViking · 读取 1 次' },
       });
       assert.ok(badgeTitles.some((entry) => entry.id === 'turn-ov' && entry.visible && entry.target.clientId === 'reply-1'));
-      hostSettings = { ...hostSettings, native_footer: false, prompt_disclosure: true };
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(footerStore.has(JSON.stringify(['s-fast', 'reply-1'])));
+
+      h1.hostSettings = { ...h1.hostSettings, native_footer: false, prompt_disclosure: true };
       await hostHandler({
         type: 'ui-consumers',
         consumers: [{ id: 'turn-ov', sessionId: 's-fast', clientId: 'reply-1' }],
@@ -1203,6 +1281,7 @@ async function main() {
       assert.deepEqual(Array.from(disclosure.blocks, (block) => block.id), ['openviking-disclosure']);
 
       // 3. Cindy delivers node-notification as { type: 'event', name: 'node-notification', method, params }
+      const batchesBeforeSession = dbBatches.length;
       await hostHandler({
         type: 'event',
         name: 'node-notification',
@@ -1217,14 +1296,14 @@ async function main() {
         method: 'ov/status-summary',
         params: { connected: true, latencyMs: 88, recallCount: 3, pendingMessages: 1, working: false },
       });
-      const badgeCountBeforeDup = badgeTitles.filter((entry) => entry.id === 'toolbar-ov').length;
+      const badgeCountBeforeDup = badgeTitles.filter((entry) => entry.id === 'statusbar-ov').length;
       await hostHandler({
         type: 'event',
         name: 'node-notification',
         method: 'ov/status-summary',
         params: { connected: true, latencyMs: 99, recallCount: 3, pendingMessages: 1, working: false },
       });
-      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').length, badgeCountBeforeDup);
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'statusbar-ov').length, badgeCountBeforeDup);
 
       await hostHandler({
         type: 'event',
@@ -1232,11 +1311,11 @@ async function main() {
         method: 'ov/status-summary',
         params: { connected: true, latencyMs: 88, recallCount: 3, pendingMessages: 1, working: true },
       });
-      const countAtWorkStart = badgeTitles.filter((entry) => entry.id === 'toolbar-ov').length;
-      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').at(-1).title, 'OpenViking ⏳');
+      const countAtWorkStart = badgeTitles.filter((entry) => entry.id === 'statusbar-ov').length;
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'statusbar-ov').at(-1).title, 'OV ⏳');
       // Wait >360ms to confirm blinking interval timer was removed cleanly
       await new Promise((r) => setTimeout(r, 420));
-      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').length, countAtWorkStart);
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'statusbar-ov').length, countAtWorkStart);
 
       await hostHandler({
         type: 'event',
@@ -1244,7 +1323,7 @@ async function main() {
         method: 'ov/status-summary',
         params: { connected: false, latencyMs: null, recallCount: 3, pendingMessages: 1, working: true },
       });
-      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').at(-1).title, 'OpenViking · 离线 ⏳');
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'statusbar-ov').at(-1).title, 'OV 🔴⏳');
 
       await hostHandler({
         type: 'event',
@@ -1256,16 +1335,16 @@ async function main() {
         type: 'event', name: 'node-notification', method: 'ov/status-summary',
         params: { connected: null, working: false },
       });
-      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').at(-1).title, 'OpenViking 🟢');
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'statusbar-ov').at(-1).title, 'OV 🟢');
       await new Promise((r) => setTimeout(r, 20));
-      assert.equal(dbBatches.length, 1);
-      assert.match(dbBatches[0][0].sql, /INSERT OR REPLACE INTO ov_sessions/);
+      assert.equal(dbBatches.length, batchesBeforeSession + 1);
+      assert.match(dbBatches.at(-1)[0].sql, /INSERT OR REPLACE INTO ov_sessions/);
       assert.equal(
-        badgeTitles.some((b) => b.id === 'toolbar-ov' && b.title === 'OpenViking 🟢'),
+        badgeTitles.some((b) => b.id === 'statusbar-ov' && b.title === 'OV 🟢'),
         true,
       );
       assert.equal(
-        badgeTitles.some((b) => b.id === 'toolbar-ov' && b.title === 'OpenViking ⏳'),
+        badgeTitles.some((b) => b.id === 'statusbar-ov' && b.title === 'OV ⏳'),
         true,
       );
       await hostHandler({
@@ -1274,13 +1353,13 @@ async function main() {
         method: 'ov/status-summary',
         params: { connected: false, latencyMs: null, pendingMessages: 0, working: false },
       });
-      assert.equal(
-        badgeTitles.some((b) => b.id === 'toolbar-ov' && b.title.includes('离线') && b.title.includes('🔴')),
-        true,
-      );
+      assert.equal(badgeTitles.filter((b) => b.id === 'statusbar-ov').at(-1).title, 'OV 🔴');
 
       await hostHandler({ type: 'ui-consumers' });
-      assert.equal(badgeTitles.filter((b) => b.id === 'toolbar-ov').length >= 2, true);
+      assert.equal(badgeTitles.filter((b) => b.id === 'statusbar-ov').length >= 2, true);
+
+      await hostHandler({ type: 'event', name: 'node-status', state: 'crashed' });
+      assert.equal(badgeTitles.filter((b) => b.id === 'statusbar-ov').at(-1).title, 'OV 异常');
 
       // 4. Cindy injects host session_context into args.session_context
       await hostHandler({
@@ -1296,6 +1375,24 @@ async function main() {
       assert.equal(toolRpc.params.sessionContext.session_id, 's-ctx-9');
       assert.equal(toolRpc.params.sessionContext.workdir, 'C:\\workspace\\sample-project');
       assert.equal('session_context' in toolRpc.params.args, false);
+
+      // 5. Simulated restart hydrates persisted ov_turn_footers & flushes early startup footers
+      const h2 = createMainHarness({ execDelayMs: 30 });
+      await h2.hostHandler({
+        type: 'ui-consumers',
+        consumers: [{ id: 'turn-ov', sessionId: 's-fast', clientId: 'reply-1' }],
+      });
+      await h2.hostHandler({
+        type: 'node-notification',
+        method: 'ov/turn-footer',
+        params: { sessionId: 's-boot', clientId: 'reply-boot', title: 'OpenViking · 写入 1 次' },
+      });
+      await new Promise((r) => setTimeout(r, 70));
+      assert.ok(
+        h2.badgeTitles.some((b) => b.id === 'turn-ov' && b.visible && b.target?.clientId === 'reply-1' && b.title === 'OpenViking · 读取 1 次'),
+        'Restarted plugin must republish hydrated historical turn-ov footer',
+      );
+      assert.ok(footerStore.has(JSON.stringify(['s-boot', 'reply-boot'])), 'Boot footer buffered before dbReady must persist');
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

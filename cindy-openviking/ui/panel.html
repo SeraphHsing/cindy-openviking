@@ -593,15 +593,6 @@ pre.viewer {
 
   <!-- Shared Modal Reader (accessible from both Recall and Explorer tabs) -->
   </main>
-  <dialog id="delete-dialog" class="modal-card delete-dialog" aria-labelledby="delete-title">
-    <h4 id="delete-title">删除 OpenViking 文件</h4>
-    <div id="delete-uri" class="uri"></div>
-    <p>删除后无法撤销。</p>
-    <form class="row" method="dialog">
-      <button value="cancel">取消</button>
-      <button class="danger" value="delete">确认删除</button>
-    </form>
-  </dialog>
   <dialog id="repo-dialog" class="modal-card delete-dialog repo-dialog" aria-labelledby="repo-op-title">
     <h4 id="repo-op-title"></h4>
     <div id="repo-op-uri" class="uri"></div>
@@ -781,6 +772,14 @@ pre.viewer {
 
     function showToast(msg) {
       $('#toast').textContent = msg || '';
+    }
+
+    function formatActionError(prefix, err, cancelText = '已取消操作。') {
+      const msg = String(err?.message || err || '');
+      if (msg.includes('用户已取消')) return cancelText;
+      if (msg.includes('RATE_LIMITED')) return '确认弹窗触发过于频繁，请 3 秒后再试。';
+      if (msg.includes('BUSY')) return '已有确认弹窗正在等待处理，请先完成当前确认。';
+      return prefix + msg;
     }
 
     async function callTool(name, args) {
@@ -1078,7 +1077,7 @@ pre.viewer {
               showToast('✓ 已移除该待投递消息。');
               await refreshState(false, { fast: true, silent: true });
             } catch (err) {
-              showToast('删除失败：' + err.message);
+              showToast(formatActionError('删除失败：', err, '已取消移除。'));
               dropBtn.disabled = false;
             }
           };
@@ -1347,18 +1346,6 @@ pre.viewer {
       return button;
     }
 
-    function confirmFileDeletion(uri) {
-      const dialog = $('#delete-dialog');
-      if (dialog.open) return Promise.resolve(false);
-      $('#delete-uri').textContent = uri;
-      dialog.returnValue = '';
-      return new Promise((resolve) => {
-        dialog.addEventListener('close', () => resolve(dialog.returnValue === 'delete'), { once: true });
-        dialog.showModal();
-        dialog.querySelector('button[value="cancel"]').focus({ preventScroll: true });
-      });
-    }
-
     function createDeleteBtn(uri, onDeleted, report = showToast) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -1366,19 +1353,15 @@ pre.viewer {
       button.textContent = '删除';
       button.onclick = async () => {
         const scope = getStateScope();
-        if (!await confirmFileDeletion(uri)) return;
-        if (scope !== getStateScope()) {
-          report('当前任务已切换，请重新选择要删除的文件。');
-          return;
-        }
         button.disabled = true;
         try {
           await callTool('ui_memory_action', {
             action: 'forget', uri, sessionId: getSessionId(), workingDir: getWorkingDir(),
           });
+          if (scope !== getStateScope()) return;
           onDeleted();
         } catch (err) {
-          report('删除失败：' + err.message);
+          report(formatActionError('删除失败：', err, '已取消删除。'));
           button.disabled = false;
         }
       };
@@ -1701,7 +1684,9 @@ pre.viewer {
         $('#repo-op-task').hidden = !state.taskId;
         if ((state.operation === 'write' && !result.unchanged) || (state.operation === 'add_skill' && !state.taskId)) void browseRepo();
       } catch (err) {
-        if (repoOperation === state && $('#repo-dialog').open) status.textContent = err.message;
+        if (repoOperation === state && $('#repo-dialog').open) {
+          status.textContent = formatActionError('', err, '已取消操作，未写入任何内容。');
+        }
       } finally {
         state.pending = false;
         if (repoOperation === state && $('#repo-dialog').open) {
@@ -1967,7 +1952,7 @@ pre.viewer {
         $('#mem-content').value = '';
         showToast('✓ 已写入 OpenViking 记忆。');
       } catch (err) {
-        showToast('写入失败：' + err.message);
+        showToast(formatActionError('写入失败：', err, '已取消写入记忆。'));
       } finally {
         $('#mem-save-btn').disabled = false;
       }

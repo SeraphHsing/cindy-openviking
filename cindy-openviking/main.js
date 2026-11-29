@@ -6,7 +6,7 @@ const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL
 
 let configCache = {};
 let statusSummary = { connected: null, latencyMs: null, pendingMessages: 0, working: false };
-let statusBadgeTitle = 'OpenViking ⚪';
+let statusBadgeTitle = 'OV ⚪';
 let lastPublishedBadgeTitle = '';
 let dbReady = false;
 let persistChain = Promise.resolve();
@@ -16,9 +16,19 @@ let localBusyCount = 0;
 let blinkWatchdog = null;
 const sessionWorkdirs = new Map();
 const turnFooters = new Map();
+const pendingFooterWrites = new Map();
 let footerConsumers = [];
 const turnFooterKey = ({ sessionId, clientId }) => JSON.stringify([sessionId, clientId]);
 const disclosureText = 'If this response actually relies on OpenViking memory or uses OpenViking tools, end with one short disclosure of what you read or used and what you wrote. In Chinese use “OpenViking：读取了什么 / 写入了什么”. Receiving unused recalled context alone does not require disclosure.';
+
+function setTurnFooterEntry(key, title) {
+  if (!key || !title) return;
+  if (turnFooters.has(key)) turnFooters.delete(key);
+  turnFooters.set(key, title);
+  while (turnFooters.size > 500) {
+    turnFooters.delete(turnFooters.keys().next().value);
+  }
+}
 
 function publishTurnFooter(target) {
   if (!target.sessionId || !target.clientId || typeof cindy.ui?.updateContribution !== 'function') return;
@@ -33,22 +43,19 @@ function updateStatusbar(force = false) {
   if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') return;
   if (!force && statusBadgeTitle === lastPublishedBadgeTitle) return;
   lastPublishedBadgeTitle = statusBadgeTitle;
-  return cindy.ui.updateContribution('toolbar-ov', () => ({
+  return cindy.ui.updateContribution('statusbar-ov', () => ({
     title: statusBadgeTitle,
     visible: true,
   }));
 }
 
 function formatStatusTitle(summary = statusSummary) {
-  const parts = ['OpenViking'];
-  if (summary.connected === false) {
-    parts.push('离线');
-  }
   const working = Boolean(summary.working || localBusyCount > 0);
-  const dot = working
-    ? '⏳'
-    : (summary.connected === true ? '🟢' : summary.connected === false ? '🔴' : '⚪');
-  return parts.join(' · ') + ' ' + dot;
+  if (working) {
+    return summary.connected === false ? 'OV 🔴⏳' : 'OV ⏳';
+  }
+  const dot = summary.connected === true ? '🟢' : summary.connected === false ? '🔴' : '⚪';
+  return `OV ${dot}`;
 }
 
 function syncWorkingBlink() {
@@ -160,11 +167,11 @@ async function initLibraryAndHydrate() {
     const uvRes = await cindy.library({ op: 'db.userVersion', dbPath: DB_PATH }).catch(() => null);
     const currentVersion = uvRes && uvRes.ok ? Number(uvRes.userVersion || 0) : 0;
 
-    if (currentVersion < 2) {
+    if (currentVersion < 3) {
       const migrated = await cindy.library({
         op: 'db.migrate',
         dbPath: DB_PATH,
-        targetVersion: 2,
+        targetVersion: 3,
         steps: [
           {
             toVersion: 1,
@@ -218,13 +225,26 @@ async function initLibraryAndHydrate() {
               "ALTER TABLE ov_pending ADD COLUMN hold_reason TEXT DEFAULT ''",
             ],
           },
+          {
+            toVersion: 3,
+            sql: [
+              `CREATE TABLE IF NOT EXISTS ov_turn_footers (
+                footer_key TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                updated_at INTEGER DEFAULT 0
+              )`,
+              'CREATE INDEX IF NOT EXISTS idx_ov_turn_footers_updated ON ov_turn_footers(updated_at DESC)',
+            ],
+          },
         ],
       });
       if (!migrated || !migrated.ok) return;
     }
     dbReady = true;
 
-    const [sessionRows, pendingRows, auditRes] = await Promise.all([
+    const [sessionRows, pendingRows, auditRes, footerRows] = await Promise.all([
       readCaptureRows('SELECT session_id, ov_session_id, engine, workdir, peer_id, history_cursor, last_message_id, est_pending_tokens, server_pending_tokens, commit_count, last_activity_at, last_commit_at, state, last_error FROM ov_sessions ORDER BY last_activity_at DESC, session_id'),
       readCaptureRows('SELECT msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at, last_status, last_error, held_at, hold_reason FROM ov_pending ORDER BY created_at, rowid'),
       cindy.library({
@@ -232,7 +252,29 @@ async function initLibraryAndHydrate() {
         dbPath: DB_PATH,
         sql: 'SELECT payload_json FROM ov_recall_audit ORDER BY updated_at DESC LIMIT 100',
       }),
+      readCaptureRows('SELECT footer_key, session_id, client_id, title FROM ov_turn_footers ORDER BY updated_at DESC, rowid DESC LIMIT 500'),
     ]);
+
+    if (footerRows.length > 0) {
+      const liveFooters = Array.from(turnFooters.entries());
+      turnFooters.clear();
+      for (const r of [...footerRows].reverse()) {
+        const key = r.footer_key || (r.session_id && r.client_id ? turnFooterKey({ sessionId: r.session_id, clientId: r.client_id }) : '');
+        if (key && r.title) setTurnFooterEntry(key, r.title);
+      }
+      for (const [k, v] of liveFooters) setTurnFooterEntry(k, v);
+    }
+
+    if (pendingFooterWrites.size > 0) {
+      const bufferedFooters = Array.from(pendingFooterWrites.values());
+      pendingFooterWrites.clear();
+      enqueuePersist({ upsertTurnFooters: bufferedFooters });
+    }
+
+    if (footerConsumers.length > 0) {
+      await readKvConfig();
+      for (const target of footerConsumers) void publishTurnFooter(target);
+    }
 
     const sessions = sessionRows.map((r) => ({
       sessionId: r.session_id,
@@ -361,6 +403,23 @@ function enqueuePersist(payload) {
         statements.push({
           sql: 'INSERT OR REPLACE INTO ov_recall_audit (session_id, payload_json, updated_at) VALUES (?, ?, ?)',
           params: [a.sessionId, JSON.stringify(a), now],
+        });
+      }
+
+      const footerItems = payload.upsertTurnFooters || [];
+      for (const f of footerItems) {
+        if (!f || !f.footerKey || !f.sessionId || !f.clientId || !f.title) continue;
+        statements.push({
+          sql: 'INSERT OR REPLACE INTO ov_turn_footers (footer_key, session_id, client_id, title, updated_at) VALUES (?, ?, ?, ?, ?)',
+          params: [f.footerKey, f.sessionId, f.clientId, f.title, Number(f.updatedAt) || now],
+        });
+      }
+      if (footerItems.length > 0) {
+        statements.push({
+          sql: `DELETE FROM ov_turn_footers WHERE footer_key NOT IN (
+            SELECT footer_key FROM ov_turn_footers ORDER BY updated_at DESC, rowid DESC LIMIT 500
+          )`,
+          params: [],
         });
       }
 
@@ -705,55 +764,113 @@ function sanitizeConfirmLabel(value, maxLen = 140) {
   return clean.slice(0, maxLen - 1) + '…';
 }
 
-function buildSensitiveConfirmRequest(tool, cleanArgs, msg) {
-  if (tool !== 'call_tool') return null;
-  const opName = String(cleanArgs?.name || '').trim();
-  const opArgs = cleanArgs?.args && typeof cleanArgs.args === 'object' ? cleanArgs.args : null;
-  if (!opArgs) return null;
+function buildConfirmPrompt(body, confirmText, danger = false, cancelText = '取消') {
+  return { body, confirmText, cancelText, danger };
+}
 
-  let spec = null;
-  if (opName === 'forget' && typeof opArgs.uri === 'string' && opArgs.uri.trim()) {
-    const uri = sanitizeConfirmLabel(opArgs.uri, 160);
-    const extra = opArgs.recursive ? '（含子目录）' : '';
-    spec = {
-      body: `永久删除 OpenViking 条目「${uri}」${extra}？此操作不可撤销。`,
-      confirmText: '确认删除',
-      cancelText: '取消',
-      danger: true,
-    };
-  } else if (opName === 'set_acl' && typeof opArgs.uri === 'string' && opArgs.uri.trim()) {
-    const uri = sanitizeConfirmLabel(opArgs.uri, 160);
-    spec = {
-      body: `修改 OpenViking 条目「${uri}」的 ACL 访问权限？`,
-      confirmText: '确认修改',
-      cancelText: '取消',
-      danger: true,
-    };
-  } else if (opName === 'privacy_resolve' && typeof opArgs.reference === 'string' && opArgs.reference.trim()) {
-    const ref = sanitizeConfirmLabel(opArgs.reference, 120);
-    spec = {
-      body: `解析脱敏凭证「${ref}」并返回明文给当前任务？`,
-      confirmText: '允许解析',
-      cancelText: '拒绝',
-      danger: false,
-    };
-  } else if (
-    opName === 'privacy_upsert' &&
-    typeof opArgs.category === 'string' && opArgs.category.trim() &&
-    typeof opArgs.target_key === 'string' && opArgs.target_key.trim()
-  ) {
-    const slot = sanitizeConfirmLabel(`${opArgs.category}/${opArgs.target_key}`, 120);
-    spec = {
-      body: `写入或更新 OpenViking 脱敏凭证「${slot}」？`,
-      confirmText: '确认写入',
-      cancelText: '取消',
-      danger: true,
-    };
+function buildCallToolConfirmSpec(opName, opArgs) {
+  const uri = sanitizeConfirmLabel(opArgs.uri, 160) || '(未指定路径)';
+  switch (opName) {
+    case 'forget': {
+      const extra = opArgs.recursive ? '（含子目录）' : '';
+      return buildConfirmPrompt(`永久删除 OpenViking 条目「${uri}」${extra}？此操作不可撤销。`, '确认删除', true);
+    }
+    case 'write': {
+      const mode = String(opArgs.mode || '').trim();
+      if (mode === 'append') return buildConfirmPrompt(`向 OpenViking 文件「${uri}」追加写入内容？`, '确认追加', false);
+      if (mode === 'create') return buildConfirmPrompt(`在 OpenViking 创建新文件「${uri}」？`, '确认创建', false);
+      return buildConfirmPrompt(`写入或覆盖 OpenViking 文件「${uri}」？`, '确认覆盖', true);
+    }
+    case 'edit': {
+      const extra = opArgs.replace_all ? '（全部替换）' : '';
+      return buildConfirmPrompt(`编辑修改 OpenViking 文件「${uri}」${extra}？`, '确认修改', true);
+    }
+    case 'remember': {
+      const count = Array.isArray(opArgs.messages) ? opArgs.messages.length : 0;
+      const scope = count > 0 ? `${count} 条对话消息` : '传入对话消息';
+      return buildConfirmPrompt(`向 OpenViking 写入${scope}并触发长期记忆提取？`, '确认写入', false);
+    }
+    case 'add_resource': {
+      const src = sanitizeConfirmLabel(opArgs.path || opArgs.temp_file_id, 120) || '(未指定来源)';
+      const dest = opArgs.to ? ` 到「${sanitizeConfirmLabel(opArgs.to, 80)}」` : '';
+      return buildConfirmPrompt(`将资源「${src}」导入 OpenViking 存储库${dest}？`, '确认导入', false);
+    }
+    case 'add_skill': {
+      if (opArgs.list_only === true) return null;
+      const skillNames = Array.isArray(opArgs.skills) ? opArgs.skills.join(', ') : '';
+      const target = sanitizeConfirmLabel(opArgs.target_uri || opArgs.path || skillNames, 140) || 'Skill 包';
+      return buildConfirmPrompt(`上传或安装 OpenViking Skill「${target}」？`, '确认安装', false);
+    }
+    case 'set_acl':
+      return buildConfirmPrompt(`修改 OpenViking 条目「${uri}」的 ACL 访问权限？`, '确认修改', true);
+    case 'privacy_resolve': {
+      const ref = sanitizeConfirmLabel(opArgs.reference, 120) || '(未指定凭证)';
+      return buildConfirmPrompt(`解析脱敏凭证「${ref}」并返回明文给当前任务？`, '允许解析', false, '拒绝');
+    }
+    case 'privacy_upsert': {
+      const slot = sanitizeConfirmLabel(
+        opArgs.category && opArgs.target_key ? `${opArgs.category}/${opArgs.target_key}` : (opArgs.category || opArgs.target_key),
+        120,
+      ) || '(未指定凭证)';
+      return buildConfirmPrompt(`写入或更新 OpenViking 脱敏凭证「${slot}」？`, '确认写入', true);
+    }
+    default:
+      return null;
   }
+}
 
+function buildUiActionConfirmSpec(action, opArgs) {
+  const uri = sanitizeConfirmLabel(opArgs.uri, 160) || '(未指定路径)';
+  switch (action) {
+    case 'forget':
+      return buildConfirmPrompt(`永久删除 OpenViking 条目「${uri}」？此操作不可撤销。`, '确认删除', true);
+    case 'discard_pending': {
+      const msgKey = sanitizeConfirmLabel(opArgs.msgKey, 120) || '(未指定消息)';
+      return buildConfirmPrompt(`从待投递队列永久移除消息「${msgKey}」？此操作不可撤销。`, '确认移除', true);
+    }
+    case 'write':
+      return buildConfirmPrompt(`保存并覆盖 OpenViking 文件「${uri}」？`, '确认覆盖', true);
+    case 'remember': {
+      const target = sanitizeConfirmLabel(opArgs.uri, 120);
+      const dest = target ? `到「${target}」` : '';
+      return buildConfirmPrompt(`将当前内容写入 OpenViking 长期记忆${dest}？`, '确认写入', false);
+    }
+    case 'set_tags': {
+      const mode = sanitizeConfirmLabel(opArgs.mode || 'rewrite', 40);
+      return buildConfirmPrompt(`更新 OpenViking 条目「${uri}」的标签摘要（模式：${mode}）？`, '确认更新', false);
+    }
+    case 'add_resource': {
+      const src = sanitizeConfirmLabel(opArgs.source || opArgs.fileName || opArgs.uri, 140) || '(未指定来源)';
+      return buildConfirmPrompt(`将资源「${src}」导入 OpenViking 存储库？`, '确认导入', false);
+    }
+    case 'add_skill': {
+      const mode = sanitizeConfirmLabel(opArgs.mode || 'import', 40);
+      const target = sanitizeConfirmLabel(opArgs.uri, 120);
+      const dest = target ? `「${target}」` : '';
+      return buildConfirmPrompt(`向 OpenViking${dest}安装或更新 Skill（模式：${mode}）？`, '确认安装', false);
+    }
+    case 'reindex': {
+      const mode = sanitizeConfirmLabel(opArgs.mode || 'reindex', 40);
+      return buildConfirmPrompt(`对 OpenViking 路径「${uri}」执行向量索引更新（模式：${mode}）？`, '确认更新', false);
+    }
+    default:
+      return null;
+  }
+}
+
+function buildSensitiveConfirmRequest(tool, cleanArgs, msg) {
+  if (tool !== 'call_tool' && tool !== 'ui_memory_action') return null;
+  const isCallTool = tool === 'call_tool';
+  const opName = String((isCallTool ? cleanArgs?.name : cleanArgs?.action) || '').trim();
+  const opArgs = isCallTool
+    ? (cleanArgs?.args && typeof cleanArgs.args === 'object' ? cleanArgs.args : {})
+    : (cleanArgs && typeof cleanArgs === 'object' ? cleanArgs : {});
+  const spec = isCallTool
+    ? buildCallToolConfirmSpec(opName, opArgs)
+    : buildUiActionConfirmSpec(opName, opArgs);
   if (!spec) return null;
   return {
-    opName,
+    opName: isCallTool ? opName : `ui_memory_action/${opName}`,
     request: {
       ...spec,
       ...(msg?.mobilePageId ? { mobilePageId: msg.mobilePageId } : {}),
@@ -878,10 +995,17 @@ cindy.onHostMessage(async (msg) => {
     const notifMethod = msg.method || msg.data?.method;
     const notifParams = msg.params !== undefined ? msg.params : msg.data?.params;
     if (notifMethod === 'ov/turn-footer' && notifParams) {
-      const key = turnFooterKey(notifParams);
-      turnFooters.set(key, notifParams.title);
-      if (turnFooters.size > 500) turnFooters.delete(turnFooters.keys().next().value);
-      void publishTurnFooter(notifParams);
+      const sessionId = String(notifParams.sessionId || '').trim();
+      const clientId = String(notifParams.clientId || '').trim();
+      const title = String(notifParams.title || '').trim();
+      if (sessionId && clientId && title) {
+        const footerKey = turnFooterKey({ sessionId, clientId });
+        const record = { footerKey, sessionId, clientId, title, updatedAt: Date.now() };
+        setTurnFooterEntry(footerKey, title);
+        if (dbReady) enqueuePersist({ upsertTurnFooters: [record] });
+        else pendingFooterWrites.set(footerKey, record);
+        void publishTurnFooter({ sessionId, clientId });
+      }
     } else if (notifMethod === 'ov/persist' && notifParams) {
       enqueuePersist(notifParams);
     } else if (notifMethod === 'ov/status-summary' && notifParams) {
@@ -897,7 +1021,7 @@ cindy.onHostMessage(async (msg) => {
     if (msg.state === 'crashed') {
       localBusyCount = 0;
       statusSummary = { connected: false, latencyMs: null, pendingMessages: statusSummary.pendingMessages, working: false };
-      statusBadgeTitle = 'OpenViking · 异常 🔴';
+      statusBadgeTitle = 'OV 异常';
       if (blinkWatchdog) {
         clearTimeout(blinkWatchdog);
         blinkWatchdog = null;

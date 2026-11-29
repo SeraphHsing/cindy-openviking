@@ -341,12 +341,13 @@
           "visible": false
         },
         {
-          "id": "toolbar-ov",
-          "title": "OpenViking ⚪",
+          "id": "statusbar-ov",
+          "title": "OV ⚪",
           "position": "statusbar",
           "kind": "button",
           "view": "ov-popover",
-          "presentation": "popover"
+          "presentation": "popover",
+          "fontSize": 12
         },
         {
           "id": "nav-ov",
