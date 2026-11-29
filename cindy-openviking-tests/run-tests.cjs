@@ -433,6 +433,20 @@ async function main() {
       const sweepRes = await cap.sweepIdleAndRetry(cfg, { startup: true });
       assert.equal(sweepRes.committed, 1);
 
+      // Periodic sweep flushes stale unattempted (attempts === 0) items older than 30s without requiring manual click
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        data: { sessionId: 'sessStale', messageId: 'stale-1', role: 'assistant', content: 'Stale unattempted message waiting without turn-end', createdAt: Date.now() - 40000 },
+      });
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        data: { sessionId: 'sessFresh', messageId: 'fresh-1', role: 'assistant', content: 'Brand new message just created in current turn', createdAt: Date.now() },
+      });
+      const periodicSweep = await cap.sweepIdleAndRetry(cfg);
+      assert.equal(periodicSweep.swept, 1);
+      assert.equal(cap.getSessionStats('sessStale').sessionPendingMessages, 0);
+      assert.equal(cap.getSessionStats('sessFresh').sessionPendingMessages, 1);
+
       await cap.handleHostEvent(cfg, {
         name: 'did-message-created',
         data: { sessionId: 'sessRetry', messageId: 'retry-1', role: 'user', content: 'Verify no partial commit on failed upload' },

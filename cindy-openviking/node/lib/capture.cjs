@@ -681,8 +681,15 @@ class CaptureManager {
     let committed = 0;
 
     try {
+      const staleUnattemptedMs = 30 * 1000;
       const sessionIds = new Set([
-        ...this.pending.filter((m) => !(m.heldAt > 0) && (startup || m.attempts > 0)).map((m) => m.sessionId),
+        ...this.pending
+          .filter((m) => !(m.heldAt > 0) && (
+            startup ||
+            (m.attempts > 0 && !(m.nextRetryAt > now)) ||
+            (!m.attempts && now - (m.createdAt || 0) >= staleUnattemptedMs)
+          ))
+          .map((m) => m.sessionId),
         ...Array.from(this.sessions.values())
           .filter((s) => (s.estPendingTokens || 0) > 0 &&
             (s.state === 'archived' || (startup && s.state === 'active' && now - (s.lastActivityAt || 0) >= idleMs)))

@@ -1026,8 +1026,8 @@ pre.viewer {
           const meta = document.createElement('div');
           meta.className = 'row';
           const badge = document.createElement('span');
-          badge.className = m.heldAt ? 'badge fail' : 'badge warn';
-          badge.textContent = m.heldAt ? '已隔离 (永久4xx)' : '待重试';
+          badge.className = m.heldAt ? 'badge fail' : (m.attempts > 0 ? 'badge warn' : 'badge info');
+          badge.textContent = m.heldAt ? '已隔离 (永久4xx)' : (m.attempts > 0 ? '待重试' : '待上传');
           const head = document.createElement('span');
           head.className = 'uri';
           head.textContent = `${m.role} · 尝试 ${m.attempts} 次 · ${new Date(m.createdAt).toLocaleTimeString()}`;
