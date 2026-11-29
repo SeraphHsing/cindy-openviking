@@ -1,7 +1,7 @@
 'use strict';
 
 const { resolveOvUrl, buildOvHeaders, normalizeEndpoint } = require('./config.cjs');
-const { cindyRawFetch, parseMaybeJson, getHeaderCaseInsensitive, getSessionContext } = require('./ov-http.cjs');
+const { cindyRawFetch, parseMaybeJson, getHeaderCaseInsensitive, getSessionContext, notifyRemoteActivity } = require('./ov-http.cjs');
 
 const TOOLS_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -419,6 +419,8 @@ class McpProxyClient {
   }
 
   async postJsonRpc(cfg, payload, { actorPeerId = '', timeoutMs = 15000 } = {}) {
+    const startedAt = Date.now();
+    const endpoint = normalizeEndpoint(cfg?.endpoint || '');
     const url = resolveOvUrl(cfg, '/mcp');
     const headers = buildOvHeaders(cfg, {
       actorPeerId,
@@ -427,30 +429,45 @@ class McpProxyClient {
     });
     if (this.mcpSessionId) headers['mcp-session-id'] = this.mcpSessionId;
 
-    const res = await cindyRawFetch({
-      url,
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      timeoutMs,
-    });
+    let res;
+    try {
+      res = await cindyRawFetch({
+        url,
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        timeoutMs,
+      });
+    } catch (err) {
+      const now = Date.now();
+      notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: false, status: Number(err?.status) || 0, latencyMs: now - startedAt, at: now, transportError: true });
+      throw err;
+    }
+    const now = Date.now();
+    const latencyMs = now - startedAt;
     if (!res || res.ok === false) {
+      const status = (res && res.status) || 0;
+      notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: false, status, latencyMs, at: now, transportError: true });
       const err = new Error((res && res.message) || 'MCP request failed');
-      err.status = (res && res.status) || 0;
+      err.status = status;
       throw err;
     }
     const sid = getHeaderCaseInsensitive(res.headers, 'mcp-session-id');
     if (sid) this.mcpSessionId = sid;
 
     if (res.status < 200 || res.status >= 300) {
+      notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: false, status: res.status, latencyMs, at: now });
       const err = new Error(`MCP HTTP ${res.status}: ${String(res.body || '').slice(0, 300)}`);
       err.status = res.status;
       throw err;
     }
     if (res.status === 202 || !String(res.body || '').trim()) {
+      notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: true, status: res.status, latencyMs, at: now });
       return [];
     }
-    return extractMcpResponses(res.headers, res.body);
+    const parsed = extractMcpResponses(res.headers, res.body);
+    notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: true, status: res.status, latencyMs, at: now });
+    return parsed;
   }
 
   async ensureSession(cfg, actorPeerId = '', timeoutMs = 10000) {

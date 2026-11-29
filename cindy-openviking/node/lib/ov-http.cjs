@@ -1,8 +1,22 @@
 'use strict';
 
-const { resolveOvUrl, buildOvHeaders } = require('./config.cjs');
+const { resolveOvUrl, buildOvHeaders, normalizeEndpoint } = require('./config.cjs');
 
 const MIN_TIMEOUT_MS = 1000;
+let remoteActivityListener = null;
+
+function setRemoteActivityListener(fn) {
+  remoteActivityListener = typeof fn === 'function' ? fn : null;
+}
+
+function notifyRemoteActivity(event) {
+  if (!remoteActivityListener) return;
+  try {
+    remoteActivityListener(event);
+  } catch {
+    // Telemetry listeners must never interfere with HTTP calls
+  }
+}
 
 function parseMaybeJson(text) {
   const trimmed = String(text || '').trim();
@@ -59,6 +73,8 @@ async function cindyRawFetch({ url, method = 'GET', headers = {}, body, timeoutM
  * Call an OpenViking REST API endpoint and normalize its { status, result, error } envelope.
  */
 async function ovFetchJson(cfg, apiPath, init = {}, options = {}) {
+  const startedAt = Date.now();
+  const endpoint = normalizeEndpoint(cfg?.endpoint || '');
   const timeoutMs = Math.max(MIN_TIMEOUT_MS, Number(options.timeoutMs) || 10000);
   const url = resolveOvUrl(cfg, apiPath);
   const method = String(init.method || 'GET').toUpperCase();
@@ -80,10 +96,15 @@ async function ovFetchJson(cfg, apiPath, init = {}, options = {}) {
       timeoutMs,
     });
 
+    const now = Date.now();
+    const latencyMs = now - startedAt;
+
     if (!res || res.ok === false) {
+      const status = (res && res.status) || 0;
+      notifyRemoteActivity({ endpoint, apiPath, ok: false, status, latencyMs, at: now, transportError: true });
       return {
         ok: false,
-        status: (res && res.status) || 0,
+        status,
         result: null,
         errorCode: res && res.errorCode,
         error: { message: (res && res.message) || 'Network request failed' },
@@ -93,6 +114,7 @@ async function ovFetchJson(cfg, apiPath, init = {}, options = {}) {
     const contentType = getHeaderCaseInsensitive(res.headers, 'content-type');
     const parsed = parseMaybeJson(res.body);
     if (parsed === null && res.status >= 200 && res.status < 300 && contentType && !/json/i.test(contentType)) {
+      notifyRemoteActivity({ endpoint, apiPath, ok: false, status: res.status, latencyMs, at: now, invalidResponse: true });
       return {
         ok: false,
         status: res.status,
@@ -101,6 +123,7 @@ async function ovFetchJson(cfg, apiPath, init = {}, options = {}) {
       };
     }
     if (options.requireJsonBody && parsed === null) {
+      notifyRemoteActivity({ endpoint, apiPath, ok: false, status: res.status, latencyMs, at: now, invalidResponse: true });
       return {
         ok: false,
         status: res.status,
@@ -111,6 +134,7 @@ async function ovFetchJson(cfg, apiPath, init = {}, options = {}) {
 
     const traceId = responseTraceId(parsed);
     if (res.status < 200 || res.status >= 300 || (parsed && parsed.status === 'error')) {
+      notifyRemoteActivity({ endpoint, apiPath, ok: false, status: res.status, latencyMs, at: now });
       return {
         ok: false,
         status: res.status,
@@ -122,9 +146,12 @@ async function ovFetchJson(cfg, apiPath, init = {}, options = {}) {
       };
     }
 
+    notifyRemoteActivity({ endpoint, apiPath, ok: true, status: res.status, latencyMs, at: now });
     const result = parsed && parsed.result !== undefined ? parsed.result : (parsed ?? {});
     return { ok: true, status: res.status, result, traceId };
   } catch (err) {
+    const now = Date.now();
+    notifyRemoteActivity({ endpoint, apiPath, ok: false, status: 0, latencyMs: now - startedAt, at: now, transportError: true });
     return {
       ok: false,
       status: 0,
@@ -238,6 +265,8 @@ async function findMemories(cfg, body, actorPeerId = '', timeoutMs = 1600) {
 }
 
 module.exports = {
+  setRemoteActivityListener,
+  notifyRemoteActivity,
   parseMaybeJson,
   getHeaderCaseInsensitive,
   cindyRawFetch,

@@ -7,14 +7,13 @@ const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL
 let configCache = {};
 let statusSummary = { connected: null, latencyMs: null, pendingMessages: 0, working: false };
 let statusBadgeTitle = 'OpenViking ⚪';
+let lastPublishedBadgeTitle = '';
 let dbReady = false;
 let persistChain = Promise.resolve();
 let lastProbeAt = 0;
 let probeInFlight = null;
 let localBusyCount = 0;
-let blinkTimer = null;
 let blinkWatchdog = null;
-let blinkOn = true;
 const sessionWorkdirs = new Map();
 const turnFooters = new Map();
 let footerConsumers = [];
@@ -30,22 +29,24 @@ function publishTurnFooter(target) {
   }), { sessionId: target.sessionId, clientId: target.clientId });
 }
 
-function updateStatusbar() {
+function updateStatusbar(force = false) {
   if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') return;
+  if (!force && statusBadgeTitle === lastPublishedBadgeTitle) return;
+  lastPublishedBadgeTitle = statusBadgeTitle;
   return cindy.ui.updateContribution('toolbar-ov', () => ({
     title: statusBadgeTitle,
     visible: true,
   }));
 }
 
-function formatStatusTitle(summary = statusSummary, blinkState = blinkOn) {
+function formatStatusTitle(summary = statusSummary) {
   const parts = ['OpenViking'];
   if (summary.connected === false) {
     parts.push('离线');
   }
   const working = Boolean(summary.working || localBusyCount > 0);
   const dot = working
-    ? (blinkState ? '🟢' : '⚪')
+    ? '⏳'
     : (summary.connected === true ? '🟢' : summary.connected === false ? '🔴' : '⚪');
   return parts.join(' · ') + ' ' + dot;
 }
@@ -53,16 +54,6 @@ function formatStatusTitle(summary = statusSummary, blinkState = blinkOn) {
 function syncWorkingBlink() {
   const active = Boolean(statusSummary.working || localBusyCount > 0);
   if (active) {
-    if (!blinkTimer) {
-      blinkOn = false;
-      statusBadgeTitle = formatStatusTitle(statusSummary, blinkOn);
-      void updateStatusbar();
-      blinkTimer = setInterval(() => {
-        blinkOn = !blinkOn;
-        statusBadgeTitle = formatStatusTitle(statusSummary, blinkOn);
-        void updateStatusbar();
-      }, 360);
-    }
     if (!blinkWatchdog) {
       blinkWatchdog = setTimeout(() => {
         localBusyCount = 0;
@@ -70,18 +61,15 @@ function syncWorkingBlink() {
         syncWorkingBlink();
       }, 15000);
     }
+    statusBadgeTitle = formatStatusTitle(statusSummary);
+    void updateStatusbar();
     return;
-  }
-  if (blinkTimer) {
-    clearInterval(blinkTimer);
-    blinkTimer = null;
   }
   if (blinkWatchdog) {
     clearTimeout(blinkWatchdog);
     blinkWatchdog = null;
   }
-  blinkOn = true;
-  statusBadgeTitle = formatStatusTitle(statusSummary, true);
+  statusBadgeTitle = formatStatusTitle(statusSummary);
   void updateStatusbar();
 }
 
@@ -388,8 +376,15 @@ function enqueuePersist(payload) {
     .catch(() => {});
 }
 
+const VIKING_URI_PATTERN = /viking:\/\//i;
+const PRIVACY_TOKEN_PATTERN = /\{\{ov_privacy:[^\s{}]*\}\}/gi;
+
 function containsVikingUri(obj) {
-  if (typeof obj === 'string') return /viking:\/\//i.test(obj);
+  if (typeof obj === 'string') {
+    if (!VIKING_URI_PATTERN.test(obj)) return false;
+    const scrubbed = obj.includes('{{ov_privacy:') ? obj.replace(PRIVACY_TOKEN_PATTERN, '') : obj;
+    return VIKING_URI_PATTERN.test(scrubbed);
+  }
   if (Array.isArray(obj)) return obj.some(containsVikingUri);
   if (obj && typeof obj === 'object') return Object.values(obj).some(containsVikingUri);
   return false;
@@ -410,64 +405,126 @@ function isOpenVikingTool(toolName, input) {
   return false;
 }
 
+const PROXY_TOOL_RE = /^(?:ghost_call|mcp_cindy_ghost_call|mcp_cindy_run_tool|call_mcp_tool)$/i;
+const SHELL_TOOL_RE = /^(?:bash|bash_tool|shell|terminal|run_command|exec_command|exec|powershell|pwsh|cmd|sh|zsh)$/i;
+const EDIT_TOOL_RE = /^(?:write|write_file|write_to_file|create_file|edit|edit_file|multiedit|multi_edit|replace|replace_file_content|multi_replace_file_content|notebook_edit|notebookedit)$/i;
+const PATCH_TOOL_RE = /^(?:apply_patch|patch)$/i;
+const GLOB_TOOL_RE = /^(?:glob|find|find_files|find_by_name)$/i;
+const GREP_OR_ORCH_TOOL_RE = /^(?:grep|grep_search|ripgrep|rg|search_files|task|agent|todowrite|todo_write|askuserquestion|ask_user_question|ask_question|update_steps|send_message|exitplanmode|exit_plan_mode|enterplanmode|enter_plan_mode)$/i;
+
 function extractPathLikeFields(entry) {
   if (!entry || typeof entry !== 'object') return [];
   return [
     entry.path,
+    entry.Path,
     entry.file_path,
     entry.filePath,
+    entry.filepath,
+    entry.FilePath,
+    entry.AbsolutePath,
+    entry.absolute_path,
     entry.TargetFile,
     entry.target_file,
     entry.DirectoryPath,
     entry.directory_path,
+    entry.TargetDirectory,
+    entry.target_directory,
+    entry.target_dir,
+    entry.targetDir,
     entry.SearchPath,
     entry.SearchDirectory,
     entry.filename,
     entry.file,
     entry.uri,
     entry.uris,
+    entry.target_uri,
+    entry.targetUri,
     entry.target,
+    entry.targets,
     entry.dest,
     entry.destination,
+    entry.dest_path,
     entry.src,
     entry.source,
+    entry.source_path,
     entry.notebook_path,
     entry.notebookPath,
     entry.paths,
     entry.files,
+    entry.cwd,
+    entry.workdir,
+    entry.dir,
+    entry.directory,
+    entry.folder,
+    entry.root,
+    entry.root_dir,
+    entry.base_dir,
+    entry.location,
   ];
 }
 
-function usesVikingUriAsLocalPath(toolName, input) {
-  const name = String(toolName || '').trim();
-  if (isOpenVikingTool(name, input)) return false;
+function collectNestedPathLikeFields(entry) {
+  if (!entry || typeof entry !== 'object') return [];
+  const fields = extractPathLikeFields(entry);
+  for (const key of ['args', 'arguments', 'Arguments', 'params']) {
+    if (entry[key] && typeof entry[key] === 'object') {
+      fields.push(...extractPathLikeFields(entry[key]));
+    }
+  }
+  return fields;
+}
 
-  if (/^(?:bash|bash_tool|shell|terminal|run_command|exec_command|exec|powershell|pwsh|cmd|sh|zsh)$/i.test(name)) {
-    const command = typeof input === 'string' ? input : input?.command || input?.cmd || input?.CommandLine || input?.script || '';
-    if (/^\s*(?:"[^"]*[/\\])?ov(?:\.exe)?\s/i.test(command) && !/[;&|<>`$\r\n]/.test(command)) return false;
-    return containsVikingUri(command) || containsVikingUri(input);
+function usesVikingUriAsLocalPath(toolName, input, depth = 0) {
+  const name = String(toolName || '').trim();
+  if (depth === 0 && isOpenVikingTool(name, input)) return false;
+
+  if (depth === 0 && PROXY_TOOL_RE.test(name) && input && typeof input === 'object') {
+    const innerTool = input.tool || input.name || input.ToolName;
+    const innerInput = input.args || input.arguments || input.Arguments || input.params;
+    if (innerTool && innerInput !== undefined) {
+      if (usesVikingUriAsLocalPath(innerTool, innerInput, depth + 1)) return true;
+    }
   }
 
-  if (/^(?:write|write_file|write_to_file|create_file|edit|edit_file|multiedit|multi_edit|replace|replace_file_content|multi_replace_file_content|notebook_edit|notebookedit)$/i.test(name)) {
+  if (SHELL_TOOL_RE.test(name)) {
+    const command = typeof input === 'string'
+      ? input
+      : String(input?.command || input?.cmd || input?.CommandLine || input?.script || '');
+    if (/^\s*(?:"[^"]*[/\\])?ov(?:\.exe)?\s/i.test(command) && !/[;&|<>`$\r\n]/.test(command)) return false;
+    return containsVikingUri(command) || containsVikingUri(collectNestedPathLikeFields(input));
+  }
+
+  if (EDIT_TOOL_RE.test(name)) {
     return (
-      containsVikingUri(extractPathLikeFields(input)) ||
+      containsVikingUri(collectNestedPathLikeFields(input)) ||
       (Array.isArray(input?.edits) && input.edits.some((edit) => containsVikingUri(extractPathLikeFields(edit)))) ||
       (Array.isArray(input?.ReplacementChunks) && input.ReplacementChunks.some((chunk) => containsVikingUri(extractPathLikeFields(chunk)))) ||
       (Array.isArray(input?.changes) && input.changes.some((change) => containsVikingUri(extractPathLikeFields(change))))
     );
   }
 
-  if (/^(?:apply_patch|patch)$/i.test(name)) {
-    if (containsVikingUri(extractPathLikeFields(input))) return true;
+  if (PATCH_TOOL_RE.test(name)) {
+    if (containsVikingUri(collectNestedPathLikeFields(input))) return true;
     const patchText = typeof input === 'string' ? input : input?.patch || input?.input || input?.diff || '';
-    return /^(?:\*\*\*\s+(?:Add|Update|Delete|Move to)\s+File:|---|\+\+\+)\s+.*viking:\/\//im.test(String(patchText));
+    const scrubbed = String(patchText).replace(PRIVACY_TOKEN_PATTERN, '');
+    return /^(?:\*\*\*\s+(?:Add|Update|Delete|Move to)\s+File:|---|\+\+\+)\s+.*viking:\/\//im.test(scrubbed);
   }
 
-  if (/^(?:task|agent|todowrite|todo_write|askuserquestion|ask_user_question|ask_question|update_steps|send_message|exitplanmode|exit_plan_mode|enterplanmode|enter_plan_mode)$/i.test(name)) {
-    return containsVikingUri(extractPathLikeFields(input));
+  if (GLOB_TOOL_RE.test(name)) {
+    return (
+      containsVikingUri(collectNestedPathLikeFields(input)) ||
+      containsVikingUri(input?.pattern) ||
+      containsVikingUri(input?.Pattern) ||
+      containsVikingUri(input?.glob)
+    );
   }
 
-  return containsVikingUri(input);
+  if (GREP_OR_ORCH_TOOL_RE.test(name)) {
+    return containsVikingUri(collectNestedPathLikeFields(input));
+  }
+
+  if (typeof input === 'string') return containsVikingUri(input);
+  return containsVikingUri(collectNestedPathLikeFields(input));
 }
 
 function raceWithBudget(promise, budgetMs, fallbackValue) {
@@ -812,7 +869,7 @@ cindy.onHostMessage(async (msg) => {
     footerConsumers = (Array.isArray(msg.consumers) ? msg.consumers : []).filter((target) => target.id === 'turn-ov');
     if (footerConsumers.length) await readKvConfig();
     for (const target of footerConsumers) void publishTurnFooter(target);
-    void updateStatusbar();
+    void updateStatusbar(true);
     void scheduleHealthProbe(false);
     return;
   }
@@ -840,8 +897,11 @@ cindy.onHostMessage(async (msg) => {
     if (msg.state === 'crashed') {
       localBusyCount = 0;
       statusSummary = { connected: false, latencyMs: null, pendingMessages: statusSummary.pendingMessages, working: false };
-      syncWorkingBlink();
       statusBadgeTitle = 'OpenViking · 异常 🔴';
+      if (blinkWatchdog) {
+        clearTimeout(blinkWatchdog);
+        blinkWatchdog = null;
+      }
       void updateStatusbar();
     }
     return;

@@ -2,8 +2,8 @@
 
 const readline = require('node:readline');
 const { randomUUID } = require('node:crypto');
-const { normalizeConfig, detectOvCliConfHint } = require('./lib/config.cjs');
-const { getHealth, getSystemStatus } = require('./lib/ov-http.cjs');
+const { normalizeConfig, normalizeEndpoint, detectOvCliConfHint } = require('./lib/config.cjs');
+const { getHealth, getSystemStatus, setRemoteActivityListener } = require('./lib/ov-http.cjs');
 const { repositoryAction } = require('./lib/repository.cjs');
 const {
   McpProxyClient,
@@ -22,12 +22,18 @@ const { PrewarmManager, RecallManager, mentionsUri } = require('./lib/recall.cjs
 const { CaptureManager, extractTextFromCindyContent } = require('./lib/capture.cjs');
 const { buildDoctorReport } = require('./lib/doctor.cjs');
 
+const PERSIST_DEBOUNCE_MS = 500;
+const HEALTH_POLL_INTERVAL_MS = 45 * 1000;
+const REMOTE_ACTIVITY_FRESH_MS = 60 * 1000;
+
 let currentConfig = normalizeConfig();
 let lastHealthSnapshot = null;
+let lastRemoteOk = { endpoint: '', at: 0 };
 let healthProbeInFlight = null;
 let lastSystemStatusSnapshot = null;
 let mcpWarmInFlight = null;
 let activeWorkCount = 0;
+let persistMutationSeq = 0;
 const lastSessionMetaByOvSid = new Map();
 const mcpClient = new McpProxyClient();
 const prewarmManager = new PrewarmManager();
@@ -141,31 +147,67 @@ function flushPersistNotification() {
 }
 
 function schedulePersist(patch = {}) {
-  if (!patch || typeof patch !== 'object') return;
+  if (!patch || typeof patch !== 'object') return false;
+  let changed = false;
   for (const s of patch.upsertSessions || []) {
-    if (s && s.sessionId) persistBuffer.upsertSessions.set(s.sessionId, { ...s });
+    if (s && s.sessionId) {
+      persistBuffer.upsertSessions.set(s.sessionId, { ...s });
+      changed = true;
+    }
   }
   for (const m of patch.upsertPending || []) {
     if (m && m.msgKey) {
       persistBuffer.deletePendingKeys.delete(m.msgKey);
       persistBuffer.upsertPending.set(m.msgKey, { ...m });
+      changed = true;
     }
   }
   for (const k of patch.deletePendingKeys || []) {
     if (k) {
       persistBuffer.upsertPending.delete(k);
       persistBuffer.deletePendingKeys.add(k);
+      changed = true;
     }
   }
   for (const a of patch.upsertAudits || []) {
-    if (a && a.sessionId) persistBuffer.upsertAudits.set(a.sessionId, { ...a });
+    if (a && a.sessionId) {
+      persistBuffer.upsertAudits.set(a.sessionId, { ...a });
+      changed = true;
+    }
   }
 
-  if (!persistTimer) {
-    persistTimer = setTimeout(() => {
-      flushPersistNotification();
-    }, 150);
+  if (changed) {
+    persistMutationSeq++;
+    if (!persistTimer) {
+      persistTimer = setTimeout(() => {
+        flushPersistNotification();
+      }, PERSIST_DEBOUNCE_MS);
+    }
   }
+  return changed;
+}
+
+function shouldFlushHostEventImmediately(eventName, data = {}) {
+  if (eventName === 'did-turn-end' || eventName === 'did-native-recovery' || eventName === 'did-session-archived') {
+    return true;
+  }
+  if (eventName === 'did-task-state-changed') {
+    const status = String(data.status || data.state || '').trim().toLowerCase();
+    return Boolean(
+      data.archived === true ||
+      status === 'archived' ||
+      status === 'completed' ||
+      status === 'done' ||
+      status === 'failed' ||
+      status === 'cancelled' ||
+      status === 'canceled' ||
+      status === 'error' ||
+      status === 'aborted' ||
+      status === 'stopped' ||
+      status === 'terminated'
+    );
+  }
+  return false;
 }
 
 const captureManager = new CaptureManager({
@@ -185,6 +227,7 @@ const panelEpoch = randomUUID();
 let panelVersion = 0;
 const panelWaiters = new Set();
 const panelRevision = () => panelEpoch + ':' + panelVersion;
+let lastToolbarSummaryKey = '';
 
 function waitForPanelChange() {
   return new Promise((resolve) => {
@@ -198,54 +241,139 @@ function waitForPanelChange() {
   });
 }
 
-function emitStatusSummary(health = lastHealthSnapshot) {
+function bumpPanelVersion() {
   panelVersion++;
   for (const finish of panelWaiters) finish();
+}
+
+function buildStatusSummaryPayload(health = lastHealthSnapshot) {
   const lastRecall = recallManager.getAudit('');
   const cap = captureManager.getSessionStats('');
   const connected = health?.ok === true ? true : (health?.ok === false ? false : null);
-  notifyHost('ov/status-summary', {
+  return {
     connected,
     latencyMs: health?.latencyMs ?? null,
     recallCount: lastRecall ? lastRecall.count : 0,
     pendingMessages: cap ? cap.totalPendingMessages : 0,
     working: activeWorkCount > 0,
-  });
+  };
+}
+
+function emitToolbarStatus(health = lastHealthSnapshot, { force = false } = {}) {
+  const payload = buildStatusSummaryPayload(health);
+  const key = JSON.stringify([
+    payload.connected,
+    payload.recallCount,
+    payload.pendingMessages,
+    payload.working,
+    payload.latencyMs === null,
+  ]);
+  if (!force && key === lastToolbarSummaryKey) return;
+  lastToolbarSummaryKey = key;
+  notifyHost('ov/status-summary', payload);
+}
+
+function emitStatusSummary(health = lastHealthSnapshot, { panelChanged = false, forceStatus = false } = {}) {
+  if (panelChanged) bumpPanelVersion();
+  emitToolbarStatus(health, { force: forceStatus });
 }
 
 async function runWithWorking(fn) {
   activeWorkCount++;
-  if (activeWorkCount === 1) emitStatusSummary();
+  if (activeWorkCount === 1) emitToolbarStatus();
   try {
     return await fn();
   } finally {
     activeWorkCount = Math.max(0, activeWorkCount - 1);
-    if (activeWorkCount === 0) emitStatusSummary();
+    if (activeWorkCount === 0) emitToolbarStatus();
   }
 }
+
+function ensureAuxiliaryRemoteState(endpoint) {
+  if (!currentConfig.enabled || normalizeEndpoint(currentConfig.endpoint) !== endpoint) return;
+  if (!lastSystemStatusSnapshot) {
+    void getSystemStatus(currentConfig, 4000)
+      .then((sys) => {
+        if (sys && sys.ok && normalizeEndpoint(currentConfig.endpoint) === endpoint) {
+          lastSystemStatusSnapshot = sys;
+        }
+      })
+      .catch(() => {});
+  }
+  if (!mcpClient.mcpSessionId || !Array.isArray(mcpClient.liveTools) || mcpClient.liveTools.length === 0) {
+    void warmMcpSession('', false);
+  }
+}
+
+function handleRemoteActivity(event) {
+  if (!event || !event.endpoint) return;
+  const currentEndpoint = normalizeEndpoint(currentConfig.endpoint);
+  if (!currentEndpoint || event.endpoint !== currentEndpoint) return;
+
+  if (event.ok) {
+    const at = Number(event.at) || Date.now();
+    lastRemoteOk = { endpoint: currentEndpoint, at };
+    if (event.apiPath !== '/health') {
+      const prevHealth = lastHealthSnapshot;
+      const wasHealthy = prevHealth?.ok === true && normalizeEndpoint(prevHealth.endpoint) === currentEndpoint;
+      lastHealthSnapshot = {
+        ...(wasHealthy ? prevHealth : {}),
+        ok: true,
+        endpoint: currentConfig.endpoint,
+        status: event.status || 200,
+        latencyMs: Number.isFinite(event.latencyMs) ? event.latencyMs : (prevHealth?.latencyMs ?? null),
+        checkedAt: at,
+        error: '',
+      };
+      if (!wasHealthy) {
+        emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
+      }
+      if (event.apiPath !== '/api/v1/system/status' && event.apiPath !== '/mcp') {
+        ensureAuxiliaryRemoteState(currentEndpoint);
+      }
+    }
+    return;
+  }
+
+  const isRecall404 = event.apiPath === '/api/v1/search/recall' && event.status === 404;
+  const isFailure =
+    !isRecall404 &&
+    (event.apiPath === '/health' ||
+      event.transportError ||
+      event.invalidResponse ||
+      event.status === 0 ||
+      event.status === 401 ||
+      event.status === 403 ||
+      event.status >= 500);
+  if (isFailure) {
+    lastRemoteOk = { endpoint: '', at: 0 };
+  }
+}
+
+setRemoteActivityListener(handleRemoteActivity);
 
 async function probeHealth() {
   if (healthProbeInFlight) return healthProbeInFlight;
   healthProbeInFlight = (async () => {
     const startedAt = Date.now();
     const endpoint = currentConfig.endpoint;
+    const prevHealth = lastHealthSnapshot;
     const res = await getHealth(currentConfig, 5000);
     const now = Date.now();
     const latencyMs = now - startedAt;
     const result = res.ok
       ? { ok: true, endpoint, status: res.status || 200, latencyMs, checkedAt: now, result: res.result, error: '' }
       : { ok: false, endpoint, status: res.status || 0, latencyMs, checkedAt: now, error: res.error?.message || `HTTP ${res.status || 0}` };
+    const healthChanged =
+      !prevHealth ||
+      prevHealth.ok !== result.ok ||
+      prevHealth.status !== result.status ||
+      prevHealth.error !== result.error ||
+      normalizeEndpoint(prevHealth.endpoint) !== normalizeEndpoint(result.endpoint);
     lastHealthSnapshot = result;
-    emitStatusSummary(result);
-    if (res.ok && !lastSystemStatusSnapshot) {
-      void getSystemStatus(currentConfig, 4000)
-        .then((sys) => {
-          if (sys && sys.ok) lastSystemStatusSnapshot = sys;
-        })
-        .catch(() => {});
-    }
-    if (res.ok && (!mcpClient.mcpSessionId || !Array.isArray(mcpClient.liveTools) || mcpClient.liveTools.length === 0)) {
-      void warmMcpSession('', false);
+    emitStatusSummary(result, { panelChanged: healthChanged, forceStatus: true });
+    if (res.ok) {
+      ensureAuxiliaryRemoteState(normalizeEndpoint(endpoint));
     }
     return result;
   })().finally(() => {
@@ -463,6 +591,7 @@ async function executeLocalTool(name, args, actorPeer, cindySessionId) {
       return { isError: true, content: [{ type: 'text', text: `Commit 失败：${res.error || '未知错误'}` }] };
     }
     flushPersistNotification();
+    emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
     return {
       content: [{ type: 'text', text: JSON.stringify({ sessionId: localSid, commit: res.result, session: res.session }, null, 2) }],
       structuredContent: { sessionId: localSid, commit: res.result, session: res.session },
@@ -609,7 +738,7 @@ function saveRecallAudit(audit) {
   recallManager.storeAudit(audit);
   if (recallManager.getAudit(audit.sessionId) !== audit) return;
   schedulePersist({ upsertAudits: [audit] });
-  emitStatusSummary();
+  emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
 }
 
 function observeRecallReferences(previous, type, uris, text = '') {
@@ -857,6 +986,7 @@ async function handleUiMemoryAction(params) {
         prewarmManager.refresh(currentConfig, actorPeer.peerId),
         warmMcpSession(actorPeer.peerId, true),
       ]);
+      bumpPanelVersion();
       return { content: [{ type: 'text', text: 'Prewarm refreshed.' }], structuredContent: { ok: true, prewarm: entry } };
     }
 
@@ -873,11 +1003,12 @@ async function handleUiMemoryAction(params) {
             endpoint: currentConfig.endpoint,
             status: 200,
             latencyMs: Date.now() - startedAt,
+            checkedAt: Date.now(),
             error: '',
           };
         }
         flushPersistNotification();
-        emitStatusSummary(lastHealthSnapshot);
+        emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
         const text = res.skipped
           ? (res.held > 0 ? `当前没有可提交的已上传消息（另有 ${res.held} 条永久失败消息已隔离）。` : '没有待提交消息。')
           : (res.held > 0 ? `✓ 已提交当前会话（另有 ${res.held} 条永久失败消息已隔离）。` : '✓ 已提交当前会话至 OpenViking 提取记忆。');
@@ -890,7 +1021,7 @@ async function handleUiMemoryAction(params) {
     if (action === 'retry_pending') {
       const res = await captureManager.retryPendingItem(currentConfig, params.msgKey);
       flushPersistNotification();
-      emitStatusSummary(lastHealthSnapshot);
+      emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
       if (!res.ok) {
         return { isError: true, content: [{ type: 'text', text: `重试失败：${res.error}` }], structuredContent: res };
       }
@@ -900,7 +1031,7 @@ async function handleUiMemoryAction(params) {
     if (action === 'discard_pending') {
       const res = await captureManager.discardPendingItem(params.msgKey);
       flushPersistNotification();
-      emitStatusSummary(lastHealthSnapshot);
+      emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
       if (!res.ok) {
         return { isError: true, content: [{ type: 'text', text: `删除失败：${res.error}` }], structuredContent: res };
       }
@@ -989,13 +1120,28 @@ async function handleRequest(request) {
   const params = request.params || {};
 
   if (method === 'ov/init' || method === 'ov/set-config') {
+    const prevEndpoint = normalizeEndpoint(currentConfig.endpoint);
+    const prevApiKey = currentConfig.apiKey;
+    const prevEnabled = currentConfig.enabled;
     currentConfig = normalizeConfig(params.config || params);
+    const nextEndpoint = normalizeEndpoint(currentConfig.endpoint);
+    const authOrEndpointChanged =
+      nextEndpoint !== prevEndpoint ||
+      currentConfig.apiKey !== prevApiKey ||
+      currentConfig.enabled !== prevEnabled;
+    if (authOrEndpointChanged) {
+      lastRemoteOk = { endpoint: '', at: 0 };
+      lastSystemStatusSnapshot = null;
+      if (nextEndpoint !== prevEndpoint || currentConfig.apiKey !== prevApiKey) {
+        lastHealthSnapshot = null;
+      }
+    }
     mcpClient.invalidateIfEndpointChanged(currentConfig);
     if (currentConfig.enabled && currentConfig.endpoint) {
       void prewarmManager.refresh(currentConfig, '');
       void warmMcpSession('', method === 'ov/set-config');
     }
-    if (method === 'ov/set-config') emitStatusSummary();
+    if (method === 'ov/set-config') emitStatusSummary(lastHealthSnapshot, { panelChanged: true, forceStatus: true });
     return { ok: true, config: currentConfig };
   }
 
@@ -1010,7 +1156,7 @@ async function handleRequest(request) {
     void captureManager.sweepIdleAndRetry(currentConfig, { startup: true }).then((res) => {
       if (res.swept) {
         flushPersistNotification();
-        emitStatusSummary();
+        emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
       }
     });
     return { ok: true, hydrated: true };
@@ -1043,16 +1189,26 @@ async function handleRequest(request) {
         recordAudit: false,
       });
       if (result.audit) {
-        if (!lastHealthSnapshot || lastHealthSnapshot.ok !== true) {
+        const prevHealth = lastHealthSnapshot;
+        const currentEndpoint = normalizeEndpoint(currentConfig.endpoint);
+        const hadHealthy = prevHealth?.ok === true && normalizeEndpoint(prevHealth.endpoint) === currentEndpoint;
+        if (!hadHealthy) {
           lastHealthSnapshot = {
             ok: !result.audit.error,
             endpoint: currentConfig.endpoint,
             status: result.audit.error ? 0 : 200,
             latencyMs: result.audit.latencyMs,
+            checkedAt: Date.now(),
             error: result.audit.error || '',
           };
         }
-        emitStatusSummary(lastHealthSnapshot);
+        const healthChanged =
+          !prevHealth ||
+          prevHealth.ok !== lastHealthSnapshot.ok ||
+          prevHealth.status !== lastHealthSnapshot.status ||
+          prevHealth.error !== lastHealthSnapshot.error ||
+          normalizeEndpoint(prevHealth.endpoint) !== normalizeEndpoint(lastHealthSnapshot.endpoint);
+        emitStatusSummary(lastHealthSnapshot, { panelChanged: healthChanged });
       }
       return result;
     });
@@ -1086,6 +1242,7 @@ async function handleRequest(request) {
   if (method === 'ov/host-event') {
     const workTask = async () => {
       const data = params.data || {};
+      const persistCountBefore = persistMutationSeq;
       const replyEvidence = params.name === 'did-message-created' && data.role === 'assistant' && data.sessionId
         ? finalizeReplyEvidence(data)
         : null;
@@ -1095,8 +1252,11 @@ async function handleRequest(request) {
       }
       await captureManager.handleHostEvent(currentConfig, params, (workdir) => resolveWorkspacePeer(workdir, data.workdirIsLocal === true));
       await replyEvidence;
-      flushPersistNotification();
-      emitStatusSummary();
+      if (shouldFlushHostEventImmediately(params.name, data)) {
+        flushPersistNotification();
+      }
+      const panelChanged = persistMutationSeq !== persistCountBefore;
+      emitStatusSummary(lastHealthSnapshot, { panelChanged });
       return { ok: true };
     };
     return params.name === 'did-turn-end' ? await runWithWorking(workTask) : await workTask();
@@ -1128,50 +1288,89 @@ const sweepTimer = setInterval(() => {
   void captureManager.sweepIdleAndRetry(currentConfig).then((res) => {
     if (res.swept > 0 || res.committed > 0) {
       flushPersistNotification();
-      emitStatusSummary();
+      emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
     }
   });
 }, 60 * 1000);
 if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
 
-// Resident 45s background health check so unified toolbar entry reflects live connectivity without manual click
+// Resident 45s background health check; skipped when a recent remote request already proved connectivity
 const healthTimer = setInterval(() => {
-  if (currentConfig.enabled && currentConfig.endpoint) {
-    void probeHealth();
-  }
-}, 45 * 1000);
+  if (!currentConfig.enabled || !currentConfig.endpoint) return;
+  const endpoint = normalizeEndpoint(currentConfig.endpoint);
+  const recentRemoteOk =
+    lastHealthSnapshot?.ok === true &&
+    normalizeEndpoint(lastHealthSnapshot.endpoint) === endpoint &&
+    lastRemoteOk.endpoint === endpoint &&
+    lastRemoteOk.at > 0 &&
+    (Date.now() - lastRemoteOk.at) < REMOTE_ACTIVITY_FRESH_MS;
+  if (recentRemoteOk) return;
+  void probeHealth();
+}, HEALTH_POLL_INTERVAL_MS);
 if (typeof healthTimer.unref === 'function') healthTimer.unref();
 
-readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+const pendingLineTasks = new Set();
+let stdinClosed = false;
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
   if (!line || !line.trim()) return;
-  let request;
-  try {
-    request = JSON.parse(line);
-  } catch {
-    writeLine({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-    return;
-  }
-
-  if (request.id === undefined || request.id === null) {
+  const task = (async () => {
+    let request;
     try {
-      await handleRequest(request);
+      request = JSON.parse(line);
     } catch {
-      // ignore notification failure
+      writeLine({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
     }
-    return;
-  }
 
-  try {
-    const result = await handleRequest(request);
-    writeLine({ jsonrpc: '2.0', id: request.id, result });
-  } catch (err) {
-    writeLine({
-      jsonrpc: '2.0',
-      id: request.id,
-      error: {
-        code: typeof err.code === 'number' ? err.code : -32000,
-        message: err instanceof Error ? err.message : String(err),
-      },
-    });
+    if (request.id === undefined || request.id === null) {
+      try {
+        await handleRequest(request);
+      } catch {
+        // ignore notification failure
+      }
+      return;
+    }
+
+    try {
+      const result = await handleRequest(request);
+      writeLine({ jsonrpc: '2.0', id: request.id, result });
+    } catch (err) {
+      writeLine({
+        jsonrpc: '2.0',
+        id: request.id,
+        error: {
+          code: typeof err.code === 'number' ? err.code : -32000,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
+    }
+  })();
+
+  pendingLineTasks.add(task);
+  void task.finally(() => {
+    pendingLineTasks.delete(task);
+    if (stdinClosed && pendingLineTasks.size === 0) {
+      flushPersistNotification();
+    }
+  });
+});
+
+rl.on('close', () => {
+  stdinClosed = true;
+  if (pendingLineTasks.size === 0) {
+    flushPersistNotification();
   }
 });
+
+process.on('beforeExit', () => {
+  flushPersistNotification();
+});
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    flushPersistNotification();
+    process.exit(0);
+  });
+}

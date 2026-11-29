@@ -816,6 +816,185 @@ async function main() {
       child.kill();
     });
 
+    await test('worker optimizes persist debounce, panel wakeups, and remote-activity health polling', async () => {
+      const workerPath = path.join(PLUGIN_DIR, 'node', 'worker.cjs');
+      const preload = `
+        let clockOffsetMs = 0;
+        let forceRemoteFail = false;
+        let healthPollFn = null;
+        const realDateNow = Date.now.bind(Date);
+        Date.now = () => realDateNow() + clockOffsetMs;
+        const realSetInterval = globalThis.setInterval.bind(globalThis);
+        globalThis.setInterval = (fn, ms, ...args) => {
+          if (ms === 45000 && typeof fn === 'function') {
+            healthPollFn = fn;
+          }
+          return realSetInterval(fn, ms, ...args);
+        };
+        globalThis.cindy = {
+          fetch: async ({ url, method = 'GET', headers = {}, body }) => {
+            if (forceRemoteFail) {
+              return { ok: true, status: 500, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'error', error: { message: 'Injected 500' } }) };
+            }
+            const resp = await fetch(url, { method, headers, body });
+            const text = await resp.text();
+            const hdrObj = {};
+            resp.headers.forEach((v, k) => { hdrObj[k] = v; });
+            return { ok: true, status: resp.status, headers: hdrObj, body: text };
+          },
+          host: { call: async () => ({ content: [{ type: 'text', text: JSON.stringify({ messages: [] }) }] }) }
+        };
+        process.on('message', (msg) => {
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'advance-clock') {
+            clockOffsetMs += Number(msg.ms) || 0;
+          } else if (msg.type === 'set-remote-fail') {
+            forceRemoteFail = Boolean(msg.value);
+          } else if (msg.type === 'run-health-timer' && healthPollFn) {
+            healthPollFn();
+          }
+        });
+        require(${JSON.stringify(workerPath)});
+      `;
+      const child = spawn(process.execPath, ['-e', preload], { stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
+      const pending = new Map();
+      const notifications = [];
+      let buf = '';
+      const exitPromise = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.id != null && pending.has(msg.id)) {
+            const { resolve, reject } = pending.get(msg.id);
+            pending.delete(msg.id);
+            if (msg.error) reject(new Error(msg.error.message));
+            else resolve(msg.result);
+          } else if (msg.id == null && msg.method) {
+            notifications.push(msg);
+          }
+        }
+      });
+
+      let rpcId = 1;
+      const rpc = (method, params) => new Promise((resolve, reject) => {
+        const id = rpcId++;
+        pending.set(id, { resolve, reject });
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+      try {
+        await rpc('ov/init', { config: { endpoint: mock.baseUrl, recall_timeout_ms: 1500, commit_token_threshold: 99999 } });
+        await rpc('ov/probe-health', {});
+
+        // Item 2a: rapid did-message-created events coalesce into 1 debounced ov/persist (~500ms)
+        notifications.length = 0;
+        await rpc('ov/host-event', { name: 'did-message-created', data: { sessionId: 's-deb', messageId: 'm-d1', role: 'user', content: 'First rapid message' } });
+        await rpc('ov/host-event', { name: 'did-message-created', data: { sessionId: 's-deb', messageId: 'm-d2', role: 'assistant', content: 'Second rapid message' } });
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(notifications.filter((n) => n.method === 'ov/persist').length, 0);
+        await new Promise((r) => setTimeout(r, 550));
+        const coalesced = notifications.filter((n) => n.method === 'ov/persist');
+        assert.equal(coalesced.length, 1);
+        assert.equal(coalesced[0].params.upsertPending.length, 2);
+
+        // Item 2a: did-turn-end, compaction (did-native-recovery), and archive flush immediately
+        notifications.length = 0;
+        await rpc('ov/host-event', { name: 'did-message-created', data: { sessionId: 's-deb', messageId: 'm-d3', role: 'user', content: 'Flush on turn end' } });
+        assert.equal(notifications.filter((n) => n.method === 'ov/persist').length, 0);
+        await rpc('ov/host-event', { name: 'did-turn-end', data: { sessionId: 's-deb' } });
+        assert.equal(notifications.filter((n) => n.method === 'ov/persist').length, 1);
+
+        notifications.length = 0;
+        await rpc('ov/host-event', { name: 'did-message-created', data: { sessionId: 's-deb', messageId: 'm-d4', role: 'user', content: 'Flush on compaction' } });
+        await rpc('ov/host-event', { name: 'did-native-recovery', data: { sessionId: 's-deb' } });
+        assert.equal(notifications.filter((n) => n.method === 'ov/persist').length, 1);
+
+        notifications.length = 0;
+        await rpc('ov/host-event', { name: 'did-message-created', data: { sessionId: 's-deb', messageId: 'm-d5', role: 'user', content: 'Flush on archive' } });
+        await rpc('ov/host-event', { name: 'did-session-archived', data: { sessionId: 's-deb' } });
+        assert.equal(notifications.filter((n) => n.method === 'ov/persist').length, 1);
+
+        // Item 3a: runWithWorking and no-op host events notify toolbar working state without waking panel waitAfter
+        const curUi = await rpc('ov/ui-state', { sessionId: 's-deb', fast: true });
+        const wait = rpc('ov/ui-state', { sessionId: 's-deb', fast: true, waitAfter: curUi.structuredContent.revision });
+        notifications.length = 0;
+        await rpc('ov/host-event', { name: 'did-noop-event', data: {} });
+        await rpc('ov/tool', { tool: 'ov_search', args: { query: 'Test remote activity' }, sessionContext: { session_id: 's-deb' } });
+        const summaryMsgs = notifications.filter((n) => n.method === 'ov/status-summary');
+        assert.equal(summaryMsgs.some((n) => n.params.working === true), true);
+        assert.equal(summaryMsgs.some((n) => n.params.working === false), true);
+        const prematureWake = await Promise.race([wait.then(() => true), new Promise((r) => setTimeout(() => r(false), 60))]);
+        assert.equal(prematureWake, false);
+        await rpc('ov/record-recall-audit', {
+          audit: { sessionId: 's-deb', ts: Date.now(), count: 1, items: [{ uri: 'viking://user/default/memories/a.md', score: 0.9 }] },
+        });
+        const woken = await wait;
+        assert.notEqual(woken.structuredContent.revision, curUi.structuredContent.revision);
+
+        // Item 3b: skip 45s health poll within 60s of recent HTTP 2xx, force ov/probe-health, invalidate on >60s / failure / endpoint change
+        const countHealth = () => mock.requests.filter((r) => r.url === '/health').length;
+        await rpc('ov/tool', { tool: 'ov_search', args: { query: 'Fresh HTTP 200' }, sessionContext: { session_id: 's-deb' } });
+        const h1 = countHealth();
+        child.send({ type: 'run-health-timer' });
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(countHealth(), h1);
+
+        // Explicit probe never skipped
+        await rpc('ov/probe-health', {});
+        assert.equal(countHealth(), h1 + 1);
+
+        // Still skipped while < 60s
+        await rpc('ov/tool', { tool: 'ov_search', args: { query: 'Still fresh' }, sessionContext: { session_id: 's-deb' } });
+        const h2 = countHealth();
+        child.send({ type: 'run-health-timer' });
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(countHealth(), h2);
+
+        // Expired after 65s (> 60s)
+        child.send({ type: 'advance-clock', ms: 65000 });
+        child.send({ type: 'run-health-timer' });
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(countHealth(), h2 + 1);
+
+        // Invalidated after HTTP 500 error
+        await rpc('ov/tool', { tool: 'ov_search', args: { query: 'Recover fresh window' }, sessionContext: { session_id: 's-deb' } });
+        const h3 = countHealth();
+        child.send({ type: 'set-remote-fail', value: true });
+        await rpc('ov/search-memory', { sessionId: 's-deb', query: 'Trigger 500' });
+        child.send({ type: 'set-remote-fail', value: false });
+        child.send({ type: 'run-health-timer' });
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(countHealth(), h3 + 1);
+
+        // Invalidated after endpoint change
+        await rpc('ov/tool', { tool: 'ov_search', args: { query: 'Refresh on current endpoint' }, sessionContext: { session_id: 's-deb' } });
+        const h4 = countHealth();
+        const port = new URL(mock.baseUrl).port;
+        await rpc('ov/set-config', { config: { endpoint: `http://localhost:${port}`, recall_timeout_ms: 1500 } });
+        child.send({ type: 'run-health-timer' });
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(countHealth(), h4 + 1);
+
+        // Item 2a safeguard: pending buffered persist flushes cleanly when stdin closes
+        notifications.length = 0;
+        await rpc('ov/host-event', { name: 'did-message-created', data: { sessionId: 's-exit', messageId: 'm-exit-1', role: 'user', content: 'Flush on stdin close' } });
+        assert.equal(notifications.filter((n) => n.method === 'ov/persist').length, 0);
+        child.stdin.end();
+        child.disconnect();
+        await Promise.race([exitPromise, new Promise((_, rej) => setTimeout(() => rej(new Error('worker did not exit')), 400))]);
+        const exitPersist = notifications.filter((n) => n.method === 'ov/persist');
+        assert.equal(exitPersist.length, 1);
+        assert.equal(exitPersist[0].params.upsertPending[0].messageId, 'm-exit-1');
+      } finally {
+        if (child.exitCode === null) child.kill();
+      }
+    });
+
     await test('main.js deadline guard & fast uri-guard protect 2s turn budget', async () => {
       const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
       const sent = [];
@@ -910,18 +1089,28 @@ async function main() {
         ['Write', { file_path: virtualPath, content: 'text' }, 'deny'],
         ['Edit', { path: virtualPath, old_string: 'old', new_string: '' }, 'deny'],
         ['Bash', { command: `cat '${virtualPath}'` }, 'deny'],
+        ['Bash', { command: '# ' + 'x'.repeat(3000) + `\ncat '${virtualPath}'` }, 'deny'],
         ['Bash', { command: `ov read '${virtualPath}'` }, 'allow'],
+        ['Bash', { command: `echo '{{ov_privacy:${virtualPath}}}'` }, 'allow'],
         ['Write', { file_path: 'a.md', content: virtualPath }, 'allow'],
+        ['Read', { filepath: virtualPath }, 'deny'],
         ['LS', { path: virtualPath }, 'deny'],
         ['list_dir', { DirectoryPath: virtualPath }, 'deny'],
+        ['Glob', { pattern: virtualPath }, 'deny'],
+        ['Glob', { pattern: '**/*.md', path: '/workspace' }, 'allow'],
+        ['Grep', { pattern: 'viking://', path: '/workspace' }, 'allow'],
+        ['Grep', { pattern: 'foo', path: virtualPath }, 'deny'],
         ['ripgrep', { path: virtualPath, pattern: 'foo' }, 'deny'],
         ['CustomLocalTool', { target: virtualPath }, 'deny'],
+        ['CustomUriTool', { target_uri: virtualPath }, 'deny'],
         ['apply_patch', { patch: `*** Update File: ${virtualPath}\n-a\n+b` }, 'deny'],
         ['apply_patch', { patch: `*** Update File: README.md\n+See ${virtualPath}` }, 'allow'],
         ['write_to_file', { TargetFile: virtualPath, CodeContent: 'x' }, 'deny'],
         ['mcp__cindy-openviking__ov_read', { uri: virtualPath }, 'allow'],
         ['ghost_call', { ghost_id: 'cindy-openviking', tool: 'ov_read', args: { uri: virtualPath } }, 'allow'],
         ['ghost_call', { ghost_id: 'other-plugin', tool: 'read', args: { uri: virtualPath } }, 'deny'],
+        ['ghost_call', { ghost_id: 'other-plugin', tool: 'bash', args: { command: `cat '${virtualPath}'` } }, 'deny'],
+        ['ghost_call', { ghost_id: 'obsidian-vault', tool: 'write_note', args: { path: 'notes/ref.md', content: `Ref ${virtualPath} `.repeat(20) } }, 'allow'],
       ]) {
         const hookId = `uri-${sent.length}`;
         await hostHandler({ type: 'event', name: 'will-tool-call', hookId, data: { toolName, input } });
@@ -1028,12 +1217,35 @@ async function main() {
         method: 'ov/status-summary',
         params: { connected: true, latencyMs: 88, recallCount: 3, pendingMessages: 1, working: false },
       });
+      const badgeCountBeforeDup = badgeTitles.filter((entry) => entry.id === 'toolbar-ov').length;
+      await hostHandler({
+        type: 'event',
+        name: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: true, latencyMs: 99, recallCount: 3, pendingMessages: 1, working: false },
+      });
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').length, badgeCountBeforeDup);
+
       await hostHandler({
         type: 'event',
         name: 'node-notification',
         method: 'ov/status-summary',
         params: { connected: true, latencyMs: 88, recallCount: 3, pendingMessages: 1, working: true },
       });
+      const countAtWorkStart = badgeTitles.filter((entry) => entry.id === 'toolbar-ov').length;
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').at(-1).title, 'OpenViking ⏳');
+      // Wait >360ms to confirm blinking interval timer was removed cleanly
+      await new Promise((r) => setTimeout(r, 420));
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').length, countAtWorkStart);
+
+      await hostHandler({
+        type: 'event',
+        name: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: false, latencyMs: null, recallCount: 3, pendingMessages: 1, working: true },
+      });
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').at(-1).title, 'OpenViking · 离线 ⏳');
+
       await hostHandler({
         type: 'event',
         name: 'node-notification',
@@ -1053,7 +1265,7 @@ async function main() {
         true,
       );
       assert.equal(
-        badgeTitles.some((b) => b.id === 'toolbar-ov' && b.title.includes('⚪')),
+        badgeTitles.some((b) => b.id === 'toolbar-ov' && b.title === 'OpenViking ⏳'),
         true,
       );
       await hostHandler({

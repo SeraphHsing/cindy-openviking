@@ -1193,10 +1193,10 @@ pre.viewer {
           fast,
           ...(waitAfter ? { waitAfter } : {}),
         });
-        if (lifetime.signal.aborted || request !== stateRequest || scope !== getStateScope()) return;
+        if (lifetime.signal.aborted || request !== stateRequest || scope !== getStateScope()) return null;
         const { generatedAt, revision, unchanged, ...snapshot } = next;
         panelRevision = revision || '';
-        if (unchanged) return;
+        if (unchanged) return { changed: false };
         const signature = JSON.stringify(snapshot);
         state = next;
         if (signature !== stateSignature) {
@@ -1204,13 +1204,30 @@ pre.viewer {
           savePanelCaches(sid, state);
           renderAll();
         }
+        return { changed: true };
       } catch (err) {
         if (waitAfter) throw err;
         if (!silent && !lifetime.signal.aborted) showToast('加载状态失败：' + err.message);
+        return null;
       } finally {
         if (!silent && !lifetime.signal.aborted) $('#refresh-btn').disabled = false;
         if (!waitAfter && --foregroundRefreshes === 0) queueMicrotask(watchPanelState);
       }
+    }
+
+    function sleepAbortable(ms) {
+      if (lifetime.signal.aborted) return Promise.resolve();
+      return new Promise((resolve) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          lifetime.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        lifetime.signal.addEventListener('abort', onAbort, { once: true });
+      });
     }
 
     async function watchPanelState() {
@@ -1219,10 +1236,14 @@ pre.viewer {
       try {
         while (!lifetime.signal.aborted && !document.hidden && panelRevision && !foregroundRefreshes) {
           try {
-            await refreshState(false, { fast: true, silent: true, waitAfter: panelRevision });
+            const outcome = await refreshState(false, { fast: true, silent: true, waitAfter: panelRevision });
+            if (lifetime.signal.aborted || document.hidden || foregroundRefreshes) break;
+            if (outcome && outcome.changed) {
+              await sleepAbortable(1500);
+            }
           } catch {
             if (lifetime.signal.aborted) return;
-            await new Promise((resolve) => setTimeout(resolve, 2500));
+            await sleepAbortable(2500);
           }
         }
       } finally {
