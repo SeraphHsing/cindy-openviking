@@ -343,7 +343,8 @@
         {
           "id": "toolbar-ov",
           "title": "OpenViking ⚪",
-          "position": "composer.toolbar",
+          "position": "statusbar",
+          "kind": "button",
           "view": "ov-popover",
           "presentation": "popover"
         },
