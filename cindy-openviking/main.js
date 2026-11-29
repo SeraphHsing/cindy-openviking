@@ -172,11 +172,11 @@ async function initLibraryAndHydrate() {
     const uvRes = await cindy.library({ op: 'db.userVersion', dbPath: DB_PATH }).catch(() => null);
     const currentVersion = uvRes && uvRes.ok ? Number(uvRes.userVersion || 0) : 0;
 
-    if (currentVersion < 1) {
+    if (currentVersion < 2) {
       const migrated = await cindy.library({
         op: 'db.migrate',
         dbPath: DB_PATH,
-        targetVersion: 1,
+        targetVersion: 2,
         steps: [
           {
             toVersion: 1,
@@ -208,13 +208,26 @@ async function initLibraryAndHydrate() {
                 peer_id TEXT DEFAULT '',
                 created_at INTEGER DEFAULT 0,
                 attempts INTEGER DEFAULT 0,
-                next_retry_at INTEGER DEFAULT 0
+                next_retry_at INTEGER DEFAULT 0,
+                last_status INTEGER DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                held_at INTEGER DEFAULT 0,
+                hold_reason TEXT DEFAULT ''
               )`,
               `CREATE TABLE IF NOT EXISTS ov_recall_audit (
                 session_id TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL,
                 updated_at INTEGER DEFAULT 0
               )`,
+            ],
+          },
+          {
+            toVersion: 2,
+            sql: [
+              "ALTER TABLE ov_pending ADD COLUMN last_status INTEGER DEFAULT 0",
+              "ALTER TABLE ov_pending ADD COLUMN last_error TEXT DEFAULT ''",
+              "ALTER TABLE ov_pending ADD COLUMN held_at INTEGER DEFAULT 0",
+              "ALTER TABLE ov_pending ADD COLUMN hold_reason TEXT DEFAULT ''",
             ],
           },
         ],
@@ -225,7 +238,7 @@ async function initLibraryAndHydrate() {
 
     const [sessionRows, pendingRows, auditRes] = await Promise.all([
       readCaptureRows('SELECT session_id, ov_session_id, engine, workdir, peer_id, history_cursor, last_message_id, est_pending_tokens, server_pending_tokens, commit_count, last_activity_at, last_commit_at, state, last_error FROM ov_sessions ORDER BY last_activity_at DESC, session_id'),
-      readCaptureRows('SELECT msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at FROM ov_pending ORDER BY created_at, rowid'),
+      readCaptureRows('SELECT msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at, last_status, last_error, held_at, hold_reason FROM ov_pending ORDER BY created_at, rowid'),
       cindy.library({
         op: 'db.exec',
         dbPath: DB_PATH,
@@ -261,6 +274,10 @@ async function initLibraryAndHydrate() {
       createdAt: Number(r.created_at) || 0,
       attempts: Number(r.attempts) || 0,
       nextRetryAt: Number(r.next_retry_at) || 0,
+      lastStatus: Number(r.last_status) || 0,
+      lastError: r.last_error || '',
+      heldAt: Number(r.held_at) || 0,
+      holdReason: r.hold_reason || '',
     }));
 
     const audits = (auditRes?.rows || [])
@@ -330,8 +347,8 @@ function enqueuePersist(payload) {
         if (!m || !m.msgKey) continue;
         statements.push({
           sql: `INSERT OR REPLACE INTO ov_pending (
-            msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at, last_status, last_error, held_at, hold_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           params: [
             m.msgKey,
             m.sessionId,
@@ -343,6 +360,10 @@ function enqueuePersist(payload) {
             Number(m.createdAt) || now,
             Number(m.attempts) || 0,
             Number(m.nextRetryAt) || 0,
+            Number(m.lastStatus) || 0,
+            m.lastError || '',
+            Number(m.heldAt) || 0,
+            m.holdReason || '',
           ],
         });
       }
@@ -374,17 +395,79 @@ function containsVikingUri(obj) {
   return false;
 }
 
+function isOpenVikingTool(toolName, input) {
+  const name = String(toolName || '').trim();
+  if (!name) return false;
+  if (/(?:^|[:_./-])(?:ov_search|ov_remember|ov_read|list_tools|call_tool|ui_get_state|ui_memory_action)$/i.test(name)) {
+    return true;
+  }
+  if (/(?:^|[:_./-])cindy[-_]openviking(?:$|[:_./-])/i.test(name)) {
+    return true;
+  }
+  if (/(?:^|[:_./-])(?:ghost_call|ghost_manual|ghost_info)$/i.test(name)) {
+    return String(input?.ghost_id || '').trim() === 'cindy-openviking';
+  }
+  return false;
+}
+
+function extractPathLikeFields(entry) {
+  if (!entry || typeof entry !== 'object') return [];
+  return [
+    entry.path,
+    entry.file_path,
+    entry.filePath,
+    entry.TargetFile,
+    entry.target_file,
+    entry.DirectoryPath,
+    entry.directory_path,
+    entry.SearchPath,
+    entry.SearchDirectory,
+    entry.filename,
+    entry.file,
+    entry.uri,
+    entry.uris,
+    entry.target,
+    entry.dest,
+    entry.destination,
+    entry.src,
+    entry.source,
+    entry.notebook_path,
+    entry.notebookPath,
+    entry.paths,
+    entry.files,
+  ];
+}
+
 function usesVikingUriAsLocalPath(toolName, input) {
-  if (/^(bash|shell|terminal|run_command|exec_command|powershell)$/i.test(toolName)) {
-    const command = typeof input === 'string' ? input : input?.command || input?.cmd || '';
-    if (/^\s*ov(?:\.exe)?\s/i.test(command) && !/[;&|<>`$\r\n]/.test(command)) return false;
-    return containsVikingUri(command);
+  const name = String(toolName || '').trim();
+  if (isOpenVikingTool(name, input)) return false;
+
+  if (/^(?:bash|bash_tool|shell|terminal|run_command|exec_command|exec|powershell|pwsh|cmd|sh|zsh)$/i.test(name)) {
+    const command = typeof input === 'string' ? input : input?.command || input?.cmd || input?.CommandLine || input?.script || '';
+    if (/^\s*(?:"[^"]*[/\\])?ov(?:\.exe)?\s/i.test(command) && !/[;&|<>`$\r\n]/.test(command)) return false;
+    return containsVikingUri(command) || containsVikingUri(input);
   }
-  if (/^(write|write_file|edit|edit_file|multiedit|multi_edit|replace)$/i.test(toolName)) {
-    const filePaths = (entry) => [entry?.path, entry?.file_path, entry?.filePath, entry?.filename, entry?.paths];
-    return containsVikingUri(filePaths(input)) || (Array.isArray(input?.edits) && input.edits.some((edit) => containsVikingUri(filePaths(edit))));
+
+  if (/^(?:write|write_file|write_to_file|create_file|edit|edit_file|multiedit|multi_edit|replace|replace_file_content|multi_replace_file_content|notebook_edit|notebookedit)$/i.test(name)) {
+    return (
+      containsVikingUri(extractPathLikeFields(input)) ||
+      (Array.isArray(input?.edits) && input.edits.some((edit) => containsVikingUri(extractPathLikeFields(edit)))) ||
+      (Array.isArray(input?.ReplacementChunks) && input.ReplacementChunks.some((chunk) => containsVikingUri(extractPathLikeFields(chunk)))) ||
+      (Array.isArray(input?.changes) && input.changes.some((change) => containsVikingUri(extractPathLikeFields(change))))
+    );
   }
-  return /^(read|read_file|view_file|grep|glob|find_by_name|grep_search)$/i.test(toolName) && containsVikingUri(input);
+
+  if (/^(?:apply_patch|patch)$/i.test(name)) {
+    if (containsVikingUri(extractPathLikeFields(input))) return true;
+    const patchText = typeof input === 'string' ? input : input?.patch || input?.input || input?.diff || '';
+    return /^(?:\*\*\*\s+(?:Add|Update|Delete|Move to)\s+File:|---|\+\+\+)\s+.*viking:\/\//im.test(String(patchText));
+  }
+
+  if (/^(?:task|agent|todowrite|todo_write|askuserquestion|ask_user_question|ask_question|update_steps|send_message|exitplanmode|exit_plan_mode|enterplanmode|enter_plan_mode)$/i.test(name)) {
+    return containsVikingUri(extractPathLikeFields(input));
+  }
+
+  return containsVikingUri(input);
 }
 
 function raceWithBudget(promise, budgetMs, fallbackValue) {
@@ -559,6 +642,68 @@ if (bc) {
   };
 }
 
+function sanitizeConfirmLabel(value, maxLen = 140) {
+  const clean = String(value || '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, maxLen - 1) + '…';
+}
+
+function buildSensitiveConfirmRequest(tool, cleanArgs, msg) {
+  if (tool !== 'call_tool') return null;
+  const opName = String(cleanArgs?.name || '').trim();
+  const opArgs = cleanArgs?.args && typeof cleanArgs.args === 'object' ? cleanArgs.args : null;
+  if (!opArgs) return null;
+
+  let spec = null;
+  if (opName === 'forget' && typeof opArgs.uri === 'string' && opArgs.uri.trim()) {
+    const uri = sanitizeConfirmLabel(opArgs.uri, 160);
+    const extra = opArgs.recursive ? '（含子目录）' : '';
+    spec = {
+      body: `永久删除 OpenViking 条目「${uri}」${extra}？此操作不可撤销。`,
+      confirmText: '确认删除',
+      cancelText: '取消',
+      danger: true,
+    };
+  } else if (opName === 'set_acl' && typeof opArgs.uri === 'string' && opArgs.uri.trim()) {
+    const uri = sanitizeConfirmLabel(opArgs.uri, 160);
+    spec = {
+      body: `修改 OpenViking 条目「${uri}」的 ACL 访问权限？`,
+      confirmText: '确认修改',
+      cancelText: '取消',
+      danger: true,
+    };
+  } else if (opName === 'privacy_resolve' && typeof opArgs.reference === 'string' && opArgs.reference.trim()) {
+    const ref = sanitizeConfirmLabel(opArgs.reference, 120);
+    spec = {
+      body: `解析脱敏凭证「${ref}」并返回明文给当前任务？`,
+      confirmText: '允许解析',
+      cancelText: '拒绝',
+      danger: false,
+    };
+  } else if (
+    opName === 'privacy_upsert' &&
+    typeof opArgs.category === 'string' && opArgs.category.trim() &&
+    typeof opArgs.target_key === 'string' && opArgs.target_key.trim()
+  ) {
+    const slot = sanitizeConfirmLabel(`${opArgs.category}/${opArgs.target_key}`, 120);
+    spec = {
+      body: `写入或更新 OpenViking 脱敏凭证「${slot}」？`,
+      confirmText: '确认写入',
+      cancelText: '取消',
+      danger: true,
+    };
+  }
+
+  if (!spec) return null;
+  return {
+    opName,
+    request: {
+      ...spec,
+      ...(msg?.mobilePageId ? { mobilePageId: msg.mobilePageId } : {}),
+    },
+  };
+}
+
 async function handleToolCall(msg) {
   try {
     const rawArgs = msg.args && typeof msg.args === 'object' ? { ...msg.args } : {};
@@ -567,6 +712,38 @@ async function handleToolCall(msg) {
     if (sessionContext?.session_id) {
       if (sessionContext.workdir_is_local === true && sessionContext.workdir) sessionWorkdirs.set(sessionContext.session_id, sessionContext.workdir);
       else sessionWorkdirs.delete(sessionContext.session_id);
+    }
+
+    const confirmSpec = buildSensitiveConfirmRequest(msg.tool, cleanArgs, msg);
+    if (confirmSpec) {
+      if (typeof cindy.confirm !== 'function') {
+        await cindy.send({
+          type: 'tool-result',
+          callId: msg.callId,
+          ok: true,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `敏感操作 "${confirmSpec.opName}" 需要宿主确认能力，当前环境未提供确认弹窗，已拒绝执行。` }],
+          },
+        });
+        return;
+      }
+      const confirmRes = await cindy.confirm(confirmSpec.request);
+      if (!confirmRes || !confirmRes.ok || !confirmRes.confirmed) {
+        const detail = confirmRes && !confirmRes.ok && confirmRes.errorCode
+          ? `（确认未完成：${confirmRes.errorCode}）`
+          : '（用户已取消）';
+        await cindy.send({
+          type: 'tool-result',
+          callId: msg.callId,
+          ok: true,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `敏感操作 "${confirmSpec.opName}" 未获确认${detail}，已中止执行。` }],
+          },
+        });
+        return;
+      }
     }
 
     let method = 'ov/tool';

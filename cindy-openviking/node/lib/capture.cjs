@@ -123,6 +123,24 @@ function isRetryableFailure(res) {
   return false;
 }
 
+function isAuthFailure(res) {
+  const status = Number(res?.status || 0);
+  return status === 401 || status === 403;
+}
+
+function isPermanentItemFailure(res) {
+  const status = Number(res?.status || 0);
+  return status >= 400 && status < 500 && !isRetryableFailure(res) && !isAuthFailure(res);
+}
+
+function formatHttpError(res) {
+  const status = Number(res?.status || 0);
+  const msg = String(res?.error?.message || '').trim();
+  if (msg && status) return `HTTP ${status}: ${msg}`.slice(0, 300);
+  if (msg) return msg.slice(0, 300);
+  return `HTTP ${status}`;
+}
+
 class CaptureManager {
   constructor({ onPersist } = {}) {
     this.onPersist = typeof onPersist === 'function' ? onPersist : () => {};
@@ -144,7 +162,13 @@ class CaptureManager {
     }
     for (const m of pending) {
       if (m && m.msgKey && m.sessionId) {
-        this.pending.push(m);
+        this.pending.push({
+          ...m,
+          lastStatus: Number(m.lastStatus) || 0,
+          lastError: String(m.lastError || ''),
+          heldAt: Number(m.heldAt) || 0,
+          holdReason: String(m.holdReason || ''),
+        });
         this.trackSeen(m.msgKey);
       }
     }
@@ -196,23 +220,34 @@ class CaptureManager {
   getSessionStats(sessionId = '') {
     const sid = sessionId || '';
     const st = sid ? this.sessions.get(sid) : null;
-    const sessionPending = sid
-      ? this.pending.filter((m) => m.sessionId === sid).length
-      : this.pending.length;
+    const totalHeld = this.pending.filter((m) => m.heldAt > 0).length;
+    const totalActive = this.pending.length - totalHeld;
+    const sessionItems = sid ? this.pending.filter((m) => m.sessionId === sid) : this.pending;
+    const sessionHeld = sessionItems.filter((m) => m.heldAt > 0).length;
+    const sessionActive = sessionItems.length - sessionHeld;
     return {
       totalSessions: this.sessions.size,
       totalPendingMessages: this.pending.length,
-      sessionPendingMessages: sessionPending,
+      totalActivePendingMessages: totalActive,
+      totalHeldMessages: totalHeld,
+      sessionPendingMessages: sessionItems.length,
+      sessionActivePendingMessages: sessionActive,
+      sessionHeldMessages: sessionHeld,
       currentSession: st || null,
     };
   }
 
   listSessionsSummary(limit = 20) {
     const arr = Array.from(this.sessions.values()).sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
-    return arr.slice(0, limit).map((s) => ({
-      ...s,
-      queuedCount: this.pending.filter((m) => m.sessionId === s.sessionId).length,
-    }));
+    return arr.slice(0, limit).map((s) => {
+      const items = this.pending.filter((m) => m.sessionId === s.sessionId);
+      const heldCount = items.filter((m) => m.heldAt > 0).length;
+      return {
+        ...s,
+        queuedCount: items.length - heldCount,
+        heldCount,
+      };
+    });
   }
 
   async withSessionLock(sessionId, fn) {
@@ -256,6 +291,10 @@ class CaptureManager {
       createdAt: Number(rawMsg.createdAt) || Date.now(),
       attempts: 0,
       nextRetryAt: 0,
+      lastStatus: 0,
+      lastError: '',
+      heldAt: 0,
+      holdReason: '',
     };
 
     this.trackSeen(msgKey);
@@ -367,7 +406,7 @@ class CaptureManager {
         await this.backfillGap(cfg, st);
         await this.flushAndForceCommit(cfg, sessionId, { reason: 'task-archived', markArchived: true });
       } else if (['completed', 'error', 'cancelled', 'interrupted'].includes(status) &&
-        this.pending.some((item) => item.sessionId === sessionId)) {
+        this.pending.some((item) => item.sessionId === sessionId && !(item.heldAt > 0))) {
         await this.flushAndMaybeCommit(cfg, sessionId);
       } else {
         this.onPersist({ upsertSessions: [st] });
@@ -384,22 +423,28 @@ class CaptureManager {
     return body;
   }
 
-  async flushSessionLocked(cfg, sessionId, { retryNow = false } = {}) {
+  async flushSessionLocked(cfg, sessionId, { retryNow = false, targetMsgKey = '' } = {}) {
     const st = this.sessions.get(sessionId);
-    if (!st) return { sent: 0, tokensAdded: 0 };
+    if (!st) return { sent: 0, tokensAdded: 0, heldAdded: 0 };
 
     const now = Date.now();
     const ready = [];
     for (const item of this.pending) {
       if (item.sessionId !== sessionId) continue;
+      if (targetMsgKey) {
+        if (item.msgKey === targetMsgKey) ready.push(item);
+        continue;
+      }
+      if (item.heldAt > 0) continue;
       if (!retryNow && item.nextRetryAt > now) break;
       ready.push(item);
     }
-    if (ready.length === 0) return { sent: 0, tokensAdded: 0 };
+    if (ready.length === 0) return { sent: 0, tokensAdded: 0, heldAdded: 0 };
 
     let totalSent = 0;
     let totalTokens = 0;
     let deliveryError = '';
+    let heldAdded = 0;
     const deliveredKeys = [];
 
     for (let i = 0; i < ready.length; i += BATCH_LIMIT) {
@@ -407,8 +452,8 @@ class CaptureManager {
       const wireMsgs = slice.map((m) => this.buildWirePayload(m));
       let res = await sendSessionMessagesBatch(cfg, st.ovSessionId, wireMsgs, st.peerId, 15000);
 
-      if (!res.ok && (res.status === 404 || res.status === 405)) {
-        // Fallback serial delivery when server lacks batch endpoint or route
+      if (!res.ok && (res.status === 404 || res.status === 405 || (slice.length > 1 && isPermanentItemFailure(res)))) {
+        // Fallback serial delivery when server lacks batch route or a batch contains a rejected 4xx item
         let serialOk = true;
         for (let j = 0; j < slice.length; j++) {
           const singleRes = await sendSessionMessage(cfg, st.ovSessionId, wireMsgs[j], st.peerId, 10000);
@@ -416,9 +461,12 @@ class CaptureManager {
             totalSent++;
             totalTokens += estimateTokens(slice[j].contentClean);
             deliveredKeys.push(slice[j].msgKey);
+          } else if (isPermanentItemFailure(singleRes)) {
+            this.holdItem(slice[j], singleRes);
+            heldAdded++;
           } else {
             this.scheduleRetry(slice.slice(j), singleRes);
-            deliveryError = singleRes.error?.message || `HTTP ${singleRes.status || 0}`;
+            deliveryError = formatHttpError(singleRes);
             serialOk = false;
             break;
           }
@@ -433,9 +481,14 @@ class CaptureManager {
           totalTokens += estimateTokens(m.contentClean);
           deliveredKeys.push(m.msgKey);
         }
+      } else if (isPermanentItemFailure(res)) {
+        for (const m of slice) {
+          this.holdItem(m, res);
+          heldAdded++;
+        }
       } else {
         this.scheduleRetry(slice, res);
-        deliveryError = res.error?.message || `HTTP ${res.status || 0}`;
+        deliveryError = formatHttpError(res);
         break;
       }
     }
@@ -451,24 +504,85 @@ class CaptureManager {
         upsertSessions: [st],
       });
     } else {
-      st.lastError = deliveryError;
+      st.lastError = deliveryError || (heldAdded > 0 ? ready[0]?.holdReason || st.lastError : st.lastError);
       this.onPersist({
         upsertPending: ready.filter((item) => this.pending.includes(item)),
         upsertSessions: [st],
       });
     }
 
-    return { sent: totalSent, tokensAdded: totalTokens, deliveryError };
+    return { sent: totalSent, tokensAdded: totalTokens, deliveryError, heldAdded };
+  }
+
+  holdItem(item, res) {
+    const status = Number(res?.status || 0);
+    const errText = formatHttpError(res);
+    item.attempts = (item.attempts || 0) + 1;
+    item.nextRetryAt = 0;
+    item.lastStatus = status;
+    item.lastError = errText;
+    item.heldAt = Date.now();
+    item.holdReason = errText;
   }
 
   scheduleRetry(items, res) {
     const retryable = isRetryableFailure(res);
+    const status = Number(res?.status || 0);
+    const errText = formatHttpError(res);
     const now = Date.now();
     for (const item of items) {
       item.attempts = (item.attempts || 0) + 1;
+      item.lastStatus = status;
+      item.lastError = errText;
+      item.heldAt = 0;
+      item.holdReason = '';
       const delayMs = retryable ? 5000 * 2 ** Math.min(item.attempts - 1, 6) : 300000;
       item.nextRetryAt = now + Math.min(300000, delayMs);
     }
+  }
+
+  async retryPendingItem(cfg, msgKey) {
+    const key = String(msgKey || '').trim();
+    const target = this.pending.find((m) => m.msgKey === key);
+    if (!target) return { ok: false, error: '队列中未找到该消息。' };
+    return await this.withSessionLock(target.sessionId, async () => {
+      const item = this.pending.find((m) => m.msgKey === key);
+      if (!item) return { ok: false, error: '队列中未找到该消息。' };
+      item.heldAt = 0;
+      item.holdReason = '';
+      item.nextRetryAt = 0;
+      const res = await this.flushSessionLocked(cfg, item.sessionId, { retryNow: true, targetMsgKey: key });
+      const stillPending = this.pending.find((m) => m.msgKey === key);
+      if (!stillPending) {
+        return { ok: true, delivered: true, sessionId: item.sessionId };
+      }
+      return {
+        ok: false,
+        held: stillPending.heldAt > 0,
+        error: stillPending.holdReason || stillPending.lastError || res.deliveryError || '重试发送失败',
+        item: stillPending,
+      };
+    });
+  }
+
+  async discardPendingItem(msgKey) {
+    const key = String(msgKey || '').trim();
+    const target = this.pending.find((m) => m.msgKey === key);
+    if (!target) return { ok: false, error: '队列中未找到该消息。' };
+    return await this.withSessionLock(target.sessionId, async () => {
+      const idx = this.pending.findIndex((m) => m.msgKey === key);
+      if (idx === -1) return { ok: false, error: '队列中未找到该消息。' };
+      const [removed] = this.pending.splice(idx, 1);
+      const st = this.sessions.get(removed.sessionId);
+      if (st && !this.pending.some((m) => m.sessionId === removed.sessionId)) {
+        st.lastError = '';
+      }
+      this.onPersist({
+        deletePendingKeys: [key],
+        ...(st ? { upsertSessions: [st] } : {}),
+      });
+      return { ok: true, deleted: true, sessionId: removed.sessionId };
+    });
   }
 
   async commitLocked(cfg, sessionId, { keepRecentCount = 0, reason = 'manual', markArchived = false } = {}) {
@@ -481,15 +595,23 @@ class CaptureManager {
     }
     const retryNow = reason === 'manual' || reason === 'manual-tool' || reason === 'manual-ui';
     const { deliveryError } = await this.flushSessionLocked(cfg, sessionId, { retryNow });
-    const pending = this.pending.filter((item) => item.sessionId === sessionId).length;
-    if (pending) {
+    const sessionItems = this.pending.filter((item) => item.sessionId === sessionId);
+    const activePending = sessionItems.filter((item) => !(item.heldAt > 0)).length;
+    const held = sessionItems.length - activePending;
+    if (activePending) {
       const failure = deliveryError || st.lastError;
       const detail = failure ? `（${failure}）` : '';
-      return { ok: false, error: `还有 ${pending} 条消息待上传${detail}，提交已暂缓。`, pending, session: st };
+      return { ok: false, error: `还有 ${activePending} 条消息待上传${detail}，提交已暂缓。`, pending: activePending, held, session: st };
     }
-    if (deliveryError) return { ok: false, error: `消息上传失败，提交已暂缓：${deliveryError}`, session: st };
+    if (deliveryError) return { ok: false, error: `消息上传失败，提交已暂缓：${deliveryError}`, held, session: st };
     if (!(st.estPendingTokens > 0 || st.serverPendingTokens > 0)) {
-      return { ok: true, skipped: true, result: { skipped: true, reason: 'no-pending-messages' }, session: st };
+      return {
+        ok: true,
+        skipped: true,
+        held,
+        result: { skipped: true, reason: held > 0 ? 'only-held-messages' : 'no-pending-messages' },
+        session: st,
+      };
     }
 
     const res = await commitSession(cfg, st.ovSessionId, keepRecentCount, st.peerId, 30000);
@@ -513,13 +635,13 @@ class CaptureManager {
       if (markArchived) st.state = 'archived';
       else if (reason === 'idle-ttl') st.state = 'idle_committed';
       this.onPersist({ upsertSessions: [st] });
-      return { ok: true, skipped, result: res.result, session: st };
+      return { ok: true, skipped, held, result: res.result, session: st };
     }
 
     st.lastError = res.error?.message || `Commit HTTP ${res.status || 0}`;
     if (markArchived) st.state = 'archived';
     this.onPersist({ upsertSessions: [st] });
-    return { ok: false, status: res.status, error: st.lastError, session: st };
+    return { ok: false, status: res.status, error: st.lastError, held, session: st };
   }
 
   async flushAndMaybeCommit(cfg, sessionId) {
@@ -527,7 +649,7 @@ class CaptureManager {
       const { deliveryError } = await this.flushSessionLocked(cfg, sessionId);
       const st = this.sessions.get(sessionId);
       if (!st) return { flushed: true, committed: false };
-      if (deliveryError || !(st.estPendingTokens || 0) || this.pending.some((item) => item.sessionId === sessionId)) {
+      if (deliveryError || !(st.estPendingTokens || 0) || this.pending.some((item) => item.sessionId === sessionId && !(item.heldAt > 0))) {
         return { flushed: true, committed: false };
       }
 
@@ -560,7 +682,7 @@ class CaptureManager {
 
     try {
       const sessionIds = new Set([
-        ...this.pending.filter((m) => startup || m.attempts > 0).map((m) => m.sessionId),
+        ...this.pending.filter((m) => !(m.heldAt > 0) && (startup || m.attempts > 0)).map((m) => m.sessionId),
         ...Array.from(this.sessions.values())
           .filter((s) => (s.estPendingTokens || 0) > 0 &&
             (s.state === 'archived' || (startup && s.state === 'active' && now - (s.lastActivityAt || 0) >= idleMs)))
@@ -573,7 +695,7 @@ class CaptureManager {
           if (!st || isBypassed(cfg, { sessionId: sid, engine: st.engine, workdir: st.workdir })) return;
           swept++;
           const { deliveryError } = await this.flushSessionLocked(cfg, sid);
-          const remainingForSid = this.pending.some((m) => m.sessionId === sid);
+          const remainingForSid = this.pending.some((m) => m.sessionId === sid && !(m.heldAt > 0));
           const archived = st.state === 'archived';
           const startupIdle = startup && st.state === 'active' && now - (st.lastActivityAt || 0) >= idleMs;
           if (!deliveryError && !remainingForSid && (st.estPendingTokens || 0) > 0 && (archived || startupIdle)) {

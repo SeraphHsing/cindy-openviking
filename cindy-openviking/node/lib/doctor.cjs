@@ -124,11 +124,18 @@ async function buildDoctorReport({
     });
   }
 
-  if (captureStats && captureStats.totalPendingMessages > 0) {
+  if (captureStats && captureStats.totalActivePendingMessages > 0) {
     findings.push({
       level: 'warn',
       area: 'capture',
-      message: `待发送消息队列尚有 ${captureStats.totalPendingMessages} 条（将在下次联网恢复或 60s 巡检后自动补传）。`,
+      message: `待发送消息队列尚有 ${captureStats.totalActivePendingMessages} 条（将在下次联网恢复或 60s 巡检后自动补传）。`,
+    });
+  }
+  if (captureStats && captureStats.totalHeldMessages > 0) {
+    findings.push({
+      level: 'warn',
+      area: 'capture',
+      message: `有 ${captureStats.totalHeldMessages} 条消息被服务端永久拒绝 (4xx) 并已隔离保留，未阻塞后续对话提交；可在「队列」标签页查看原因并手动重试或删除。`,
     });
   }
 

@@ -303,10 +303,11 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
 
       const lr = st?.lastRecall;
       const cur = st?.capture?.currentSession;
-      const pending = st?.capture?.totalPendingMessages || 0;
+      const activePending = st?.capture?.totalActivePendingMessages ?? (st?.capture?.totalPendingMessages || 0);
+      const heldTotal = st?.capture?.totalHeldMessages || 0;
       const tokens = cur?.estPendingTokens || 0;
       const recallStr = lr ? `${lr.count} 条${lr.source ? ' · ' + lr.source : ''}` : '暂无';
-      const queueStr = `${pending} 条 · 累计 ${tokens} tokens`;
+      const queueStr = `${activePending} 条${heldTotal > 0 ? `（隔离 ${heldTotal} 条）` : ''} · 累计 ${tokens} tokens`;
 
       const infoEl = $('#info');
       infoEl.innerHTML = '';

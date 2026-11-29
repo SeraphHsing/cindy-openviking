@@ -669,7 +669,7 @@ async function handleUiGetState(params) {
     recentSessions: captureManager.listSessionsSummary(15),
     pendingQueue: captureManager.pending
       .filter((m) => !sessionId || m.sessionId === sessionId)
-      .slice(0, 30)
+      .slice(0, 50)
       .map((m) => ({
         msgKey: m.msgKey,
         sessionId: m.sessionId,
@@ -677,6 +677,10 @@ async function handleUiGetState(params) {
         preview: m.contentClean.slice(0, 120),
         attempts: m.attempts,
         createdAt: m.createdAt,
+        lastStatus: m.lastStatus || 0,
+        lastError: m.lastError || '',
+        heldAt: m.heldAt || 0,
+        holdReason: m.holdReason || '',
       })),
   };
 
@@ -874,10 +878,33 @@ async function handleUiMemoryAction(params) {
         }
         flushPersistNotification();
         emitStatusSummary(lastHealthSnapshot);
-        return { content: [{ type: 'text', text: res.skipped ? '没有待提交消息。' : '✓ 已提交当前会话至 OpenViking 提取记忆。' }], structuredContent: res };
+        const text = res.skipped
+          ? (res.held > 0 ? `当前没有可提交的已上传消息（另有 ${res.held} 条永久失败消息已隔离）。` : '没有待提交消息。')
+          : (res.held > 0 ? `✓ 已提交当前会话（另有 ${res.held} 条永久失败消息已隔离）。` : '✓ 已提交当前会话至 OpenViking 提取记忆。');
+        return { content: [{ type: 'text', text }], structuredContent: res };
       }
       flushPersistNotification();
       return { isError: true, content: [{ type: 'text', text: `Commit 失败：${res.error}` }], structuredContent: res };
+    }
+
+    if (action === 'retry_pending') {
+      const res = await captureManager.retryPendingItem(currentConfig, params.msgKey);
+      flushPersistNotification();
+      emitStatusSummary(lastHealthSnapshot);
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: `重试失败：${res.error}` }], structuredContent: res };
+      }
+      return { content: [{ type: 'text', text: '✓ 消息已重新上传。' }], structuredContent: res };
+    }
+
+    if (action === 'discard_pending') {
+      const res = await captureManager.discardPendingItem(params.msgKey);
+      flushPersistNotification();
+      emitStatusSummary(lastHealthSnapshot);
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: `删除失败：${res.error}` }], structuredContent: res };
+      }
+      return { content: [{ type: 'text', text: '✓ 已从待投递队列移除该消息。' }], structuredContent: res };
     }
 
     if (action === 'list' || action === 'browse' || action === 'search') {

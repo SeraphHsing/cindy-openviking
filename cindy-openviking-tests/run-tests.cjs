@@ -119,8 +119,20 @@ async function runMockOpenVikingServer() {
     }
     if (req.url.endsWith('/messages/batch')) {
       if (failBatch) return json(typeof failBatch === 'number' ? failBatch : 503, { status: 'error', error: { message: 'Upload rejected' } });
-      batchedMessages.push({ url: req.url, messages: body?.messages || [] });
-      return json(200, { status: 'ok', result: { accepted: (body?.messages || []).length } });
+      const msgs = body?.messages || [];
+      if (msgs.some((m) => String(m?.parts?.[0]?.text || '').includes('[poison-400]'))) {
+        return json(400, { status: 'error', error: { message: 'Poisoned batch message rejected' } });
+      }
+      batchedMessages.push({ url: req.url, messages: msgs });
+      return json(200, { status: 'ok', result: { accepted: msgs.length } });
+    }
+    if (req.url.endsWith('/messages') && req.method === 'POST') {
+      if (failBatch) return json(typeof failBatch === 'number' ? failBatch : 503, { status: 'error', error: { message: 'Upload rejected' } });
+      if (String(body?.parts?.[0]?.text || '').includes('[poison-400]')) {
+        return json(400, { status: 'error', error: { message: 'Poisoned single message rejected' } });
+      }
+      batchedMessages.push({ url: req.url, messages: [body] });
+      return json(200, { status: 'ok', result: { accepted: 1 } });
     }
     if (req.url.endsWith('/commit')) {
       commits.push({ url: req.url, body });
@@ -463,6 +475,50 @@ async function main() {
       } finally {
         mock.setFailBatch(false);
       }
+
+      // Permanent 400 on one message quarantines ONLY that message, uploads siblings, and unblocks session commits
+      const commitsBeforePoison = mock.commits.length;
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        data: { sessionId: 'sessPoison', messageId: 'p-1', role: 'user', content: 'This [poison-400] payload triggers HTTP 400.' },
+      });
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        data: { sessionId: 'sessPoison', messageId: 'p-2', role: 'assistant', content: 'Valid sibling reply that should still upload and commit cleanly.' },
+      });
+      await cap.handleHostEvent(cfg, { name: 'did-turn-end', data: { sessionId: 'sessPoison' } });
+      const poisonStats = cap.getSessionStats('sessPoison');
+      assert.equal(poisonStats.sessionHeldMessages, 1);
+      assert.equal(poisonStats.sessionActivePendingMessages, 0);
+      assert.equal(mock.commits.length, commitsBeforePoison + 1);
+      assert.equal(mock.batchedMessages.some((b) => b.url.includes('sessPoison') && b.messages.some((m) => m.parts[0].text.includes('Valid sibling'))), true);
+
+      // Hydrating preserved held state must not block archived/manual commit or subsequent valid messages
+      const highThresholdCfg = { ...cfg, commitTokenThreshold: 50000 };
+      await cap.handleHostEvent(highThresholdCfg, {
+        name: 'did-message-created',
+        data: { sessionId: 'sessPoison', messageId: 'p-3', role: 'user', content: 'Follow-up valid message after a quarantined 400 item.' },
+      });
+      await cap.handleHostEvent(highThresholdCfg, { name: 'did-turn-end', data: { sessionId: 'sessPoison' } });
+      const afterFollowup = cap.getSessionStats('sessPoison');
+      assert.ok(afterFollowup.currentSession.estPendingTokens > 0);
+      const savedPoison = JSON.parse(JSON.stringify(cap.pending.filter((m) => m.sessionId === 'sessPoison')));
+      assert.equal(savedPoison[0].lastStatus, 400);
+      assert.ok(savedPoison[0].heldAt > 0);
+      const rehydratedPoison = new CaptureManager();
+      rehydratedPoison.hydrate({ sessions: [JSON.parse(JSON.stringify(afterFollowup.currentSession))], pending: savedPoison });
+      const archiveCommit = await rehydratedPoison.flushAndForceCommit(cfg, 'sessPoison', { reason: 'manual-ui' });
+      assert.equal(archiveCommit.ok, true);
+      assert.equal(archiveCommit.held, 1);
+      assert.equal(mock.commits.length, commitsBeforePoison + 2);
+
+      // Failed manual retry keeps item held; discard removes it cleanly
+      const retryFail = await rehydratedPoison.retryPendingItem(cfg, savedPoison[0].msgKey);
+      assert.equal(retryFail.ok, false);
+      assert.equal(retryFail.held, true);
+      const discarded = await rehydratedPoison.discardPendingItem(savedPoison[0].msgKey);
+      assert.equal(discarded.ok, true);
+      assert.equal(rehydratedPoison.getSessionStats('sessPoison').sessionPendingMessages, 0);
     });
 
     await test('live spawned node/worker.cjs handles JSON-RPC + MCP proxy + UI state', async () => {
@@ -725,6 +781,24 @@ async function main() {
       });
       assert.equal((await invoke('task_status', { taskId: 'index-1' })).structuredContent.status, 'completed');
 
+      // Worker queue UI actions: permanent 400 quarantine, retry_pending failure, and discard_pending
+      await rpc('ov/host-event', {
+        name: 'did-message-created',
+        data: { sessionId: 'ui-q', messageId: 'uq-1', role: 'user', content: 'Bad UI queue [poison-400] payload' },
+      });
+      await rpc('ov/host-event', { name: 'did-turn-end', data: { sessionId: 'ui-q' } });
+      const qState = await rpc('ov/ui-state', { sessionId: 'ui-q', fast: true });
+      assert.equal(qState.structuredContent.capture.sessionHeldMessages, 1);
+      assert.equal(qState.structuredContent.pendingQueue[0].lastStatus, 400);
+      assert.ok(qState.structuredContent.pendingQueue[0].heldAt > 0);
+      const qKey = qState.structuredContent.pendingQueue[0].msgKey;
+      const retryUi = await invoke('retry_pending', { sessionId: 'ui-q', msgKey: qKey });
+      assert.equal(retryUi.isError, true);
+      const dropUi = await invoke('discard_pending', { sessionId: 'ui-q', msgKey: qKey });
+      assert.equal(dropUi.structuredContent.deleted, true);
+      const qStateAfter = await rpc('ov/ui-state', { sessionId: 'ui-q', fast: true });
+      assert.equal(qStateAfter.structuredContent.pendingQueue.length, 0);
+
       child.kill();
     });
 
@@ -732,8 +806,11 @@ async function main() {
       const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
       const sent = [];
       const dbBatches = [];
+      const dbMigrations = [];
       const rpcCalls = [];
       const badgeTitles = [];
+      const confirmPrompts = [];
+      let confirmReply = { ok: true, confirmed: false };
       let hostHandler = null;
       let hostSettings = { endpoint: mock.baseUrl };
       const sandbox = {
@@ -741,10 +818,18 @@ async function main() {
         fetch: async () => ({ ok: true, json: async () => hostSettings }),
         cindy: {
           ping: async () => ({}),
+          confirm: async (req) => {
+            confirmPrompts.push(req);
+            return confirmReply;
+          },
           library: async (req) => {
             if (req.op === 'open') return { ok: true, state: 'ready' };
             if (req.op === 'db.open') return { ok: true };
             if (req.op === 'db.userVersion') return { ok: true, userVersion: 1 };
+            if (req.op === 'db.migrate') {
+              dbMigrations.push(req);
+              return { ok: true };
+            }
             if (req.op === 'db.exec') return { ok: true, rows: [] };
             if (req.op === 'db.batch') {
               dbBatches.push(req.statements || []);
@@ -813,12 +898,58 @@ async function main() {
         ['Bash', { command: `cat '${virtualPath}'` }, 'deny'],
         ['Bash', { command: `ov read '${virtualPath}'` }, 'allow'],
         ['Write', { file_path: 'a.md', content: virtualPath }, 'allow'],
+        ['LS', { path: virtualPath }, 'deny'],
+        ['list_dir', { DirectoryPath: virtualPath }, 'deny'],
+        ['ripgrep', { path: virtualPath, pattern: 'foo' }, 'deny'],
+        ['CustomLocalTool', { target: virtualPath }, 'deny'],
+        ['apply_patch', { patch: `*** Update File: ${virtualPath}\n-a\n+b` }, 'deny'],
+        ['apply_patch', { patch: `*** Update File: README.md\n+See ${virtualPath}` }, 'allow'],
+        ['write_to_file', { TargetFile: virtualPath, CodeContent: 'x' }, 'deny'],
+        ['mcp__cindy-openviking__ov_read', { uri: virtualPath }, 'allow'],
+        ['ghost_call', { ghost_id: 'cindy-openviking', tool: 'ov_read', args: { uri: virtualPath } }, 'allow'],
+        ['ghost_call', { ghost_id: 'other-plugin', tool: 'read', args: { uri: virtualPath } }, 'deny'],
       ]) {
         const hookId = `uri-${sent.length}`;
         await hostHandler({ type: 'event', name: 'will-tool-call', hookId, data: { toolName, input } });
         const verdict = sent.find((entry) => entry.hookId === hookId);
         assert.equal(verdict.tool?.decision || verdict.action, expected);
       }
+
+      // Sensitive call_tool operations require explicit cindy.confirm approval
+      assert.equal(dbMigrations.length, 1);
+      assert.equal(dbMigrations[0].targetVersion, 2);
+      const rpcCountBeforeConfirm = rpcCalls.length;
+      confirmReply = { ok: true, confirmed: false };
+      await hostHandler({
+        type: 'tool-call',
+        callId: 'tc-confirm-deny',
+        tool: 'call_tool',
+        args: { name: 'forget', args: { uri: virtualPath } },
+      });
+      assert.equal(confirmPrompts.length, 1);
+      assert.equal(confirmPrompts[0].danger, true);
+      assert.equal(rpcCalls.length, rpcCountBeforeConfirm);
+      assert.equal(sent.findLast((x) => x.callId === 'tc-confirm-deny').result.isError, true);
+
+      confirmReply = { ok: false, errorCode: 'UNAVAILABLE' };
+      await hostHandler({
+        type: 'tool-call',
+        callId: 'tc-confirm-unavail',
+        tool: 'call_tool',
+        args: { name: 'privacy_resolve', args: { reference: '{{ov_privacy:api:key}}' } },
+      });
+      assert.equal(rpcCalls.length, rpcCountBeforeConfirm);
+      assert.equal(sent.findLast((x) => x.callId === 'tc-confirm-unavail').result.isError, true);
+
+      confirmReply = { ok: true, confirmed: true };
+      await hostHandler({
+        type: 'tool-call',
+        callId: 'tc-confirm-allow',
+        tool: 'call_tool',
+        args: { name: 'set_acl', args: { uri: virtualPath, acl: { read: 'all' } } },
+      });
+      assert.equal(rpcCalls.length, rpcCountBeforeConfirm + 1);
+      assert.equal(rpcCalls.at(-1).params.args.name, 'set_acl');
 
       const workdir = 'C:\\workspace\\sample-project';
       for (const workdir_is_local of [true, false]) {
@@ -935,7 +1066,7 @@ async function main() {
           session_context: { session_id: 's-ctx-9', workdir: 'C:\\workspace\\sample-project', workdir_is_local: true, workdir_is_read_only: false },
         },
       });
-      const toolRpc = rpcCalls.find((c) => c.method === 'ov/tool');
+      const toolRpc = rpcCalls.findLast((c) => c.method === 'ov/tool');
       assert.equal(toolRpc.params.sessionContext.session_id, 's-ctx-9');
       assert.equal(toolRpc.params.sessionContext.workdir, 'C:\\workspace\\sample-project');
       assert.equal('session_context' in toolRpc.params.args, false);

@@ -17,6 +17,7 @@
   "settingsHeight": 560,
   "showTaskPreferences": true,
   "sessionContext": true,
+  "confirm": true,
   "library": true,
   "agent": {
     "hostTools": ["history"]
@@ -208,10 +209,11 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status"]
+            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "discard_pending"]
           },
           "sessionId": { "type": "string" },
           "workingDir": { "type": "string" },
+          "msgKey": { "type": "string", "maxLength": 256 },
           "query": { "type": "string" },
           "category": { "type": "string" },
           "uri": { "type": "string" },

@@ -992,6 +992,7 @@ pre.viewer {
       const curSess = state.capture?.currentSession;
       const threshold = state.config?.commitTokenThreshold || 20000;
       const estTok = curSess?.estPendingTokens || 0;
+      const heldSessCount = state.capture?.sessionHeldMessages || 0;
       const pct = Math.min(100, Math.round((estTok / threshold) * 100));
       $('#token-bar').style.width = pct + '%';
       $('#commit-now-btn').disabled = !getSessionId();
@@ -999,7 +1000,8 @@ pre.viewer {
       const sessInfo = $('#queue-session-info');
       sessInfo.innerHTML = '';
       if (curSess) {
-        sessInfo.textContent = `OV 会话：${curSess.ovSessionId}${curSess.engine ? ' · 引擎：' + curSess.engine : ''} · 状态：${curSess.state} · 已累计 ${estTok} / ${threshold} tokens · 已 Commit ${curSess.commitCount || 0} 次`;
+        const heldTxt = heldSessCount > 0 ? ` · 已隔离 ${heldSessCount} 条` : '';
+        sessInfo.textContent = `OV 会话：${curSess.ovSessionId}${curSess.engine ? ' · 引擎：' + curSess.engine : ''} · 状态：${curSess.state} · 已累计 ${estTok} / ${threshold} tokens · 已 Commit ${curSess.commitCount || 0} 次${heldTxt}`;
       } else if (getSessionId()) {
         sessInfo.textContent = `当前任务：cd-${getSessionId()}（尚无待采集或未入队消息）`;
       } else {
@@ -1017,13 +1019,81 @@ pre.viewer {
         for (const m of pq) {
           const d = document.createElement('div');
           d.className = 'item';
-          const head = document.createElement('div');
+          const top = document.createElement('div');
+          top.className = 'row';
+          top.style.justifyContent = 'space-between';
+
+          const meta = document.createElement('div');
+          meta.className = 'row';
+          const badge = document.createElement('span');
+          badge.className = m.heldAt ? 'badge fail' : 'badge warn';
+          badge.textContent = m.heldAt ? '已隔离 (永久4xx)' : '待重试';
+          const head = document.createElement('span');
           head.className = 'uri';
-          head.textContent = `${m.role} · 重试 ${m.attempts} 次 · ${new Date(m.createdAt).toLocaleTimeString()}`;
+          head.textContent = `${m.role} · 尝试 ${m.attempts} 次 · ${new Date(m.createdAt).toLocaleTimeString()}`;
+          meta.append(badge, head);
+
+          const btns = document.createElement('div');
+          btns.className = 'row';
+          const retryBtn = document.createElement('button');
+          retryBtn.type = 'button';
+          retryBtn.textContent = '重试';
+          retryBtn.onclick = async () => {
+            retryBtn.disabled = true;
+            try {
+              await callTool('ui_memory_action', {
+                action: 'retry_pending',
+                msgKey: m.msgKey,
+                sessionId: getSessionId(),
+                workingDir: getWorkingDir(),
+              });
+              showToast('✓ 消息已重新上传。');
+            } catch (err) {
+              showToast(err.message);
+            } finally {
+              retryBtn.disabled = false;
+              await refreshState(false, { fast: true, silent: true });
+            }
+          };
+
+          const dropBtn = document.createElement('button');
+          dropBtn.type = 'button';
+          dropBtn.className = 'danger';
+          dropBtn.textContent = '删除';
+          dropBtn.onclick = async () => {
+            dropBtn.disabled = true;
+            try {
+              await callTool('ui_memory_action', {
+                action: 'discard_pending',
+                msgKey: m.msgKey,
+                sessionId: getSessionId(),
+                workingDir: getWorkingDir(),
+              });
+              showToast('✓ 已移除该待投递消息。');
+              await refreshState(false, { fast: true, silent: true });
+            } catch (err) {
+              showToast('删除失败：' + err.message);
+              dropBtn.disabled = false;
+            }
+          };
+
+          btns.append(retryBtn, dropBtn);
+          top.append(meta, btns);
+          d.appendChild(top);
+
+          const errReason = m.holdReason || m.lastError;
+          if (errReason) {
+            const errEl = document.createElement('div');
+            errEl.className = 'uri';
+            errEl.style.marginTop = '4px';
+            errEl.textContent = `失败原因：${errReason}`;
+            d.appendChild(errEl);
+          }
+
           const body = document.createElement('div');
           body.className = 'preview';
           body.textContent = m.preview;
-          d.append(head, body);
+          d.appendChild(body);
           pendEl.appendChild(d);
         }
       }
@@ -1039,7 +1109,8 @@ pre.viewer {
         for (const s of rs) {
           const d = document.createElement('div');
           d.className = 'item';
-          d.textContent = `${s.ovSessionId} · ${s.state} · 队列 ${s.queuedCount || 0} · 待提 ${s.estPendingTokens || 0} tok · Commit ${s.commitCount || 0} 次`;
+          const heldPart = s.heldCount > 0 ? ` · 隔离 ${s.heldCount}` : '';
+          d.textContent = `${s.ovSessionId} · ${s.state} · 队列 ${s.queuedCount || 0}${heldPart} · 待提 ${s.estPendingTokens || 0} tok · Commit ${s.commitCount || 0} 次`;
           rsEl.appendChild(d);
         }
       }
@@ -1884,7 +1955,11 @@ pre.viewer {
           sessionId: getSessionId(),
           workingDir: getWorkingDir(),
         });
-        showToast(result?.skipped ? '没有待提交消息。' : '✓ 会话已提交至 OpenViking。');
+        if (result?.skipped) {
+          showToast(result.held > 0 ? `没有可提交消息（另有 ${result.held} 条永久失败消息已隔离）。` : '没有待提交消息。');
+        } else {
+          showToast(result?.held > 0 ? `✓ 会话已提交（另有 ${result.held} 条永久失败消息已隔离）。` : '✓ 会话已提交至 OpenViking。');
+        }
         await refreshState(false, { fast: true, silent: true });
       } catch (err) {
         showToast('Commit 失败：' + err.message);
