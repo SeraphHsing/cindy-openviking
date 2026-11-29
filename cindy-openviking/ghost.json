@@ -1,0 +1,479 @@
+{
+  "schemaVersion": 3,
+  "minCindyVersion": "0.1.149",
+  "id": "cindy-openviking",
+  "name": "OpenViking 记忆",
+  "description": "在启用 OpenViking 的任务中自动召回记忆，支持对话采集、存储库、技能和健康检查。",
+  "whenToUse": "需要跨会话回忆用户偏好与历史决策、检索 OpenViking 长期记忆或虚拟文件 (viking://)、查找或保存技能经验与规范规则，或将当前对话经验写入长期记忆时使用。",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "version": "1.0.0",
+  "entry": "main.js",
+  "launch": "resident",
+  "command": "openviking",
+  "settingsHtml": "settings.html",
+  "settingsHeight": 560,
+  "showTaskPreferences": true,
+  "sessionContext": true,
+  "library": true,
+  "agent": {
+    "hostTools": ["history"]
+  },
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "resident"
+  },
+  "network": {
+    "hosts": [
+      "api.vikingdb.cn-beijing.volces.com",
+      "http://127.0.0.1:1933",
+      "http://localhost:1933"
+    ],
+    "secrets": [
+      {
+        "key": "ov_api_key",
+        "label": "OpenViking API Key",
+        "hint": "用于云端 OpenViking（api.vikingdb.cn-beijing.volces.com）鉴权；可在设置页通过文件选择器一键导入 ~/.openviking/ovcli.conf",
+        "inject": {
+          "header": "Authorization",
+          "format": "Bearer {value}",
+          "hosts": ["api.vikingdb.cn-beijing.volces.com"]
+        }
+      }
+    ],
+    "connections": [
+      {
+        "key": "ov_custom",
+        "label": "自定义 OpenViking 实例 (HTTPS)",
+        "hint": "添加自建或私有 HTTPS OpenViking 域名与 API Key；若有路径前缀请一并在设置页配置。",
+        "inject": {
+          "header": "Authorization",
+          "format": "Bearer {value}"
+        },
+        "maxConnections": 4
+      }
+    ]
+  },
+  "setup": {
+    "requires": [
+      {
+        "anyOf": ["secret:ov_api_key", "connection:ov_custom", { "kv": "endpoint", "label": "OpenViking 服务端地址（本地实例可免凭证）" }]
+      }
+    ]
+  },
+  "tools": [
+    {
+      "name": "ov_search",
+      "exposure": "startup",
+      "approval": "auto",
+      "description": "检索 OpenViking 长期记忆、项目资料、规范规则与历史经验，返回匹配的 viking:// 条目与摘要。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "自然语言搜索词或规则检索上下文。"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["context", "memory", "skill", "rule", "experience"],
+            "description": "检索模式：context（上下文）、memory（记忆）、skill（技能）、rule（规则）或 experience（经验）。"
+          },
+          "target_uri": {
+            "type": "string",
+            "description": "可选，限定检索的 viking:// 根路径。"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 25,
+            "description": "最多返回条目数（1-25）。"
+          }
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ov_remember",
+      "exposure": "startup",
+      "description": "将用户偏好、重要事实、项目约定等长期有效信息写入 OpenViking 记忆。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "要持久化的清晰记忆正文。"
+          },
+          "uri": {
+            "type": "string",
+            "description": "可选，指定写入的 viking:// 记忆目录。"
+          }
+        },
+        "required": ["content"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ov_read",
+      "exposure": "startup",
+      "approval": "auto",
+      "description": "读取指定 viking:// 虚拟路径文件内容，或列举目录与层级树。不要用本地 Read/Grep/Glob 读取 viking:// 路径。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "uri": {
+            "type": "string",
+            "description": "合法的 viking:// 虚拟路径。"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["read", "list", "tree"],
+            "description": "读取模式：read（读文件）、list（列目录）或 tree（目录树）。"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "可选，读取偏移行号。"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "description": "可选，最大读取行数或条目数。"
+          }
+        },
+        "required": ["uri"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_tools",
+      "approval": "auto",
+      "description": "查看当前可用的 OpenViking 服务端及本地工具。不传 category 返回类目概览；传 category 返回操作说明、参数与 RULES。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "来自概览的类目名称。"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "call_tool",
+      "description": "执行 list_tools 返回的具体 OpenViking 工具。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "list_tools 中返回的具体操作名称。"
+          },
+          "args": {
+            "type": "object",
+            "description": "对应操作的参数 JSON 对象。"
+          }
+        },
+        "required": ["name"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ui_get_state",
+      "approval": "auto",
+      "description": "供交互面板获取连接状态、最近召回审计、会话队列及 Doctor 报告。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionId": { "type": "string" },
+          "workingDir": { "type": "string" },
+          "refreshHealth": { "type": "boolean" },
+          "fast": { "type": "boolean" },
+          "waitAfter": { "type": "string", "maxLength": 100 }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ui_memory_action",
+      "description": "供交互面板浏览、预览和维护 OpenViking 存储库，或者手动提交当前会话。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status"]
+          },
+          "sessionId": { "type": "string" },
+          "workingDir": { "type": "string" },
+          "query": { "type": "string" },
+          "category": { "type": "string" },
+          "uri": { "type": "string" },
+          "content": { "type": "string" },
+          "fileName": { "type": "string", "maxLength": 255 },
+          "source": { "type": "string", "maxLength": 4096 },
+          "mode": { "type": "string" },
+          "revision": { "type": "string", "maxLength": 64 },
+          "recursive": { "type": "boolean" },
+          "taskId": { "type": "string", "maxLength": 128 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "subscribe": {
+    "topics": ["message", "task-state", "turn", "session", "native-recovery"],
+    "hooks": ["will-compose-context", "will-search-memory", "will-tool-call", "did-tool-result"]
+  },
+  "systemPrompt": [
+    {
+      "id": "openviking-core-rules",
+      "text": "When <openviking-context> is present in the turn context, use its recalled memories and <available-skills> first. Never pass viking:// URIs to local file tools (Read/Grep/Glob); always use ov_read, ov_search, ov_remember, or call_tool instead.",
+      "order": 100,
+      "scope": "selected-task",
+      "agentKinds": ["cc", "codex", "pi"]
+    }
+  ],
+  "manual": {
+    "items": [
+      {
+        "dir": "manual/openviking-guide",
+        "name": "openviking-guide",
+        "description": "OpenViking 虚拟文件系统 (viking://)、记忆读写、资源上传与规则检索跨引擎通用指南。"
+      }
+    ]
+  },
+  "skill": {
+    "items": [
+      {
+        "dir": "skills/openviking-memory",
+        "name": "openviking-memory",
+        "description": "Work with OpenViking persistent memories and virtual resources across sessions via Cindy ov_search, ov_remember, ov_read, and call_tool."
+      },
+      {
+        "dir": "skills/openviking-skills",
+        "name": "openviking-skills",
+        "description": "Find, inspect, create, and migrate reusable agent skills in OpenViking (viking://~/skills and viking://agent/skills)."
+      },
+      {
+        "dir": "skills/ov-experience-memory",
+        "name": "ov-experience-memory",
+        "description": "Retrieve and apply OpenViking Experience memories from viking://~/memories/experiences before executable multi-step work."
+      },
+      {
+        "dir": "skills/openviking-rule-search",
+        "name": "openviking-rule-search",
+        "description": "Retrieve applicable OpenViking Rules and check compliance before planning constrained actions or responses."
+      }
+    ]
+  },
+  "mcpApps": {
+    "ui": {
+      "resources": [
+        {
+          "uri": "ui://cindy-openviking/panel",
+          "file": "ui/panel.html",
+          "prefersBorder": true,
+          "csp": {
+            "connectDomains": [],
+            "resourceDomains": []
+          }
+        },
+        {
+          "uri": "ui://cindy-openviking/popover",
+          "file": "ui/popover.html",
+          "initialHeight": 180,
+          "prefersBorder": true,
+          "csp": {
+            "connectDomains": [],
+            "resourceDomains": []
+          }
+        }
+      ],
+      "tools": {
+        "ui_get_state": {
+          "resourceUri": "ui://cindy-openviking/panel",
+          "visibility": ["app"]
+        },
+        "ui_memory_action": {
+          "resourceUri": "ui://cindy-openviking/panel",
+          "visibility": ["app"]
+        }
+      }
+    },
+    "host": {
+      "views": [
+        {
+          "id": "ov-panel",
+          "title": "OpenViking 记忆",
+          "resourceUri": "ui://cindy-openviking/panel",
+          "scope": "task"
+        },
+        {
+          "id": "ov-global",
+          "title": "OpenViking 全局记忆",
+          "resourceUri": "ui://cindy-openviking/panel",
+          "scope": "global"
+        },
+        {
+          "id": "ov-popover",
+          "title": "OpenViking 状态",
+          "resourceUri": "ui://cindy-openviking/popover",
+          "scope": "task"
+        }
+      ],
+      "contributions": [
+        {
+          "id": "turn-ov",
+          "title": "OpenViking",
+          "position": "turn.footer",
+          "kind": "status",
+          "visible": false
+        },
+        {
+          "id": "toolbar-ov",
+          "title": "OpenViking ⚪",
+          "position": "composer.toolbar",
+          "view": "ov-popover",
+          "presentation": "popover"
+        },
+        {
+          "id": "nav-ov",
+          "title": "OpenViking",
+          "position": "sidebar.navigation",
+          "view": "ov-global",
+          "icon": "puzzle"
+        },
+        {
+          "id": "settings-ov",
+          "title": "记忆工作台与自检",
+          "position": "settings.section",
+          "view": "ov-global"
+        }
+      ],
+      "commands": [
+        {
+          "id": "open-ov-panel",
+          "title": "打开 OpenViking 记忆面板",
+          "view": "ov-panel"
+        },
+        {
+          "id": "open-ov-global",
+          "title": "打开 OpenViking 全局记忆",
+          "view": "ov-global"
+        }
+      ],
+      "capabilities": ["context", "draft"],
+      "settings": [
+        {
+          "id": "enabled",
+          "title": "启用 OpenViking 记忆插件",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "id": "endpoint",
+          "title": "OpenViking 服务端地址",
+          "type": "string",
+          "default": "https://api.vikingdb.cn-beijing.volces.com/openviking",
+          "maxLength": 512
+        },
+        {
+          "id": "recall_enabled",
+          "title": "为已选中插件的任务启用自动召回",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "id": "capture_enabled",
+          "title": "自动采集与提交对话",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "id": "native_footer",
+          "title": "显示 OpenViking 原生尾注",
+          "description": "在助手回复下方显示本轮注入、读取、引用和写入计数。",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "id": "prompt_disclosure",
+          "title": "在回复正文中请求披露 OpenViking 使用情况",
+          "description": "通过提示词请助手在正文末尾说明 OpenViking 使用情况。可与原生尾注同时开启。",
+          "type": "boolean",
+          "default": false
+        },
+        {
+          "id": "recall_limit",
+          "title": "单轮最大召回条目数",
+          "type": "number",
+          "default": 8,
+          "min": 1,
+          "max": 25
+        },
+        {
+          "id": "recall_timeout_ms",
+          "title": "召回阶段网络预算 (ms)",
+          "type": "number",
+          "default": 1500,
+          "min": 500,
+          "max": 1900
+        },
+        {
+          "id": "recall_max_content_chars",
+          "title": "单轮召回正文上限字符",
+          "type": "number",
+          "default": 12000,
+          "min": 1000,
+          "max": 28000
+        },
+        {
+          "id": "recall_rewrite",
+          "title": "启用服务端 Query Rewrite",
+          "description": "可能显著增加延迟并接近 2s 截断预算，建议保持关闭。",
+          "type": "boolean",
+          "default": false
+        },
+        {
+          "id": "commit_token_threshold",
+          "title": "对话自动 Commit Token 阈值",
+          "type": "number",
+          "default": 20000,
+          "min": 2000,
+          "max": 100000
+        },
+        {
+          "id": "idle_commit_minutes",
+          "title": "启动时补交空闲会话的阈值（分钟）",
+          "type": "number",
+          "default": 30,
+          "min": 5,
+          "max": 240
+        },
+        {
+          "id": "bypass_engines",
+          "title": "紧急旁路引擎列表（逗号分隔）",
+          "type": "string",
+          "default": "",
+          "maxLength": 256
+        },
+        {
+          "id": "bypass_session_patterns",
+          "title": "忽略采集与召回的会话匹配模式（逗号分隔）",
+          "type": "string",
+          "default": "",
+          "maxLength": 1024
+        }
+      ]
+    }
+  }
+}

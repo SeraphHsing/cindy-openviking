@@ -1,0 +1,1150 @@
+'use strict';
+
+const readline = require('node:readline');
+const { randomUUID } = require('node:crypto');
+const { normalizeConfig, detectOvCliConfHint } = require('./lib/config.cjs');
+const { getHealth, getSystemStatus } = require('./lib/ov-http.cjs');
+const { repositoryAction } = require('./lib/repository.cjs');
+const {
+  McpProxyClient,
+  STATIC_CATEGORIES,
+  CATEGORY_RULES,
+  LOCAL_TOOLS,
+  EXPOSED_TOOLS,
+  formatListToolsResult,
+  buildToolMap,
+  validateToolArgs,
+  normalizeStartupSearchArgs,
+  getSessionContext,
+} = require('./lib/mcp-proxy.cjs');
+const { resolveWorkspacePeer } = require('./lib/workspace.cjs');
+const { PrewarmManager, RecallManager, mentionsUri } = require('./lib/recall.cjs');
+const { CaptureManager, extractTextFromCindyContent } = require('./lib/capture.cjs');
+const { buildDoctorReport } = require('./lib/doctor.cjs');
+
+let currentConfig = normalizeConfig();
+let lastHealthSnapshot = null;
+let healthProbeInFlight = null;
+let lastSystemStatusSnapshot = null;
+let mcpWarmInFlight = null;
+let activeWorkCount = 0;
+const lastSessionMetaByOvSid = new Map();
+const mcpClient = new McpProxyClient();
+const prewarmManager = new PrewarmManager();
+const recallManager = new RecallManager(prewarmManager);
+const turnToolUsage = new Map();
+
+function recordToolUsage(params, result) {
+  const sessionId = params.sessionContext?.session_id;
+  if (!sessionId || !result || result.isError) return;
+  const operation = params.tool === 'call_tool' ? params.args?.name : params.tool;
+  const kind = ['ov_remember', 'remember', 'write', 'edit', 'add_skill'].includes(operation) ? 'writes'
+    : ['ov_search', 'ov_read', 'read', 'find', 'search', 'grep', 'glob', 'list', 'tree', 'rule_search'].includes(operation) ? 'reads'
+      : '';
+  if (!kind) return;
+  const usage = turnToolUsage.get(sessionId) || { reads: 0, writes: 0 };
+  usage[kind]++;
+  turnToolUsage.set(sessionId, usage);
+  if (turnToolUsage.size > 500) turnToolUsage.delete(turnToolUsage.keys().next().value);
+}
+
+async function findFinalReply(data, createdAt) {
+  if (!data.messageId || !Number.isFinite(createdAt) || typeof globalThis.cindy?.host?.call !== 'function') return null;
+  try {
+    const result = await globalThis.cindy.host.call('cindy_helper', 'get_chat_history', {
+      session_ids: [data.sessionId], roles: ['assistant'],
+      from: new Date(createdAt).toISOString(), to: new Date(createdAt + 1).toISOString(), limit: 20, order: 'desc',
+      include_rewound: false, include_full_history: false,
+    });
+    if (result?.isError) return null;
+    const raw = result?.content?.find((block) => block.type === 'text')?.text;
+    const payload = result?.structuredContent || JSON.parse(raw || '{}');
+    const row = payload.messages?.find((entry) => entry.id === data.messageId);
+    const phase = row?.agentMeta?.assistantPhase;
+    const isFinal = phase ? phase === 'final_answer' : row?.agentMeta?.turnCompleted === true;
+    return isFinal ? row : null;
+  } catch {
+    return null;
+  }
+}
+
+async function finalizeReplyEvidence(data) {
+  const createdAt = typeof data.createdAt === 'number' ? data.createdAt : Date.parse(data.createdAt);
+  const audit = recallManager.getAudit(data.sessionId);
+  const sameTurn = audit && !audit.replyObserved && createdAt >= (audit.startedAt || audit.ts);
+  const usage = turnToolUsage.get(data.sessionId);
+  if (!sameTurn && !usage) return;
+  const reply = await findFinalReply(data, createdAt);
+  if (!reply) return;
+
+  // A new turn may have started while the history lookup was in flight.
+  if (usage && turnToolUsage.get(data.sessionId) === usage) turnToolUsage.delete(data.sessionId);
+  const replyText = extractTextFromCindyContent(reply.content ?? data.content);
+  if (sameTurn) observeRecallReferences(audit, 'reply', [], replyText);
+  if (!reply.clientId) return;
+
+  reportTurnFooter(data.sessionId, reply.clientId, sameTurn ? audit : null, usage, replyText);
+}
+
+function reportTurnFooter(sessionId, clientId, audit, usage, replyText) {
+  const sections = [];
+  const injected = audit?.items.filter((item) => item.injection === 'submitted').length || 0;
+  const cited = audit?.items.filter((item) => mentionsUri(replyText, item.uri)).length || 0;
+  if (injected) sections.push(`注入 ${injected} 条`);
+  if (usage?.reads) sections.push(`读取 ${usage.reads} 次`);
+  if (cited) sections.push(`明确引用 ${cited} 条`);
+  if (usage?.writes) sections.push(`写入 ${usage.writes} 次`);
+  if (sections.length) notifyHost('ov/turn-footer', { sessionId, clientId, title: 'OpenViking · ' + sections.join(' · ') });
+}
+
+let persistBuffer = {
+  upsertSessions: new Map(),
+  upsertPending: new Map(),
+  deletePendingKeys: new Set(),
+  upsertAudits: new Map(),
+};
+let persistTimer = null;
+
+function writeLine(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+function notifyHost(method, params) {
+  writeLine({ jsonrpc: '2.0', method, params });
+}
+
+function flushPersistNotification() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  const hasWork =
+    persistBuffer.upsertSessions.size > 0 ||
+    persistBuffer.upsertPending.size > 0 ||
+    persistBuffer.deletePendingKeys.size > 0 ||
+    persistBuffer.upsertAudits.size > 0;
+  if (!hasWork) return;
+
+  const payload = {
+    upsertSessions: Array.from(persistBuffer.upsertSessions.values()),
+    upsertPending: Array.from(persistBuffer.upsertPending.values()),
+    deletePendingKeys: Array.from(persistBuffer.deletePendingKeys.values()),
+    upsertAudits: Array.from(persistBuffer.upsertAudits.values()),
+  };
+  persistBuffer = {
+    upsertSessions: new Map(),
+    upsertPending: new Map(),
+    deletePendingKeys: new Set(),
+    upsertAudits: new Map(),
+  };
+  notifyHost('ov/persist', payload);
+}
+
+function schedulePersist(patch = {}) {
+  if (!patch || typeof patch !== 'object') return;
+  for (const s of patch.upsertSessions || []) {
+    if (s && s.sessionId) persistBuffer.upsertSessions.set(s.sessionId, { ...s });
+  }
+  for (const m of patch.upsertPending || []) {
+    if (m && m.msgKey) {
+      persistBuffer.deletePendingKeys.delete(m.msgKey);
+      persistBuffer.upsertPending.set(m.msgKey, { ...m });
+    }
+  }
+  for (const k of patch.deletePendingKeys || []) {
+    if (k) {
+      persistBuffer.upsertPending.delete(k);
+      persistBuffer.deletePendingKeys.add(k);
+    }
+  }
+  for (const a of patch.upsertAudits || []) {
+    if (a && a.sessionId) persistBuffer.upsertAudits.set(a.sessionId, { ...a });
+  }
+
+  if (!persistTimer) {
+    persistTimer = setTimeout(() => {
+      flushPersistNotification();
+    }, 150);
+  }
+}
+
+const captureManager = new CaptureManager({
+  onPersist: (patch) => schedulePersist(patch),
+});
+
+function ovSessionIdFromCindy(sessionId) {
+  const s = String(sessionId || '').trim();
+  return s ? (s.startsWith('cd-') ? s : `cd-${s}`) : '';
+}
+
+function resolveActorPeerFromContext(sessionContext) {
+  return resolveWorkspacePeer(sessionContext?.workdir || '', sessionContext?.workdir_is_local === true);
+}
+
+const panelEpoch = randomUUID();
+let panelVersion = 0;
+const panelWaiters = new Set();
+const panelRevision = () => panelEpoch + ':' + panelVersion;
+
+function waitForPanelChange() {
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      panelWaiters.delete(finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 20000);
+    panelWaiters.add(finish);
+  });
+}
+
+function emitStatusSummary(health = lastHealthSnapshot) {
+  panelVersion++;
+  for (const finish of panelWaiters) finish();
+  const lastRecall = recallManager.getAudit('');
+  const cap = captureManager.getSessionStats('');
+  const connected = health?.ok === true ? true : (health?.ok === false ? false : null);
+  notifyHost('ov/status-summary', {
+    connected,
+    latencyMs: health?.latencyMs ?? null,
+    recallCount: lastRecall ? lastRecall.count : 0,
+    pendingMessages: cap ? cap.totalPendingMessages : 0,
+    working: activeWorkCount > 0,
+  });
+}
+
+async function runWithWorking(fn) {
+  activeWorkCount++;
+  if (activeWorkCount === 1) emitStatusSummary();
+  try {
+    return await fn();
+  } finally {
+    activeWorkCount = Math.max(0, activeWorkCount - 1);
+    if (activeWorkCount === 0) emitStatusSummary();
+  }
+}
+
+async function probeHealth() {
+  if (healthProbeInFlight) return healthProbeInFlight;
+  healthProbeInFlight = (async () => {
+    const startedAt = Date.now();
+    const endpoint = currentConfig.endpoint;
+    const res = await getHealth(currentConfig, 5000);
+    const now = Date.now();
+    const latencyMs = now - startedAt;
+    const result = res.ok
+      ? { ok: true, endpoint, status: res.status || 200, latencyMs, checkedAt: now, result: res.result, error: '' }
+      : { ok: false, endpoint, status: res.status || 0, latencyMs, checkedAt: now, error: res.error?.message || `HTTP ${res.status || 0}` };
+    lastHealthSnapshot = result;
+    emitStatusSummary(result);
+    if (res.ok && !lastSystemStatusSnapshot) {
+      void getSystemStatus(currentConfig, 4000)
+        .then((sys) => {
+          if (sys && sys.ok) lastSystemStatusSnapshot = sys;
+        })
+        .catch(() => {});
+    }
+    if (res.ok && (!mcpClient.mcpSessionId || !Array.isArray(mcpClient.liveTools) || mcpClient.liveTools.length === 0)) {
+      void warmMcpSession('', false);
+    }
+    return result;
+  })().finally(() => {
+    healthProbeInFlight = null;
+  });
+  return healthProbeInFlight;
+}
+
+async function warmMcpSession(actorPeerId = '', force = false) {
+  if (!currentConfig.enabled || !currentConfig.endpoint) return null;
+  if (!force && mcpClient.mcpSessionId && Array.isArray(mcpClient.liveTools) && mcpClient.liveTools.length > 0) {
+    return { source: 'cache', tools: mcpClient.liveTools };
+  }
+  if (mcpWarmInFlight && !force) return mcpWarmInFlight;
+  const task = mcpClient
+    .listLiveTools(currentConfig, { force, actorPeerId })
+    .catch(() => null)
+    .finally(() => {
+      if (mcpWarmInFlight === task) mcpWarmInFlight = null;
+    });
+  if (!force) mcpWarmInFlight = task;
+  return task;
+}
+
+function wrapMcpResultAsToolResult(res, fallbackSummary = '操作完成') {
+  if (!res || typeof res !== 'object') {
+    return { content: [{ type: 'text', text: fallbackSummary }] };
+  }
+  if (Array.isArray(res.content) && res.content.length > 0) return res;
+  return {
+    ...(res.isError ? { isError: true } : {}),
+    content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+    structuredContent: res,
+  };
+}
+
+async function executeStartupSearch(args, actorPeerId, cindySessionId) {
+  const { mode, limit, query, targetUri } = normalizeStartupSearchArgs(args || {});
+  if (!query) {
+    return { isError: true, content: [{ type: 'text', text: 'ov_search 需要非空 query 参数。' }] };
+  }
+  const ovSid = ovSessionIdFromCindy(cindySessionId);
+
+  try {
+    if (mode === 'rule') {
+      const listed = await mcpClient.listLiveTools(currentConfig, { actorPeerId });
+      const hasRuleSearch = listed.tools.some((t) => t && t.name === 'rule_search');
+      if (hasRuleSearch) {
+        const res = await mcpClient.callServerTool(
+          currentConfig,
+          'rule_search',
+          { task_context: query, ...(limit ? { limit } : {}) },
+          { actorPeerId },
+        );
+        return wrapMcpResultAsToolResult(res);
+      }
+      const res = await mcpClient.callServerTool(
+        currentConfig,
+        'find',
+        { query, target_uri: targetUri || 'viking://~/memories', limit, read_content: true },
+        { actorPeerId },
+      );
+      return wrapMcpResultAsToolResult(res);
+    }
+
+    if (mode === 'experience' || mode === 'skill' || mode === 'memory') {
+      const defaultUri = mode === 'experience'
+        ? 'viking://~/memories/experiences'
+        : mode === 'skill'
+          ? 'viking://~/skills'
+          : 'viking://~/memories';
+      const res = await mcpClient.callServerTool(
+        currentConfig,
+        'find',
+        { query, target_uri: targetUri || defaultUri, limit, read_content: true },
+        { actorPeerId },
+      );
+      return wrapMcpResultAsToolResult(res);
+    }
+
+    const searchArgs = targetUri
+      ? {
+          query,
+          mode: 'list',
+          target_uri: targetUri,
+          limit,
+          read_content: true,
+        }
+      : {
+          query,
+          mode: 'context',
+          purpose: 'coding',
+          limit,
+          query_expansion: 'auto',
+          rewrite: currentConfig.recallRewrite ? 'auto' : 'off',
+          ...(ovSid ? { session_id: ovSid, dedup_turns: 5 } : {}),
+        };
+    const res = await mcpClient.callServerTool(currentConfig, 'search', searchArgs, { actorPeerId });
+    return wrapMcpResultAsToolResult(res);
+  } catch (err) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: 'ov_search 执行失败：' + (err instanceof Error ? err.message : String(err)) }],
+    };
+  }
+}
+
+async function executeStartupRemember(args, actorPeerId) {
+  const content = String(args?.content || '').trim();
+  const uri = typeof args?.uri === 'string' ? args.uri.trim() : '';
+  if (!content) {
+    return { isError: true, content: [{ type: 'text', text: 'ov_remember 需要非空 content 参数。' }] };
+  }
+
+  try {
+    if (uri) {
+      if (!uri.startsWith('viking://')) {
+        return { isError: true, content: [{ type: 'text', text: 'uri 必须以 viking:// 开头。' }] };
+      }
+      const extractErr = (res, err) => {
+        if (err) return err instanceof Error ? err.message : String(err);
+        if (res && res.isError) {
+          return (res.content || []).map((c) => c?.text || '').join(' ');
+        }
+        return '';
+      };
+      let firstRes = null;
+      let firstErr = null;
+      try {
+        firstRes = await mcpClient.callServerTool(
+          currentConfig,
+          'write',
+          { uri, content, mode: 'append', wait: true },
+          { actorPeerId },
+        );
+      } catch (err) {
+        firstErr = err;
+      }
+      const errText = extractErr(firstRes, firstErr);
+      if (!errText) {
+        return wrapMcpResultAsToolResult(firstRes);
+      }
+      if (/not[\s_-]*exist|does not exist|not[\s_-]*found|missing|no[\s_-]*such/i.test(errText)) {
+        const createdRes = await mcpClient.callServerTool(
+          currentConfig,
+          'write',
+          { uri, content, mode: 'replace', wait: true },
+          { actorPeerId },
+        );
+        return wrapMcpResultAsToolResult(createdRes);
+      }
+      if (firstErr) throw firstErr;
+      return wrapMcpResultAsToolResult(firstRes);
+    }
+    const res = await mcpClient.callServerTool(
+      currentConfig,
+      'remember',
+      { messages: [{ role: 'user', content }] },
+      { actorPeerId },
+    );
+    return wrapMcpResultAsToolResult(res);
+  } catch (err) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: 'ov_remember 写入失败：' + (err instanceof Error ? err.message : String(err)) }],
+    };
+  }
+}
+
+async function executeStartupRead(args, actorPeerId) {
+  const uri = String(args?.uri || '').trim();
+  const mode = String(args?.mode || 'read').toLowerCase();
+  if (!uri || !uri.startsWith('viking://')) {
+    return { isError: true, content: [{ type: 'text', text: 'ov_read 需要合法的 viking:// URI。' }] };
+  }
+
+  try {
+    if (mode === 'list' || mode === 'tree') {
+      const payload = { uri };
+      if (args?.limit !== undefined) payload.limit = Number(args.limit);
+      if (args?.offset !== undefined) payload.offset = Number(args.offset);
+      const res = await mcpClient.callServerTool(currentConfig, mode, payload, { actorPeerId });
+      return wrapMcpResultAsToolResult(res);
+    }
+    const readArgs = {
+      uris: [uri],
+      offset: args?.offset !== undefined ? Math.max(0, Number(args.offset) || 0) : 0,
+      limit: args?.limit !== undefined ? Number(args.limit) : -1,
+    };
+    const res = await mcpClient.callServerTool(currentConfig, 'read', readArgs, { actorPeerId });
+    return wrapMcpResultAsToolResult(res);
+  } catch (err) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: 'ov_read 执行失败：' + (err instanceof Error ? err.message : String(err)) }],
+    };
+  }
+}
+
+async function executeLocalTool(name, args, actorPeer, cindySessionId) {
+  if (name === 'ov_commit') {
+    const rawSid = String(args?.session_id || cindySessionId || '').trim();
+    if (!rawSid) {
+      return { isError: true, content: [{ type: 'text', text: '当前没有可用的 session_id，无法执行 commit。' }] };
+    }
+    const localSid = rawSid.startsWith('cd-') ? rawSid.slice(3) : rawSid;
+    const keepRecent = Number.isFinite(Number(args?.keep_recent_count))
+      ? Math.max(0, Math.round(Number(args.keep_recent_count)))
+      : 0;
+    const res = await captureManager.flushAndForceCommit(currentConfig, localSid, {
+      keepRecentCount: keepRecent,
+      reason: 'manual-tool',
+    });
+    if (!res.ok) {
+      return { isError: true, content: [{ type: 'text', text: `Commit 失败：${res.error || '未知错误'}` }] };
+    }
+    flushPersistNotification();
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ sessionId: localSid, commit: res.result, session: res.session }, null, 2) }],
+      structuredContent: { sessionId: localSid, commit: res.result, session: res.session },
+    };
+  }
+
+  if (name === 'ov_context') {
+    const sid = ovSessionIdFromCindy(args?.session_id || cindySessionId);
+    if (!sid) {
+      return { isError: true, content: [{ type: 'text', text: '当前没有可用的 session_id，无法查询会话上下文。' }] };
+    }
+    const budget = Number.isFinite(Number(args?.token_budget)) ? Number(args.token_budget) : 128000;
+    const res = await getSessionContext(currentConfig, sid, budget, 10000);
+    if (!res.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `读取上下文失败：${res.error?.message || `HTTP ${res.status}`}` }],
+      };
+    }
+    return {
+      content: [{ type: 'text', text: JSON.stringify(res.result, null, 2) }],
+      structuredContent: res.result,
+    };
+  }
+
+  if (name === 'ov_doctor') {
+    const ovSid = ovSessionIdFromCindy(cindySessionId);
+    const report = await buildDoctorReport({
+      cfg: currentConfig,
+      peerInfo: actorPeer,
+      recallManager,
+      captureManager,
+      prewarmManager,
+      probeHealthFn: probeHealth,
+      sessionId: cindySessionId,
+      ovSessionId: ovSid,
+      mcpClient,
+    });
+    return {
+      content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+      structuredContent: report,
+    };
+  }
+
+  return null;
+}
+
+async function handleModelToolCall(params) {
+  const tool = params.tool;
+  const args = params.args || {};
+  const sessionContext = params.sessionContext || {};
+  const cindySessionId = sessionContext.session_id || args.sessionId || '';
+  const actorPeer = resolveActorPeerFromContext(sessionContext);
+
+  if (tool === 'ov_search') return await executeStartupSearch(args, actorPeer.peerId, cindySessionId);
+  if (tool === 'ov_remember') return await executeStartupRemember(args, actorPeer.peerId);
+  if (tool === 'ov_read') {
+    const audit = cindySessionId ? recallManager.getAudit(cindySessionId) : null;
+    const result = await executeStartupRead(args, actorPeer.peerId);
+    if (!result.isError && String(args.mode || 'read').toLowerCase() === 'read') {
+      observeRecallReferences(audit, 'read', [String(args.uri || '').trim()]);
+    }
+    return result;
+  }
+
+  if (tool === 'list_tools') {
+    const listed = await mcpClient.listLiveTools(currentConfig, { actorPeerId: actorPeer.peerId });
+    return formatListToolsResult(args.category, {
+      liveTools: listed.tools,
+      liveSource: listed.source,
+      liveError: listed.error,
+    });
+  }
+
+  if (tool === 'call_tool') {
+    const opName = String(args.name || '').trim();
+    const opArgs = args.args !== undefined ? args.args : {};
+    const local = LOCAL_TOOLS.has(opName);
+    const listed = local ? { tools: [] } : await mcpClient.listLiveTools(currentConfig, { actorPeerId: actorPeer.peerId });
+    const toolMap = buildToolMap(listed.tools);
+    if (!opName || !EXPOSED_TOOLS.has(opName) || !toolMap.has(opName)) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text:
+              `未知操作 "${opName}"。请先调用 list_tools({}) 查看类目，` +
+              `再用 list_tools({ category }) 查看参数与 RULES。`,
+          },
+        ],
+      };
+    }
+
+    const meta = toolMap.get(opName);
+    if (!local && meta.source !== 'live-mcp') {
+      const text = listed.source === 'fallback' ? '当前无法确认 OpenViking 服务端工具目录，请稍后重试。' : `当前 OpenViking 服务端未公布「${opName}」。`;
+      return { isError: true, content: [{ type: 'text', text }] };
+    }
+
+    const validation = validateToolArgs(opName, opArgs, meta.inputSchema);
+    if (!validation.ok) {
+      const category = STATIC_CATEGORIES.find((entry) => entry.tools.includes(opName))?.name;
+      const rules = CATEGORY_RULES[category] || [];
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `${validation.message}\n请按以下 schema 重试：\n${JSON.stringify(meta.inputSchema, null, 2)}\nRULES (${category}):\n- ${rules.join('\n- ')}`,
+          },
+        ],
+      };
+    }
+    if (local) return await executeLocalTool(opName, opArgs, actorPeer, cindySessionId);
+
+    try {
+      const readAudit = (opName === 'read' && cindySessionId) ? recallManager.getAudit(cindySessionId) : null;
+      const mcpRes = await mcpClient.callServerTool(currentConfig, opName, opArgs, {
+        actorPeerId: actorPeer.peerId,
+        timeoutMs: 25000,
+      });
+      if (readAudit && mcpRes && !mcpRes.isError && Array.isArray(opArgs.uris) && opArgs.uris.length === 1) {
+        observeRecallReferences(readAudit, 'read', opArgs.uris);
+      }
+      return wrapMcpResultAsToolResult(mcpRes);
+    } catch (err) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `调用 OpenViking MCP 工具 "${opName}" 失败：${err instanceof Error ? err.message : String(err)}`,
+          },
+        ],
+      };
+    }
+  }
+
+  return { isError: true, content: [{ type: 'text', text: `未实现的工具：${tool}` }] };
+}
+
+function saveRecallAudit(audit) {
+  recallManager.storeAudit(audit);
+  if (recallManager.getAudit(audit.sessionId) !== audit) return;
+  schedulePersist({ upsertAudits: [audit] });
+  emitStatusSummary();
+}
+
+function observeRecallReferences(previous, type, uris, text = '') {
+  if (!previous) return;
+  const audit = recallManager.getAudit(previous.sessionId);
+  if (!audit || audit.ts !== previous.ts) return;
+  let changed = type === 'reply' && !audit.replyObserved;
+  const items = audit.items.map((item) => {
+    const evidence = item.referenceEvidence || [];
+    if (evidence.includes(type) || !(uris.includes(item.uri) || mentionsUri(text, item.uri))) return item;
+    changed = true;
+    return { ...item, referenceEvidence: [...evidence, type] };
+  });
+  if (changed) saveRecallAudit({ ...audit, items, replyObserved: audit.replyObserved || type === 'reply' });
+}
+
+async function handleUiGetState(params) {
+  if (params.fast && params.waitAfter === panelRevision()) {
+    await waitForPanelChange();
+    if (params.waitAfter === panelRevision()) {
+      const payload = { revision: panelRevision(), unchanged: true };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    }
+  }
+  const revision = panelRevision();
+  const sessionId = String(params.sessionId || '').trim();
+  const workingDir = String(params.workingDir || '').trim();
+  const actorPeer = resolveWorkspacePeer(workingDir, params.workdirIsLocal === true);
+  const ovSid = ovSessionIdFromCindy(sessionId);
+  const fast = Boolean(params.fast);
+
+  const report = await buildDoctorReport({
+    cfg: currentConfig,
+    peerInfo: actorPeer,
+    recallManager,
+    captureManager,
+    prewarmManager,
+    probeHealthFn: !fast && params.refreshHealth !== false
+      ? probeHealth
+      : async () => (lastHealthSnapshot ? { ...lastHealthSnapshot, cached: true } : { ok: null, endpoint: currentConfig.endpoint, latencyMs: null }),
+    sessionId,
+    ovSessionId: ovSid,
+    mcpClient,
+    fast,
+    cachedHealth: lastHealthSnapshot ? { ...lastHealthSnapshot, cached: true } : null,
+    cachedSysStatus: lastSystemStatusSnapshot,
+    cachedSessionMeta: ovSid ? lastSessionMetaByOvSid.get(ovSid) || null : null,
+    onRemoteFetched: ({ sysStatus, sessionMeta }) => {
+      if (sysStatus && sysStatus.ok) lastSystemStatusSnapshot = sysStatus;
+      if (ovSid && sessionMeta && sessionMeta.ok) lastSessionMetaByOvSid.set(ovSid, sessionMeta);
+    },
+  });
+
+  const payload = {
+    ...report,
+    revision,
+    recentSessions: captureManager.listSessionsSummary(15),
+    pendingQueue: captureManager.pending
+      .filter((m) => !sessionId || m.sessionId === sessionId)
+      .slice(0, 30)
+      .map((m) => ({
+        msgKey: m.msgKey,
+        sessionId: m.sessionId,
+        role: m.role,
+        preview: m.contentClean.slice(0, 120),
+        attempts: m.attempts,
+        createdAt: m.createdAt,
+      })),
+  };
+
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+const EXPLORER_URI_BY_CAT = {
+  all: 'viking://~/memories',
+  memories: 'viking://~/memories',
+  user: 'viking://~/memories/preferences',
+  preferences: 'viking://~/memories/preferences',
+  feedback: 'viking://~/memories/experiences',
+  experiences: 'viking://~/memories/experiences',
+  events: 'viking://~/memories/events',
+  cases: 'viking://~/memories/cases',
+  reference: 'viking://~/memories/entities',
+  entities: 'viking://~/memories/entities',
+  resources: 'viking://~/resources',
+  skills: 'viking://~/skills',
+  peers: 'viking://~/peers',
+  root: 'viking://~',
+  '~': 'viking://~',
+};
+
+function resolveExplorerTargetUri(params = {}, defaultUri = 'viking://~/memories') {
+  const explicit = String(params.uri || '').trim();
+  if (explicit && explicit.startsWith('viking://')) return explicit;
+  if (explicit) throw new Error('需要合法的 viking:// URI。');
+  const cat = String(params.category || '').trim().toLowerCase();
+  return Object.hasOwn(EXPLORER_URI_BY_CAT, cat) ? EXPLORER_URI_BY_CAT[cat] : defaultUri;
+}
+
+function extractMcpText(res) {
+  if (!res || typeof res !== 'object') return '';
+  if (Array.isArray(res.content)) {
+    return res.content
+      .map((b) => (b && typeof b === 'object' ? b.text || '' : String(b || '')))
+      .filter(Boolean)
+      .join('\n');
+  }
+  return typeof res.text === 'string' ? res.text : '';
+}
+
+function joinExplorerUri(baseUri, name) {
+  if (name.startsWith('viking://') || !baseUri) return name;
+  const prefix = baseUri === 'viking://' ? baseUri : baseUri.replace(/\/+$/, '') + '/';
+  return prefix + name.replace(/^\/+/, '');
+}
+
+function normalizeStructuredExplorerItems(rawList, baseUri = '') {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const it of rawList) {
+    if (!it) continue;
+    if (typeof it === 'string') {
+      const s = it.trim();
+      if (!s) continue;
+      const uri = joinExplorerUri(baseUri, s);
+      const name = uri.split('/').filter(Boolean).pop() || s;
+      out.push({ uri, name, isDir: false, category: 'file', score: null, text: '', size: null, updatedAt: '' });
+      continue;
+    }
+    if (typeof it !== 'object') continue;
+    const rawName = String(it.name || it.rel_path || it.title || '').trim();
+    let uri = String(it.uri || it.path || '').trim();
+    uri ||= rawName;
+    if (!uri) continue;
+    uri = joinExplorerUri(baseUri, uri);
+    const isDir = Boolean(it.isDir ?? it.is_dir ?? (String(it.type || '').toLowerCase() === 'dir'));
+    const name = rawName || uri.split('/').filter(Boolean).pop() || uri;
+    const text = String(it.text || it.content || it.abstract || it.overview || '').trim();
+    const score = typeof it.score === 'number' ? Number(it.score.toFixed(3)) : null;
+    const size = it.size != null && Number.isFinite(Number(it.size)) ? Number(it.size) : null;
+    out.push({
+      uri,
+      name,
+      isDir,
+      category: String(it.category || it.type || (isDir ? 'dir' : 'memory')),
+      score,
+      text,
+      size,
+      updatedAt: String(it.updated_at || it.updatedAt || ''),
+    });
+  }
+  return out;
+}
+
+function parseMcpListLines(rawText, baseUri = '') {
+  const out = [];
+  for (const line of String(rawText || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const m = trimmed.match(/^\[(dir|file)\]\s+(.+)$/i);
+    if (!m) continue;
+    const isDir = m[1].toLowerCase() === 'dir';
+    const raw = m[2].trim();
+    if (!raw) continue;
+    const uri = joinExplorerUri(baseUri, raw);
+    const name = uri.split('/').filter(Boolean).pop() || raw;
+    out.push({
+      uri,
+      name,
+      isDir,
+      category: isDir ? 'dir' : 'file',
+      score: null,
+      text: '',
+      size: null,
+      updatedAt: '',
+    });
+  }
+  return out;
+}
+
+function parseMcpFindText(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
+  const items = [];
+  let current = null;
+  for (const line of text.split(/\r?\n/)) {
+    const hit = line.match(/^\s*-\s+\[([^\]]+)\]\s+(viking:\/\/.+?)\s*$/);
+    if (hit) {
+      if (current) items.push(current);
+      const tag = hit[1].trim();
+      const pctMatch = tag.match(/(\d+(?:\.\d+)?)\s*%/);
+      const numMatch = tag.match(/\b(0\.\d+|1(?:\.0+)?)\b/);
+      const score = pctMatch
+        ? Number((Number(pctMatch[1]) / 100).toFixed(3))
+        : (numMatch ? Number(Number(numMatch[1]).toFixed(3)) : null);
+      const category = tag.replace(/(\d+(?:\.\d+)?\s*%|\b(?:0\.\d+|1(?:\.0+)?)\b)/g, '').trim() || 'memory';
+      const uri = hit[2].trim();
+      current = {
+        uri,
+        name: uri.split('/').filter(Boolean).pop() || uri,
+        isDir: false,
+        category,
+        score,
+        lines: [],
+        size: null,
+        updatedAt: '',
+      };
+      continue;
+    }
+    if (current && /^Use the read tool to expand a URI\.$/.test(line)) break;
+    if (current) {
+      current.lines.push(line.replace(/^\s{2,4}/, ''));
+    }
+  }
+  if (current) items.push(current);
+  return items.map((it) => ({
+    uri: it.uri,
+    name: it.name,
+    isDir: false,
+    category: it.category,
+    score: it.score,
+    text: it.lines.join('\n').trim().slice(0, 800),
+    size: null,
+    updatedAt: '',
+  }));
+}
+
+async function handleUiMemoryAction(params) {
+  const action = String(params.action || '').toLowerCase();
+  const sessionId = String(params.sessionId || '').trim();
+  const workingDir = String(params.workingDir || '').trim();
+  const actorPeer = resolveWorkspacePeer(workingDir, params.workdirIsLocal === true);
+  const limit = Number.isFinite(Number(params.limit)) ? Math.max(1, Math.min(100, Number(params.limit))) : 25;
+
+  try {
+    if (action === 'prewarm') {
+      const [entry] = await Promise.all([
+        prewarmManager.refresh(currentConfig, actorPeer.peerId),
+        warmMcpSession(actorPeer.peerId, true),
+      ]);
+      return { content: [{ type: 'text', text: 'Prewarm refreshed.' }], structuredContent: { ok: true, prewarm: entry } };
+    }
+
+    if (action === 'commit') {
+      if (!sessionId) {
+        return { isError: true, content: [{ type: 'text', text: '当前视图未绑定具体会话（请从对话右侧打开面板后执行 Commit）。' }] };
+      }
+      const startedAt = Date.now();
+      const res = await captureManager.flushAndForceCommit(currentConfig, sessionId, { keepRecentCount: 0, reason: 'manual-ui' });
+      if (res.ok) {
+        if (!res.skipped && (!lastHealthSnapshot || lastHealthSnapshot.ok !== true)) {
+          lastHealthSnapshot = {
+            ok: true,
+            endpoint: currentConfig.endpoint,
+            status: 200,
+            latencyMs: Date.now() - startedAt,
+            error: '',
+          };
+        }
+        flushPersistNotification();
+        emitStatusSummary(lastHealthSnapshot);
+        return { content: [{ type: 'text', text: res.skipped ? '没有待提交消息。' : '✓ 已提交当前会话至 OpenViking 提取记忆。' }], structuredContent: res };
+      }
+      flushPersistNotification();
+      return { isError: true, content: [{ type: 'text', text: `Commit 失败：${res.error}` }], structuredContent: res };
+    }
+
+    if (action === 'list' || action === 'browse' || action === 'search') {
+      const searching = action === 'search';
+      const query = String(params.query || '').trim();
+      if (searching && !query) throw new Error('请输入搜索关键词。');
+      const targetUri = resolveExplorerTargetUri(params, action === 'browse' ? 'viking://~' : 'viking://~/memories');
+      const result = await mcpClient.callServerTool(
+        currentConfig,
+        searching ? 'find' : 'list',
+        searching
+          ? { query, target_uri: targetUri, limit, read_content: true }
+          : { uri: targetUri, recursive: action === 'list', limit },
+        { actorPeerId: actorPeer.peerId, timeoutMs: 15000 },
+      );
+      if (result.isError) return wrapMcpResultAsToolResult(result);
+
+      const rawText = extractMcpText(result).trim();
+      let structured = result.structuredContent;
+      if (!structured && rawText) {
+        try { structured = JSON.parse(rawText); } catch {}
+      }
+      const rows = Array.isArray(structured) ? structured
+        : ['items', 'entries', 'memories', 'resources', 'skills', 'results', 'result']
+          .flatMap((key) => Array.isArray(structured?.[key]) ? structured[key] : []);
+      let items = normalizeStructuredExplorerItems(rows, targetUri);
+      if (!structured) {
+        items = searching ? parseMcpFindText(rawText) : parseMcpListLines(rawText, targetUri);
+        if (!items.length && rawText && !/^(?:Found 0 item\(s\):?|No (?:matching )?(?:items|results|entries|memories|files)(?: found)?[.!]?|(?:Directory|The directory) is empty[.!]?)$/i.test(rawText)) {
+          throw new Error('OpenViking 返回了无法识别的结果格式。');
+        }
+      }
+      if (!searching) items.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
+      const payload = { targetUri, items: items.slice(0, limit) };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    }
+
+    if (action === 'read') {
+      const uri = String(params.uri || '').trim();
+      if (!uri.startsWith('viking://')) return { isError: true, content: [{ type: 'text', text: '需要合法的 viking:// URI。' }] };
+      const res = await mcpClient.callServerTool(
+        currentConfig,
+        'read',
+        { uris: [uri], offset: 0, limit: -1 },
+        { actorPeerId: actorPeer.peerId, timeoutMs: 15000 },
+      );
+      return wrapMcpResultAsToolResult(res);
+    }
+
+    if (action === 'remember') {
+      return await executeStartupRemember({ content: params.content, uri: params.uri }, actorPeer.peerId);
+    }
+
+    if (action === 'forget') {
+      const uri = String(params.uri || '').trim();
+      if (!uri.startsWith('viking://')) return { isError: true, content: [{ type: 'text', text: '删除需要合法的 viking:// URI。' }] };
+      const res = await mcpClient.callServerTool(
+        currentConfig,
+        'forget',
+        { uri },
+        { actorPeerId: actorPeer.peerId, timeoutMs: 15000 },
+      );
+      return wrapMcpResultAsToolResult(res);
+    }
+
+    if (['abstract', 'overview', 'edit_read', 'write', 'get_tags', 'set_tags', 'reindex', 'add_resource', 'add_skill', 'task_status'].includes(action)) {
+      const result = await repositoryAction(currentConfig, action, params, actorPeer.peerId);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+    }
+
+    return { isError: true, content: [{ type: 'text', text: `未知 UI 操作：${action}` }] };
+  } catch (err) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+    };
+  }
+}
+
+async function handleRequest(request) {
+  const method = request.method;
+  const params = request.params || {};
+
+  if (method === 'ov/init' || method === 'ov/set-config') {
+    currentConfig = normalizeConfig(params.config || params);
+    mcpClient.invalidateIfEndpointChanged(currentConfig);
+    if (currentConfig.enabled && currentConfig.endpoint) {
+      void prewarmManager.refresh(currentConfig, '');
+      void warmMcpSession('', method === 'ov/set-config');
+    }
+    if (method === 'ov/set-config') emitStatusSummary();
+    return { ok: true, config: currentConfig };
+  }
+
+  if (method === 'ov/hydrate') {
+    captureManager.hydrate({
+      sessions: params.sessions || [],
+      pending: params.pending || [],
+    });
+    recallManager.hydrate({
+      audits: params.audits || [],
+    });
+    void captureManager.sweepIdleAndRetry(currentConfig, { startup: true }).then((res) => {
+      if (res.swept) {
+        flushPersistNotification();
+        emitStatusSummary();
+      }
+    });
+    return { ok: true, hydrated: true };
+  }
+
+  if (method === 'ov/env-hints') {
+    return { ok: true, hint: detectOvCliConfHint() };
+  }
+
+  if (method === 'ov/probe-health') {
+    return await probeHealth();
+  }
+
+  if (method === 'ov/recall-context') {
+    return await runWithWorking(async () => {
+      const sessionId = String(params.sessionId || '').trim();
+      turnToolUsage.delete(sessionId);
+      const st = captureManager.sessions.get(sessionId);
+      const workdir = String(params.workdir || st?.workdir || '').trim();
+      const peer = resolveWorkspacePeer(workdir, Boolean(params.workdir) && params.workdirIsLocal === true);
+      const result = await recallManager.recallForContext({
+        cfg: currentConfig,
+        sessionId,
+        ovSessionId: ovSessionIdFromCindy(sessionId),
+        text: params.text || '',
+        peerId: peer.peerId,
+        engine: st?.engine || '',
+        workdir,
+        budgetMs: params.budgetMs || 1500,
+        recordAudit: false,
+      });
+      if (result.audit) {
+        if (!lastHealthSnapshot || lastHealthSnapshot.ok !== true) {
+          lastHealthSnapshot = {
+            ok: !result.audit.error,
+            endpoint: currentConfig.endpoint,
+            status: result.audit.error ? 0 : 200,
+            latencyMs: result.audit.latencyMs,
+            error: result.audit.error || '',
+          };
+        }
+        emitStatusSummary(lastHealthSnapshot);
+      }
+      return result;
+    });
+  }
+
+  if (method === 'ov/record-recall-audit') {
+    if (params.audit?.sessionId && Array.isArray(params.audit.items)) saveRecallAudit(params.audit);
+    return { ok: true };
+  }
+
+  if (method === 'ov/search-memory') {
+    return await runWithWorking(async () => {
+      const sessionId = String(params.sessionId || '').trim();
+      const st = captureManager.sessions.get(sessionId);
+      const workdir = String(params.workdir || st?.workdir || '').trim();
+      const peer = resolveWorkspacePeer(workdir, Boolean(params.workdir) && params.workdirIsLocal === true);
+      return await recallManager.searchMemoryForHook({
+        cfg: currentConfig,
+        sessionId,
+        query: params.query || '',
+        type: params.type || '',
+        limit: params.limit || 10,
+        peerId: peer.peerId,
+        engine: st?.engine || '',
+        workdir,
+        budgetMs: params.budgetMs || 1150,
+      });
+    });
+  }
+
+  if (method === 'ov/host-event') {
+    const workTask = async () => {
+      const data = params.data || {};
+      const replyEvidence = params.name === 'did-message-created' && data.role === 'assistant' && data.sessionId
+        ? finalizeReplyEvidence(data)
+        : null;
+      if ((params.name === 'did-session-created' || params.name === 'did-session-switched') && currentConfig.enabled) {
+        const peer = resolveWorkspacePeer(String(data.workdir || ''), data.workdirIsLocal === true);
+        prewarmManager.getFreshOrTrigger(currentConfig, peer.peerId);
+      }
+      await captureManager.handleHostEvent(currentConfig, params, (workdir) => resolveWorkspacePeer(workdir, data.workdirIsLocal === true));
+      await replyEvidence;
+      flushPersistNotification();
+      emitStatusSummary();
+      return { ok: true };
+    };
+    return params.name === 'did-turn-end' ? await runWithWorking(workTask) : await workTask();
+  }
+
+  if (method === 'ov/tool') {
+    return await runWithWorking(async () => {
+      const result = await handleModelToolCall(params);
+      recordToolUsage(params, result);
+      return result;
+    });
+  }
+
+  if (method === 'ov/ui-state') {
+    return await handleUiGetState(params);
+  }
+
+  if (method === 'ov/ui-action') {
+    return await runWithWorking(() => handleUiMemoryAction(params));
+  }
+
+  const err = new Error('Method not found: ' + String(method));
+  err.code = -32601;
+  throw err;
+}
+
+// Retry failed writes while Cindy is open. Idle recovery runs at startup.
+const sweepTimer = setInterval(() => {
+  void captureManager.sweepIdleAndRetry(currentConfig).then((res) => {
+    if (res.swept > 0 || res.committed > 0) {
+      flushPersistNotification();
+      emitStatusSummary();
+    }
+  });
+}, 60 * 1000);
+if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
+
+// Resident 45s background health check so unified toolbar entry reflects live connectivity without manual click
+const healthTimer = setInterval(() => {
+  if (currentConfig.enabled && currentConfig.endpoint) {
+    void probeHealth();
+  }
+}, 45 * 1000);
+if (typeof healthTimer.unref === 'function') healthTimer.unref();
+
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  if (!line || !line.trim()) return;
+  let request;
+  try {
+    request = JSON.parse(line);
+  } catch {
+    writeLine({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+
+  if (request.id === undefined || request.id === null) {
+    try {
+      await handleRequest(request);
+    } catch {
+      // ignore notification failure
+    }
+    return;
+  }
+
+  try {
+    const result = await handleRequest(request);
+    writeLine({ jsonrpc: '2.0', id: request.id, result });
+  } catch (err) {
+    writeLine({
+      jsonrpc: '2.0',
+      id: request.id,
+      error: {
+        code: typeof err.code === 'number' ? err.code : -32000,
+        message: err instanceof Error ? err.message : String(err),
+      },
+    });
+  }
+});

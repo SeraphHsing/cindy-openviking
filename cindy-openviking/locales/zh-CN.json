@@ -1,0 +1,59 @@
+{
+  "name": "OpenViking 记忆",
+  "description": "在启用 OpenViking 的任务中自动召回记忆，支持对话采集、存储库、技能和健康检查。",
+  "whenToUse": "需要跨会话回忆用户偏好与历史决策、检索 OpenViking 长期记忆或虚拟文件 (viking://)、查找或保存技能经验与规范规则，或将当前对话经验写入长期记忆时使用。",
+  "tools": {
+    "ov_search": {
+      "description": "检索 OpenViking 长期记忆、项目资料、规范规则与历史经验，返回匹配的 viking:// 条目与摘要。",
+      "parameters": {
+        "/properties/query": { "description": "自然语言搜索词或规则检索上下文。" },
+        "/properties/mode": { "description": "检索模式：context（上下文）、memory（记忆）、skill（技能）、rule（规则）或 experience（经验）。" },
+        "/properties/target_uri": { "description": "可选，限定检索的 viking:// 根路径。" },
+        "/properties/limit": { "description": "最多返回条目数（1-25）。" }
+      }
+    },
+    "ov_remember": {
+      "description": "将用户偏好、重要事实、项目约定等长期有效信息写入 OpenViking 记忆。",
+      "parameters": {
+        "/properties/content": { "description": "要持久化的清晰记忆正文。" },
+        "/properties/uri": { "description": "可选，指定写入的 viking:// 记忆目录。" }
+      }
+    },
+    "ov_read": {
+      "description": "读取指定 viking:// 虚拟路径文件内容，或列举目录与层级树。不要用本地 Read/Grep/Glob 读取 viking:// 路径。",
+      "parameters": {
+        "/properties/uri": { "description": "合法的 viking:// 虚拟路径。" },
+        "/properties/mode": { "description": "read（读文件）、list（列目录）或 tree（目录树）。" },
+        "/properties/offset": { "description": "可选，读取偏移行号。" },
+        "/properties/limit": { "description": "可选，最大读取行数或条目数。" }
+      }
+    },
+    "list_tools": {
+      "description": "查看当前可用的 OpenViking 服务端及本地工具。不传 category 返回类目概览；传 category 返回操作说明、参数与 RULES。",
+      "parameters": {
+        "/properties/category": { "description": "来自概览的类目名称。" }
+      }
+    },
+    "call_tool": {
+      "description": "执行 list_tools 返回的具体 OpenViking 工具。",
+      "parameters": {
+        "/properties/name": { "description": "list_tools 中返回的具体操作名称。" },
+        "/properties/args": { "description": "对应操作的参数 JSON 对象。" }
+      }
+    }
+  },
+  "network": {
+    "secrets": {
+      "ov_api_key": {
+        "label": "OpenViking API Key",
+        "hint": "用于云端 OpenViking（api.vikingdb.cn-beijing.volces.com）鉴权；可在设置页通过文件选择器一键导入 ~/.openviking/ovcli.conf"
+      }
+    },
+    "connections": {
+      "ov_custom": {
+        "label": "自定义 OpenViking 实例 (HTTPS)",
+        "hint": "添加自建或私有 HTTPS OpenViking 域名与 API Key；若有路径前缀请一并在设置页配置。"
+      }
+    }
+  }
+}

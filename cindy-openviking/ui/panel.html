@@ -1,0 +1,2005 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenViking 记忆工作台</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --ov-fg: rgba(15, 23, 42, 0.94);
+  --ov-muted: rgba(15, 23, 42, 0.65);
+  --ov-card: rgba(255, 255, 255, 0.58);
+  --ov-item: rgba(15, 23, 42, 0.03);
+  --ov-border: rgba(15, 23, 42, 0.11);
+  --ov-border-strong: rgba(15, 23, 42, 0.20);
+  --ov-btn-bg: rgba(15, 23, 42, 0.05);
+  --ov-btn-hover: rgba(15, 23, 42, 0.10);
+  --ov-input-bg: rgba(255, 255, 255, 0.72);
+  --ov-tab-active: rgba(15, 23, 42, 0.09);
+  --ov-code-bg: rgba(15, 23, 42, 0.06);
+  --ov-modal-bg: rgba(255, 255, 255, 0.94);
+  --ov-scrollbar: rgba(15, 23, 42, 0.26);
+  --ov-scrollbar-hover: rgba(15, 23, 42, 0.46);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ov-fg: rgba(244, 244, 245, 0.94);
+    --ov-muted: rgba(244, 244, 245, 0.66);
+    --ov-card: rgba(24, 24, 28, 0.42);
+    --ov-item: rgba(255, 255, 255, 0.04);
+    --ov-border: rgba(255, 255, 255, 0.12);
+    --ov-border-strong: rgba(255, 255, 255, 0.22);
+    --ov-btn-bg: rgba(255, 255, 255, 0.07);
+    --ov-btn-hover: rgba(255, 255, 255, 0.14);
+    --ov-input-bg: rgba(255, 255, 255, 0.06);
+    --ov-tab-active: rgba(255, 255, 255, 0.12);
+    --ov-code-bg: rgba(255, 255, 255, 0.07);
+    --ov-modal-bg: rgba(22, 22, 26, 0.92);
+    --ov-scrollbar: rgba(255, 255, 255, 0.24);
+    --ov-scrollbar-hover: rgba(255, 255, 255, 0.42);
+  }
+}
+:root[data-theme="light"] {
+  --ov-fg: rgba(15, 23, 42, 0.94);
+  --ov-muted: rgba(15, 23, 42, 0.65);
+  --ov-card: rgba(255, 255, 255, 0.58);
+  --ov-item: rgba(15, 23, 42, 0.03);
+  --ov-border: rgba(15, 23, 42, 0.11);
+  --ov-border-strong: rgba(15, 23, 42, 0.20);
+  --ov-btn-bg: rgba(15, 23, 42, 0.05);
+  --ov-btn-hover: rgba(15, 23, 42, 0.10);
+  --ov-input-bg: rgba(255, 255, 255, 0.72);
+  --ov-tab-active: rgba(15, 23, 42, 0.09);
+  --ov-code-bg: rgba(15, 23, 42, 0.06);
+  --ov-modal-bg: rgba(255, 255, 255, 0.94);
+  --ov-scrollbar: rgba(15, 23, 42, 0.26);
+  --ov-scrollbar-hover: rgba(15, 23, 42, 0.46);
+}
+:root[data-theme="dark"] {
+  --ov-fg: rgba(244, 244, 245, 0.94);
+  --ov-muted: rgba(244, 244, 245, 0.66);
+  --ov-card: rgba(24, 24, 28, 0.42);
+  --ov-item: rgba(255, 255, 255, 0.04);
+  --ov-border: rgba(255, 255, 255, 0.12);
+  --ov-border-strong: rgba(255, 255, 255, 0.22);
+  --ov-btn-bg: rgba(255, 255, 255, 0.07);
+  --ov-btn-hover: rgba(255, 255, 255, 0.14);
+  --ov-input-bg: rgba(255, 255, 255, 0.06);
+  --ov-tab-active: rgba(255, 255, 255, 0.12);
+  --ov-code-bg: rgba(255, 255, 255, 0.07);
+  --ov-modal-bg: rgba(22, 22, 26, 0.92);
+  --ov-scrollbar: rgba(255, 255, 255, 0.24);
+  --ov-scrollbar-hover: rgba(255, 255, 255, 0.42);
+}
+* { box-sizing: border-box; }
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 6px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+html.is-scrolling ::-webkit-scrollbar-thumb,
+html.is-scrolling::-webkit-scrollbar-thumb,
+html:hover::-webkit-scrollbar-thumb,
+.tabs:hover::-webkit-scrollbar-thumb,
+.panel-content:hover::-webkit-scrollbar-thumb,
+pre.viewer:hover::-webkit-scrollbar-thumb {
+  background-color: var(--msg-scrollbar, var(--ov-scrollbar));
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--msg-scrollbar-hover, var(--ov-scrollbar-hover));
+}
+html, body {
+  margin: 0;
+  background: transparent;
+}
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+  padding: 14px 14px 0;
+  font: 13px/1.55 var(--font-sans, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
+  color: var(--ov-fg);
+  -webkit-font-smoothing: antialiased;
+}
+.header {
+  display: flex;
+  flex-shrink: 0;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.title { margin: 0; font-size: 16px; font-weight: 650; color: var(--ov-fg); }
+.subtitle { font-size: 12px; color: var(--ov-muted); overflow-wrap: anywhere; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--ov-btn-bg);
+  border: 1px solid var(--ov-border);
+  color: var(--ov-fg);
+}
+.pill.ok { color: #22c55e; border-color: rgba(34,197,94,0.38); }
+.pill.fail { color: #f87171; border-color: rgba(248,113,113,0.38); }
+.pill.pending { color: var(--ov-muted); }
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.status-dot.ok { background: #22c55e; box-shadow: 0 0 6px rgba(34,197,94,0.65); }
+.status-dot.fail { background: #ef4444; box-shadow: 0 0 6px rgba(239,68,68,0.65); }
+.status-dot.pending { background: #9ca3af; }
+.status-dot.working { background: #22c55e; animation: ovPulse 0.8s ease-in-out infinite; }
+@keyframes ovPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.25; transform: scale(0.8); }
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+.modal-backdrop.hidden { display: none; }
+.modal-card {
+  width: 100%;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--ov-modal-bg);
+  color: var(--ov-fg);
+  border: 1px solid var(--ov-border-strong);
+  border-radius: 12px;
+  padding: 13px;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.4);
+}
+.modal-card pre.viewer {
+  max-height: none;
+  flex: 1;
+  min-height: 160px;
+}
+.tabs {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--ov-border);
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+}
+.panel-content {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  padding-bottom: 14px;
+  scrollbar-gutter: stable;
+}
+.tab {
+  flex: 0 0 auto;
+  padding: 6px clamp(6px, 2vw, 12px);
+  white-space: nowrap;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ov-muted);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color .15s ease, color .15s ease, border-color .15s ease;
+}
+.tab:hover { color: var(--ov-fg); background: var(--ov-btn-bg); }
+.tab.active {
+  background: var(--ov-tab-active);
+  border-color: var(--ov-border);
+  color: var(--ov-fg);
+}
+.card {
+  border: 1px solid var(--ov-border);
+  border-radius: 12px;
+  padding: 12px 13px;
+  margin-bottom: 10px;
+  background: var(--ov-card);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.card h4 { margin: 0 0 8px 0; font-size: 13.5px; font-weight: 600; color: var(--ov-fg); }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.stat-box {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--ov-card);
+  border: 1px solid var(--ov-border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.stat-label { font-size: 11.5px; color: var(--ov-muted); }
+.stat-val { font-size: 14px; font-weight: 650; margin-top: 2px; color: var(--ov-fg); overflow-wrap: anywhere; }
+.mode-help { position: relative; }
+.mode-help:hover, .mode-help:focus-within { z-index: 2; }
+.mode-help button.mode-info {
+  padding: 0 5px;
+  margin-left: 5px;
+  color: var(--ov-muted);
+  font-size: 11px;
+}
+.mode-tooltip {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  width: min(240px, calc(100vw - 48px));
+  padding: 8px 10px;
+  border: 1px solid var(--ov-border-strong);
+  border-radius: 8px;
+  background: var(--ov-modal-bg);
+  color: var(--ov-fg);
+  box-shadow: 0 4px 16px #0003;
+  font-size: 12px;
+  visibility: hidden;
+}
+.mode-help:hover .mode-tooltip, .mode-help:focus-within .mode-tooltip { visibility: visible; }
+.delete-dialog {
+  width: min(420px, calc(100% - 24px));
+}
+.delete-dialog:not([open]) { display: none; }
+.delete-dialog::backdrop { background: #0008; }
+.delete-dialog h4 { margin: 0 0 6px; }
+.repo-dialog form { display: grid; gap: 9px; }
+.repo-dialog form label { display: grid; gap: 4px; }
+.repo-dialog [hidden] { display: none; }
+.repo-dialog input, .repo-dialog select, .repo-dialog textarea { width: 100%; min-width: 0; }
+.repo-dialog textarea { min-height: 110px; resize: vertical; }
+.repo-dialog #repo-op-recursive { width: auto; }
+.repo-dialog .repo-dialog-footer { justify-content: flex-end; }
+input, select, textarea, button {
+  font: inherit;
+  color: var(--ov-fg);
+  background: var(--ov-input-bg);
+  border: 1px solid var(--ov-border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  max-width: 100%;
+  transition: background-color .15s ease, border-color .15s ease, opacity .15s ease;
+}
+input::placeholder, textarea::placeholder { color: var(--ov-muted); opacity: 0.72; }
+textarea { width: 100%; min-height: 68px; resize: vertical; }
+button { cursor: pointer; font-weight: 500; background: var(--ov-btn-bg); }
+button:hover:not(:disabled) { background: var(--ov-btn-hover); }
+button.primary { background: var(--accent-cta-bg, var(--ov-fg)); border-color: transparent; color: var(--accent-pure-cta-fg, var(--ov-modal-bg)); }
+button.primary:hover:not(:disabled) { background: var(--accent-cta-bg, var(--ov-fg)); opacity: 0.9; }
+button.danger { color: #f87171; border-color: rgba(248,113,113,0.42); }
+button:disabled { opacity: 0.48; cursor: not-allowed; }
+.item {
+  border: 1px solid var(--ov-border);
+  background: var(--ov-item);
+  border-radius: 9px;
+  padding: 9px 11px;
+  margin-top: 8px;
+}
+.uri {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  color: var(--ov-muted);
+  overflow-wrap: anywhere;
+}
+.preview { margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; color: var(--ov-fg); }
+.badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--ov-border);
+  color: var(--ov-fg);
+}
+.badge.ok { color: #22c55e; border-color: rgba(34,197,94,0.4); }
+.badge.warn { color: #f59e0b; border-color: rgba(245,158,11,0.4); }
+.badge.fail { color: #f87171; border-color: rgba(248,113,113,0.4); }
+.badge.info { color: #60a5fa; border-color: rgba(96,165,250,0.4); }
+.hidden { display: none; }
+.progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--ov-btn-bg);
+  overflow: hidden;
+  margin-top: 6px;
+}
+.progress-fill { height: 100%; background: var(--accent, var(--ov-fg)); transition: width .2s ease; }
+pre.viewer {
+  margin: 8px 0 0 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--ov-code-bg);
+  border: 1px solid var(--ov-border);
+  color: var(--ov-fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.kw-chip, .chip-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--ov-btn-bg);
+  border: 1px solid var(--ov-border);
+  color: var(--ov-fg);
+}
+.chip-btn { cursor: pointer; font-weight: 500; }
+.chip-btn:hover { background: var(--ov-btn-hover); }
+.chip-btn.active { background: var(--ov-tab-active); border-color: var(--ov-border-strong); font-weight: 600; }
+.reason-line {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--ov-muted);
+  overflow-wrap: anywhere;
+}
+.task-plugin-help {
+  margin-top: 8px;
+  color: var(--ov-muted);
+  font-size: 12px;
+}
+.task-plugin-help summary {
+  width: fit-content;
+  cursor: pointer;
+}
+.task-plugin-help summary:hover,
+.task-plugin-help[open] summary { color: var(--ov-fg); }
+.task-plugin-help dl { margin: 8px 0; }
+.task-plugin-help dt {
+  margin-top: 7px;
+  color: var(--ov-fg);
+  font-weight: 600;
+}
+.task-plugin-help dd { margin: 0; }
+.task-plugin-help p { margin: 8px 0 0; }
+.repo-item .repo-name { overflow-wrap: anywhere; }
+.repo-item.repo-directory {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+}
+.repo-directory .repo-label { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.repo-directory .repo-name, .repo-directory .uri { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.repo-directory .repo-name { flex: 0 1 auto; }
+.repo-directory .uri { flex: 1 1 auto; min-width: 0; }
+.repo-directory .repo-actions { flex-shrink: 0; }
+.repo-item .repo-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.repo-item .repo-feedback { flex: 1; min-width: 0; }
+.repo-item .repo-actions { justify-content: flex-end; gap: 3px; }
+.repo-item .repo-actions button:not(.primary) {
+  padding: 2px 4px;
+  border-color: transparent;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.repo-item .repo-actions button:hover:not(:disabled) { background: var(--ov-btn-hover); }
+.breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.crumb {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--ov-border);
+  background: var(--ov-btn-bg);
+  color: var(--ov-fg);
+  font-size: 11.5px;
+}
+.crumb:hover { background: var(--ov-btn-hover); }
+.crumb-sep { color: var(--ov-muted); font-size: 11px; }
+#toast { font-size: 12px; margin-bottom: 8px; color: var(--ov-muted); white-space: pre-wrap; }
+#toast:empty { display: none; }
+</style>
+<body>
+  <div class="header">
+    <div>
+      <h2 class="title">OpenViking 记忆</h2>
+      <div id="scope-info" class="subtitle">跨任务全局记忆工作台</div>
+    </div>
+    <div class="row">
+      <span id="health-pill" class="pill"><span class="status-dot pending"></span><span>就绪</span></span>
+      <button id="refresh-btn" type="button">刷新</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="recall" type="button">本轮召回</button>
+    <button class="tab" data-tab="explorer" type="button">记忆与写入</button>
+    <button class="tab" data-tab="repo" type="button">存储库</button>
+    <button class="tab" data-tab="queue" type="button">采集与提交</button>
+    <button class="tab" data-tab="doctor" type="button">Doctor 体检</button>
+  </div>
+
+  <main id="panel-content" class="panel-content">
+  <div id="toast" role="status"></div>
+
+  <!-- Tab 1: Last Recall Inspector -->
+  <section id="tab-recall">
+    <div id="recall-summary" class="grid"></div>
+    <details class="task-plugin-help">
+      <summary>任务插件怎么选</summary>
+      <p>只想让 OpenViking 在回答前自动查记忆，勾选「回复前补充资料」，失败时保留「照常运行」。</p>
+      <dl>
+        <dt>回复前补充资料</dt>
+        <dd>用当前问题检索 OpenViking，把相关记忆作为参考资料交给助手。</dd>
+        <dt>提供记忆</dt>
+        <dd>当 Cindy 的 <code>memory_search</code> 被调用时，将 OpenViking 命中合并到结果中。</dd>
+        <dt>补充系统提示词</dt>
+        <dd>向支持的引擎提供 OpenViking 工具用法，例如用 <code>ov_read</code> 读取 <code>viking://</code> 路径。</dd>
+        <dt>处理工具调用</dt>
+        <dd>本机 Claude Code 和 Pi 可启用。拦住把 <code>viking://</code> 当本地路径读取的调用。</dd>
+        <dt>处理工具结果</dt>
+        <dd>OpenViking 当前会原样放行工具结果，可以不勾选。</dd>
+      </dl>
+      <p>这些勾选只影响当前任务，从下一条消息起生效。「照常运行」表示插件失败时 Cindy 仍继续回复。采集提交在 OpenViking 插件设置中单独控制。</p>
+    </details>
+    <div id="recall-reason-card" class="card hidden" style="margin-top:10px;">
+      <h4>触发原因与检索关键词</h4>
+      <div id="recall-reason-text" class="preview" style="margin:0;"></div>
+      <div id="recall-query-line" class="uri" style="margin-top:4px;"></div>
+      <div id="recall-keywords" class="row" style="margin-top:6px;"></div>
+    </div>
+    <div id="recall-items" class="card" style="margin-top:10px;">
+      <h4>最近召回命中条目</h4>
+      <div id="recall-list" class="subtitle">暂无召回记录。要启用自动召回，在当前对话的「任务插件」中勾选「回复前补充资料」下的 OpenViking。</div>
+    </div>
+  </section>
+
+  <!-- Tab 2: Memory Explorer -->
+  <section id="tab-explorer" class="hidden">
+    <div class="card">
+      <h4>检索 / 浏览长期记忆</h4>
+      <div class="row">
+        <select id="exp-cat" aria-label="记忆分类" style="flex:1;min-width:180px;">
+          <option value="">全部记忆 (viking://~/memories)</option>
+          <option value="preferences">偏好 (preferences)</option>
+          <option value="experiences">经验 (experiences)</option>
+          <option value="events">事件 (events)</option>
+          <option value="entities">实体 (entities)</option>
+          <option value="cases">案例 (cases)</option>
+          <option value="resources">资源库 (viking://~/resources)</option>
+          <option value="skills">技能库 (viking://~/skills)</option>
+          <option value="root">全空间 (viking://~)</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <input id="exp-query" type="text" placeholder="输入关键词按 Enter 搜索，留空点浏览目录…" style="flex:1;min-width:150px;">
+        <button id="exp-search-btn" class="primary" type="button">搜索</button>
+        <button id="exp-list-btn" type="button">浏览目录</button>
+      </div>
+      <div id="exp-results" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h4>手动写入记忆 (ov_remember / write)</h4>
+      <textarea id="mem-content" placeholder="输入希望长期记住的偏好、架构决定或事实…"></textarea>
+      <div class="row" style="margin-top:8px;">
+        <input id="mem-uri" type="text" placeholder="可选：写入指定 viking:// 路径（留空走智能提炼）" style="flex:1;min-width:180px;">
+        <button id="mem-save-btn" class="primary" type="button">写入记忆</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 3: OpenViking Repository Reviewer -->
+  <section id="tab-repo" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h4 style="margin:0">OpenViking 存储库审阅</h4>
+        <div class="row">
+          <button id="repo-import-btn" type="button">导入资料</button>
+          <button id="repo-skill-btn" type="button">安装技能</button>
+          <button id="repo-up-btn" type="button">上一级</button>
+          <button id="repo-refresh-btn" type="button">刷新目录</button>
+        </div>
+      </div>
+      <div id="repo-roots" class="row" style="margin-top:8px;">
+        <button class="chip-btn active" data-uri="viking://~" type="button">全部 (~)</button>
+        <button class="chip-btn" data-uri="viking://~/memories" type="button">memories</button>
+        <button class="chip-btn" data-uri="viking://~/resources" type="button">resources</button>
+        <button class="chip-btn" data-uri="viking://~/skills" type="button">skills</button>
+        <button class="chip-btn" data-uri="viking://~/peers" type="button">peers</button>
+        <button class="chip-btn" data-uri="viking://agent" type="button">agent</button>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <input id="repo-uri-input" type="text" value="viking://~" placeholder="输入 viking:// 路径…" style="flex:1;min-width:150px;">
+        <button id="repo-go-btn" class="primary" type="button">前往</button>
+      </div>
+      <div id="repo-breadcrumbs" class="breadcrumbs" style="margin-top:8px;"></div>
+      <div class="row" style="margin-top:8px;">
+        <input id="repo-filter" type="search" placeholder="筛选当前目录名称 / 路径…" style="flex:1;min-width:150px;">
+        <span id="repo-summary" class="subtitle"></span>
+      </div>
+    </div>
+    <div class="card">
+      <div id="repo-list" class="subtitle">正在准备目录…</div>
+    </div>
+  </section>
+
+  <!-- Tab 3: Capture Queue & Commit -->
+  <section id="tab-queue" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h4 style="margin:0">当前会话采集状态</h4>
+        <button id="commit-now-btn" class="primary" type="button">立即 Flush & Commit</button>
+      </div>
+      <div id="queue-session-info" style="margin-top:8px;"></div>
+      <div class="progress-track"><div id="token-bar" class="progress-fill" style="width:0%"></div></div>
+    </div>
+    <div class="card">
+      <h4>待投递消息队列</h4>
+      <div id="pending-list" class="subtitle">队列为空（所有对话已投递至服务端）。</div>
+    </div>
+    <div class="card">
+      <h4>最近跟踪会话（全引擎统一 cd- 口径）</h4>
+      <div id="recent-sessions" class="subtitle">暂无会话记录。</div>
+    </div>
+  </section>
+
+  <!-- Tab 4: Doctor -->
+  <section id="tab-doctor" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h4 style="margin:0">系统诊断与身份</h4>
+        <div class="row">
+          <button id="prewarm-btn" type="button">刷新预热</button>
+          <button id="copy-doctor-btn" type="button">复制诊断 JSON</button>
+        </div>
+      </div>
+      <div id="doctor-meta" style="margin-top:8px;"></div>
+    </div>
+    <div class="card">
+      <h4>健康检查结果</h4>
+      <div id="doctor-findings"></div>
+    </div>
+    <div class="card">
+      <h4>四引擎能力矩阵（3B 全统一口径）</h4>
+      <div id="doctor-matrix"></div>
+    </div>
+  </section>
+
+  <!-- Shared Modal Reader (accessible from both Recall and Explorer tabs) -->
+  </main>
+  <dialog id="delete-dialog" class="modal-card delete-dialog" aria-labelledby="delete-title">
+    <h4 id="delete-title">删除 OpenViking 文件</h4>
+    <div id="delete-uri" class="uri"></div>
+    <p>删除后无法撤销。</p>
+    <form class="row" method="dialog">
+      <button value="cancel">取消</button>
+      <button class="danger" value="delete">确认删除</button>
+    </form>
+  </dialog>
+  <dialog id="repo-dialog" class="modal-card delete-dialog repo-dialog" aria-labelledby="repo-op-title">
+    <h4 id="repo-op-title"></h4>
+    <div id="repo-op-uri" class="uri"></div>
+    <div id="repo-op-choices" class="row" style="margin-top:9px;"></div>
+    <form id="repo-op-form">
+      <div id="repo-op-hint" class="subtitle"></div>
+      <label id="repo-op-source-row">资料 URL<input id="repo-op-source" type="text" placeholder="https://…"></label>
+      <label id="repo-op-file-row">本地文件<input id="repo-op-file" type="file"></label>
+      <label id="repo-op-parent-row">目标目录（可选）<input id="repo-op-parent" type="text" placeholder="viking://resources/…"></label>
+      <label id="repo-op-mode-row"><span id="repo-op-mode-label"></span><select id="repo-op-mode"></select></label>
+      <label id="repo-op-content-row"><span id="repo-op-content-label"></span><textarea id="repo-op-content" spellcheck="false"></textarea></label>
+      <div id="repo-op-recursive-row"><label style="display: inline-flex; align-items:center;"><input id="repo-op-recursive" type="checkbox">包含子目录和文件</label></div>
+      <div id="repo-op-status" class="subtitle" role="status" aria-live="polite"></div>
+      <div class="row repo-dialog-footer">
+        <button id="repo-op-task" type="button" hidden>查询任务状态</button>
+        <button id="repo-op-close" type="button">关闭</button>
+        <button id="repo-op-submit" class="primary" type="submit" hidden></button>
+      </div>
+    </form>
+  </dialog>
+  <div id="recall-reader-card" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="原文预览">
+    <div class="modal-card">
+      <div class="row" style="justify-content:space-between;">
+          <h4 id="reader-title" style="margin:0">原文预览</h4>
+        <div class="row">
+          <button id="copy-reader-btn" type="button">复制</button>
+          <button id="close-reader" type="button">关闭</button>
+        </div>
+      </div>
+      <div id="reader-uri" class="uri" style="margin-top:6px;"></div>
+      <pre id="reader-body" class="viewer"></pre>
+    </div>
+  </div>
+
+  <script type="module">
+    import { App } from '@modelcontextprotocol/ext-apps';
+
+    const app = new App({ name: 'OpenViking 记忆', version: '1.0.0' }, {}, { autoResize: true });
+    const lifetime = new AbortController();
+    const $ = (sel) => document.querySelector(sel.startsWith('#') ? sel : '#' + sel);
+
+    const CACHE_KEY_LATEST = 'ov:status-cache:v1';
+    const PANEL_CACHE_KEY = 'ov:panel-cache:v1';
+    const THEME_CACHE_KEY = 'ov:theme-cache:v1';
+    let state = null;
+    let lastKnownHealth = null;
+
+    const recallModes = {
+      search: ['上下文检索', '用当前输入和可用会话上下文检索相关记忆。'],
+      recall: ['兼容召回', '上下文检索失败后，改用服务端兼容的召回接口。'],
+      find: ['记忆检索', '上一步无可用结果时，改为直接检索记忆。'],
+      'cache-6h': ['缓存召回', '远端检索失败时，使用仍在 6 小时有效期内的匹配缓存。'],
+      'budget-guard': ['预算跳过', '本轮剩余时间不足，跳过远端检索。'],
+      'short-query': ['短输入跳过', '本轮输入太短，跳过远端检索。'],
+      none: ['无召回', '本轮没有可用的远端或缓存召回结果。'],
+    };
+
+    function detectDarkFromVar(bg) {
+      if (!bg || typeof bg !== 'string') return null;
+      const hex = bg.trim().match(/^#([0-9a-f]{6})$/i);
+      if (hex) {
+        const v = parseInt(hex[1], 16);
+        const lum = ((v >> 16) & 255) * 0.299 + ((v >> 8) & 255) * 0.587 + (v & 255) * 0.114;
+        return lum < 128;
+      }
+      const rgb = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+      if (rgb) {
+        const lum = Number(rgb[1]) * 0.299 + Number(rgb[2]) * 0.587 + Number(rgb[3]) * 0.114;
+        return lum < 128;
+      }
+      return null;
+    }
+
+    function applyTheme(ctx) {
+      let theme = ctx?.theme;
+      if (theme !== 'light' && theme !== 'dark') {
+        const inferred = detectDarkFromVar(ctx?.styles?.variables?.['--color-background-primary']);
+        if (inferred !== null) theme = inferred ? 'dark' : 'light';
+      }
+      if (theme === 'light' || theme === 'dark') {
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+        try { localStorage.setItem(THEME_CACHE_KEY, theme); } catch {}
+      }
+      for (const [k, v] of Object.entries(ctx?.styles?.variables ?? {})) {
+        document.documentElement.style.setProperty(k, v);
+      }
+      updateScopeLine(ctx);
+    }
+
+    function execCommandCopy(text) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return Boolean(ok);
+      } catch {
+        return false;
+      }
+    }
+
+    async function copyText(text) {
+      if (!text) return false;
+      if (execCommandCopy(text)) return true;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+
+    function savePanelCaches(sid, st) {
+      if (!st || typeof st !== 'object') return;
+      try {
+        localStorage.setItem(PANEL_CACHE_KEY, JSON.stringify(st));
+        if (sid) localStorage.setItem(`${PANEL_CACHE_KEY}:${sid}`, JSON.stringify(st));
+        const popSnap = {
+          ts: Date.now(),
+          health: st.health || lastKnownHealth || null,
+          workspace: st.workspace || null,
+          lastRecall: st.lastRecall || null,
+          capture: st.capture ? {
+            totalPendingMessages: st.capture.totalPendingMessages || 0,
+            currentSession: st.capture.currentSession
+              ? { estPendingTokens: st.capture.currentSession.estPendingTokens || 0 }
+              : null,
+          } : null,
+        };
+        localStorage.setItem(CACHE_KEY_LATEST, JSON.stringify(popSnap));
+        if (sid) localStorage.setItem(`${CACHE_KEY_LATEST}:${sid}`, JSON.stringify(popSnap));
+      } catch {}
+    }
+
+    function readJsonStorage(key) {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function getSessionId() {
+      return app.getHostContext()?.cindy?.source?.sessionId || '';
+    }
+
+    function getWorkingDir() {
+      return app.getHostContext()?.cindy?.context?.workingDir || '';
+    }
+
+    function updateScopeLine(ctx) {
+      const cindyCtx = ctx?.cindy ?? {};
+      const sid = cindyCtx.source?.sessionId;
+      const title = cindyCtx.context?.task?.title;
+      const wdir = cindyCtx.context?.workingDir;
+      const peer = state?.workspace?.peerId ? ` · peer: ${state.workspace.peerId}` : '';
+      if (sid) {
+        $('#scope-info').textContent = `当前任务：${title || sid}${peer}${wdir ? ' · ' + wdir : ''}`;
+      } else {
+        $('#scope-info').textContent = `跨任务全局记忆工作台${peer}`;
+      }
+    }
+
+    function showToast(msg) {
+      $('#toast').textContent = msg || '';
+    }
+
+    async function callTool(name, args) {
+      const result = await app.callServerTool(
+        { name, arguments: args },
+        { timeout: 60000, maxTotalTimeout: 60000, signal: lifetime.signal },
+      );
+      if (result.isError) {
+        const text = result.content?.find((b) => b.type === 'text')?.text || '操作失败';
+        throw new Error(text);
+      }
+      if (result.structuredContent !== undefined) return result.structuredContent;
+      const txt = result.content?.find((b) => b.type === 'text')?.text || '';
+      try { return JSON.parse(txt); } catch { return { text: txt }; }
+    }
+
+    function repoAction(action, args = {}) {
+      return callTool('ui_memory_action', { action, ...args, sessionId: getSessionId(), workingDir: getWorkingDir() });
+    }
+
+    let readerRequest = 0;
+    async function openUriReader(uri, action = 'read') {
+      const request = ++readerRequest;
+      const title = { read: '全文', abstract: '摘要', overview: '概览' }[action];
+      $('#reader-title').textContent = title;
+      $('#recall-reader-card').setAttribute('aria-label', title);
+      $('#reader-uri').textContent = uri;
+      $('#reader-body').textContent = `正在读取${title}…`;
+      $('#recall-reader-card').classList.remove('hidden');
+      try {
+        const data = await repoAction(action, { uri });
+        const body = typeof data === 'string'
+          ? data
+          : (data.text ?? data.content?.[0]?.text ?? JSON.stringify(data, null, 2));
+        if (request === readerRequest && !lifetime.signal.aborted) {
+          $('#reader-body').textContent = body || `暂无${title}。`;
+        }
+      } catch (err) {
+        if (request === readerRequest && !lifetime.signal.aborted) {
+          $('#reader-body').textContent = '读取失败：' + err.message;
+        }
+      }
+    }
+
+    function setHealthPill(h) {
+      const pill = $('#health-pill');
+      pill.innerHTML = '';
+      const dot = document.createElement('span');
+      const label = document.createElement('span');
+      if (h.ok === true) {
+        dot.className = 'status-dot ok';
+        label.textContent = '已连接';
+        pill.className = 'pill ok';
+      } else if (h.ok === false) {
+        dot.className = 'status-dot fail';
+        label.textContent = '未连通';
+        pill.className = 'pill fail';
+      } else {
+        dot.className = 'status-dot pending';
+        label.textContent = '待检测';
+        pill.className = 'pill pending';
+      }
+      pill.append(dot, label);
+    }
+
+    function renderAll() {
+      if (!state) return;
+      updateScopeLine(app.getHostContext() ?? {});
+
+      const rawHealth = state.health || {};
+      if (rawHealth.ok === true || rawHealth.ok === false) {
+        lastKnownHealth = rawHealth;
+      }
+      const h = (rawHealth.ok == null && lastKnownHealth) ? lastKnownHealth : rawHealth;
+      setHealthPill(h);
+
+      // 1. Recall Inspector
+      const lr = state.lastRecall;
+      const sumEl = $('#recall-summary');
+      sumEl.innerHTML = '';
+      const modeKey = lr?.fallbackUsed || lr?.source;
+      const [modeLabel, modeHint] = modeKey && Object.hasOwn(recallModes, modeKey)
+        ? recallModes[modeKey]
+        : ['未触发', '当前对话还没有召回记录。自动召回会在发送用户消息时尝试触发。'];
+      const boxes = [
+        ['召回模式', modeLabel, modeHint],
+        ['命中 / Token', lr ? `${lr.count} 条 / ~${lr.estimatedTokens} tok` : '0 条'],
+        ['Profile 预热', state.prewarm?.fetchedAt ? `就绪 (${state.prewarm.skillCount} 技能)` : '待预热'],
+      ];
+      for (const [k, v, hint] of boxes) {
+        const div = document.createElement('div');
+        div.className = 'stat-box';
+        const l = document.createElement('div'); l.className = 'stat-label'; l.textContent = k;
+        const val = document.createElement('div'); val.className = 'stat-val'; val.textContent = v;
+        div.append(l, val);
+        if (hint) {
+          div.classList.add('mode-help');
+          const info = document.createElement('button');
+          info.className = 'mode-info';
+          info.type = 'button';
+          info.textContent = 'ⓘ';
+          info.setAttribute('aria-label', '召回模式说明');
+          info.setAttribute('aria-describedby', 'recall-mode-tooltip');
+          const tip = document.createElement('span');
+          tip.id = 'recall-mode-tooltip';
+          tip.className = 'mode-tooltip';
+          tip.role = 'tooltip';
+          tip.textContent = hint;
+          l.appendChild(info);
+          div.appendChild(tip);
+        }
+        sumEl.appendChild(div);
+      }
+
+      const reasonCard = $('#recall-reason-card');
+      const kwBox = $('#recall-keywords');
+      kwBox.innerHTML = '';
+      if (lr) {
+        reasonCard.classList.remove('hidden');
+        const scopeDesc = lr.peerId ? `工作区 ${lr.peerId}` : '全局空间';
+        const rwDesc = lr.rewrite === 'auto' ? 'Rewrite 自动' : 'Rewrite 关闭';
+        $('#recall-reason-text').textContent = `${lr.triggerReason || '该记录未保存触发原因'} · 域：${scopeDesc} · ${rwDesc}`;
+        const qParts = [];
+        if (lr.queryPreview) qParts.push(`触发输入：${lr.queryPreview}`);
+        if (lr.rewrittenQuery) qParts.push(`改写查询：${lr.rewrittenQuery}`);
+        $('#recall-query-line').textContent = qParts.join(' ｜ ');
+        if (Array.isArray(lr.keywords) && lr.keywords.length > 0) {
+          const lbl = document.createElement('span');
+          lbl.className = 'subtitle';
+          lbl.textContent = '查询关键词：';
+          kwBox.appendChild(lbl);
+          for (const kw of lr.keywords) {
+            const chip = document.createElement('span');
+            chip.className = 'kw-chip';
+            chip.textContent = kw;
+            kwBox.appendChild(chip);
+          }
+        } else {
+          const none = document.createElement('span');
+          none.className = 'subtitle';
+          none.textContent = '该记录没有查询关键词。';
+          kwBox.appendChild(none);
+        }
+      } else {
+        reasonCard.classList.add('hidden');
+      }
+
+      const listEl = $('#recall-list');
+      listEl.innerHTML = '';
+      if (!lr || !Array.isArray(lr.items) || lr.items.length === 0) {
+        listEl.className = 'subtitle';
+        listEl.textContent = lr?.error
+          ? `最近召回异常：${lr.error}`
+          : lr ? '本轮没有召回条目。' : '暂无召回记录。要启用自动召回，在当前对话的「任务插件」中勾选「回复前补充资料」下的 OpenViking。';
+      } else {
+        listEl.className = '';
+        for (const it of lr.items) {
+          const itemDiv = document.createElement('div');
+          itemDiv.className = 'item';
+          const top = document.createElement('div');
+          top.className = 'row';
+          top.style.justifyContent = 'space-between';
+          const uriEl = document.createElement('span');
+          uriEl.className = 'uri';
+          const tierPart = it.detail ? ` · ${it.detail}` : '';
+          uriEl.textContent = `${it.category || 'memory'}${it.score != null ? ' · ' + it.score : ''}${tierPart} · ${it.uri || ''}`;
+          top.appendChild(uriEl);
+          if (it.uri && it.uri.startsWith('viking://')) {
+            const readBtn = document.createElement('button');
+            readBtn.type = 'button';
+            readBtn.textContent = '全文';
+            readBtn.onclick = () => void openUriReader(it.uri);
+            top.appendChild(readBtn);
+          }
+          itemDiv.appendChild(top);
+          const injectionLabels = {
+            submitted: '已提交注入 · 路径出现在交给 Cindy 的记忆上下文中',
+            budget: '未提交注入 · 上下文长度上限截掉了这一条',
+            unknown: '注入无法确认 · 服务端摘要未提供可核对的路径',
+          };
+          const evidence = it.referenceEvidence || [];
+          const referenceLabel = evidence.includes('reply')
+            ? '回复明确引用 · 已保存的回复中出现完整路径'
+            : lr.replyObserved
+              ? '回复未明示引用 · 已保存的回复中未出现完整路径'
+              : '回复引用待确认 · 尚未观察到后续回复';
+          const auditLine = document.createElement('div');
+          auditLine.className = 'reason-line';
+          auditLine.textContent = (injectionLabels[it.injection] || '历史记录 · 无注入凭据') + ' ｜ ' + referenceLabel;
+          if (evidence.includes('read')) auditLine.textContent += ' ｜ 助手已通过工具读取';
+          itemDiv.appendChild(auditLine);
+          if (it.reason || it.matchedKeywords?.length) {
+            const reasonEl = document.createElement('div');
+            reasonEl.className = 'reason-line';
+            reasonEl.textContent = it.reason
+              ? '服务端命中说明：' + it.reason
+              : '预览或路径中的同词：' + it.matchedKeywords.join('、');
+            itemDiv.appendChild(reasonEl);
+          }
+          const pre = document.createElement('div');
+          pre.className = 'preview';
+          pre.textContent = it.preview || '';
+          itemDiv.appendChild(pre);
+          listEl.appendChild(itemDiv);
+        }
+      }
+
+      // 2. Queue & Commit
+      const curSess = state.capture?.currentSession;
+      const threshold = state.config?.commitTokenThreshold || 20000;
+      const estTok = curSess?.estPendingTokens || 0;
+      const pct = Math.min(100, Math.round((estTok / threshold) * 100));
+      $('#token-bar').style.width = pct + '%';
+      $('#commit-now-btn').disabled = !getSessionId();
+
+      const sessInfo = $('#queue-session-info');
+      sessInfo.innerHTML = '';
+      if (curSess) {
+        sessInfo.textContent = `OV 会话：${curSess.ovSessionId}${curSess.engine ? ' · 引擎：' + curSess.engine : ''} · 状态：${curSess.state} · 已累计 ${estTok} / ${threshold} tokens · 已 Commit ${curSess.commitCount || 0} 次`;
+      } else if (getSessionId()) {
+        sessInfo.textContent = `当前任务：cd-${getSessionId()}（尚无待采集或未入队消息）`;
+      } else {
+        sessInfo.textContent = '当前为全局视图；从具体对话打开面板可针对该会话立即 Commit。';
+      }
+
+      const pendEl = $('#pending-list');
+      pendEl.innerHTML = '';
+      const pq = state.pendingQueue || [];
+      if (pq.length === 0) {
+        pendEl.className = 'subtitle';
+        pendEl.textContent = '队列为空（所有捕获消息均已投递）。';
+      } else {
+        pendEl.className = '';
+        for (const m of pq) {
+          const d = document.createElement('div');
+          d.className = 'item';
+          const head = document.createElement('div');
+          head.className = 'uri';
+          head.textContent = `${m.role} · 重试 ${m.attempts} 次 · ${new Date(m.createdAt).toLocaleTimeString()}`;
+          const body = document.createElement('div');
+          body.className = 'preview';
+          body.textContent = m.preview;
+          d.append(head, body);
+          pendEl.appendChild(d);
+        }
+      }
+
+      const rsEl = $('#recent-sessions');
+      rsEl.innerHTML = '';
+      const rs = state.recentSessions || [];
+      if (rs.length === 0) {
+        rsEl.className = 'subtitle';
+        rsEl.textContent = '暂无已追踪会话。';
+      } else {
+        rsEl.className = '';
+        for (const s of rs) {
+          const d = document.createElement('div');
+          d.className = 'item';
+          d.textContent = `${s.ovSessionId} · ${s.state} · 队列 ${s.queuedCount || 0} · 待提 ${s.estPendingTokens || 0} tok · Commit ${s.commitCount || 0} 次`;
+          rsEl.appendChild(d);
+        }
+      }
+
+      // 3. Doctor
+      const dm = $('#doctor-meta');
+      dm.innerHTML = '';
+      const metaRows = [
+        `服务端：${state.config?.endpoint || ''}`,
+        `身份：account=${state.identity?.account || '(unset)'} · user=${state.identity?.user || '(unset)'}`,
+        `工作区：peerId=${state.workspace?.peerId || '(全局空间)'} (${state.workspace?.source || 'none'})`,
+        `MCP 会话：${state.mcp?.sessionActive ? '活跃' : '待建连'} · 缓存工具 ${state.mcp?.cachedToolCount || 0} 个`,
+      ];
+      for (const line of metaRows) {
+        const p = document.createElement('div');
+        p.className = 'uri';
+        p.style.marginTop = '4px';
+        p.textContent = line;
+        dm.appendChild(p);
+      }
+
+      const df = $('#doctor-findings');
+      df.innerHTML = '';
+      for (const f of state.findings || []) {
+        const row = document.createElement('div');
+        row.className = 'item row';
+        const b = document.createElement('span');
+        b.className = 'badge ' + (f.level || 'info');
+        b.textContent = (f.level || 'info').toUpperCase();
+        const txt = document.createElement('span');
+        txt.textContent = f.message;
+        row.append(b, txt);
+        df.appendChild(row);
+      }
+
+      const mx = $('#doctor-matrix');
+      mx.innerHTML = '';
+      for (const item of state.engineMatrix || []) {
+        const d = document.createElement('div');
+        d.className = 'item';
+        const b = document.createElement('strong');
+        b.textContent = item.engine;
+        const p = document.createElement('div');
+        p.className = 'subtitle';
+        p.textContent = `工具：${item.tools} ｜ 召回：${item.recall} ｜ 采集：${item.capture}`;
+        d.append(b, p);
+        mx.appendChild(d);
+      }
+    }
+
+    let stateRequest = 0;
+    let stateSignature = '';
+    let viewedScope = '';
+    let panelConnected = false;
+    let panelRevision = '';
+    let watchingPanel = false;
+    let foregroundRefreshes = 0;
+
+    function getStateScope() {
+      return JSON.stringify([getSessionId(), getWorkingDir()]);
+    }
+
+    async function refreshState(refreshHealth = true, { fast = false, silent = false, waitAfter } = {}) {
+      const request = ++stateRequest;
+      if (!waitAfter) foregroundRefreshes++;
+      if (!silent) $('#refresh-btn').disabled = true;
+      const sid = getSessionId();
+      const scope = getStateScope();
+      try {
+        const next = await callTool('ui_get_state', {
+          sessionId: sid,
+          workingDir: getWorkingDir(),
+          refreshHealth,
+          fast,
+          ...(waitAfter ? { waitAfter } : {}),
+        });
+        if (lifetime.signal.aborted || request !== stateRequest || scope !== getStateScope()) return;
+        const { generatedAt, revision, unchanged, ...snapshot } = next;
+        panelRevision = revision || '';
+        if (unchanged) return;
+        const signature = JSON.stringify(snapshot);
+        state = next;
+        if (signature !== stateSignature) {
+          stateSignature = signature;
+          savePanelCaches(sid, state);
+          renderAll();
+        }
+      } catch (err) {
+        if (waitAfter) throw err;
+        if (!silent && !lifetime.signal.aborted) showToast('加载状态失败：' + err.message);
+      } finally {
+        if (!silent && !lifetime.signal.aborted) $('#refresh-btn').disabled = false;
+        if (!waitAfter && --foregroundRefreshes === 0) queueMicrotask(watchPanelState);
+      }
+    }
+
+    async function watchPanelState() {
+      if (watchingPanel || !panelConnected) return;
+      watchingPanel = true;
+      try {
+        while (!lifetime.signal.aborted && !document.hidden && panelRevision && !foregroundRefreshes) {
+          try {
+            await refreshState(false, { fast: true, silent: true, waitAfter: panelRevision });
+          } catch {
+            if (lifetime.signal.aborted) return;
+            await new Promise((resolve) => setTimeout(resolve, 2500));
+          }
+        }
+      } finally {
+        watchingPanel = false;
+      }
+    }
+
+    let repoCurrentUri = 'viking://~';
+    let repoResolvedUri = '';
+    let repoItems = [];
+    let repoLoadedOnce = false;
+    let repoRequest = 0;
+    let explorerRequest = 0;
+
+    function extractExplorerList(data) {
+      if (!Array.isArray(data?.items)) throw new Error('OpenViking 返回了无法识别的结果格式。');
+      return data;
+    }
+
+    function canAppendReference() {
+      return Boolean(getSessionId() && app.getHostContext()?.cindy?.capabilities?.includes('draft'));
+    }
+
+    const draftReferences = new Set();
+    let draftReadSequence = 0;
+    let observedDraftRevision;
+    const draftReferenceText = (uri) => '请读取 OpenViking 引用：' + uri;
+
+    function clearDraftReferenceStatus() {
+      for (const el of document.querySelectorAll('[data-draft-uri]')) {
+        if (!draftReferences.has(el.dataset.draftUri) && el.textContent === '已加入草稿') el.textContent = '';
+      }
+    }
+
+    function draftPlainText(node) {
+      if (node.type === 'hardBreak') return '\n';
+      if (typeof node.text === 'string') return node.text;
+      const children = node.content || [];
+      return children.map(draftPlainText).join(node.type === 'paragraph' || node.type === 'heading' ? '' : '\n');
+    }
+
+    async function reconcileDraftReferences() {
+      const sequence = ++draftReadSequence;
+      if (draftReferences.size === 0 || !canAppendReference()) return;
+      const scope = getStateScope();
+      try {
+        let offset = 0;
+        let revision;
+        let json = '';
+        do {
+          const chunk = await callTool('cindy.ui.draft', {
+            mode: 'read', offset, ...(revision === undefined ? {} : { revision }),
+          });
+          if (sequence !== draftReadSequence || scope !== getStateScope()) return;
+          json += chunk.chunk;
+          revision = chunk.revision;
+          offset = chunk.nextOffset;
+        } while (offset != null);
+        const lines = new Set(draftPlainText(JSON.parse(json)).split('\n').map((line) => line.trim()));
+        for (const uri of draftReferences) {
+          if (!lines.has(draftReferenceText(uri))) draftReferences.delete(uri);
+        }
+        clearDraftReferenceStatus();
+      } catch {
+        if (sequence === draftReadSequence && scope === getStateScope()) {
+          draftReferences.clear();
+          clearDraftReferenceStatus();
+        }
+      }
+    }
+
+    function createReferenceButton(uri, report) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      const canAppend = canAppendReference();
+      button.textContent = canAppend ? '引用' : '复制';
+      button.setAttribute('aria-label', canAppend ? '引用到输入框' : '复制引用');
+      button.onclick = async () => {
+        button.disabled = true;
+        const text = draftReferenceText(uri);
+        const scope = getStateScope();
+        try {
+          if (canAppendReference()) {
+            await callTool('cindy.ui.draft', { mode: 'append', text: '\n' + text + '\n' });
+            if (scope !== getStateScope()) return;
+            draftReferences.add(uri);
+            report('已加入草稿');
+            void reconcileDraftReferences();
+          } else {
+            report(await copyText(text) ? '已复制引用' : '复制失败，请手动复制路径。');
+          }
+        } catch (err) {
+          button.textContent = '复制';
+          button.setAttribute('aria-label', '复制引用');
+          button.onclick = async () => report(await copyText(text) ? '已复制引用' : '复制失败，请手动复制路径。');
+          report('加入草稿失败，可复制引用：' + err.message);
+        } finally {
+          button.disabled = false;
+        }
+      };
+      return button;
+    }
+
+    function confirmFileDeletion(uri) {
+      const dialog = $('#delete-dialog');
+      if (dialog.open) return Promise.resolve(false);
+      $('#delete-uri').textContent = uri;
+      dialog.returnValue = '';
+      return new Promise((resolve) => {
+        dialog.addEventListener('close', () => resolve(dialog.returnValue === 'delete'), { once: true });
+        dialog.showModal();
+        dialog.querySelector('button[value="cancel"]').focus({ preventScroll: true });
+      });
+    }
+
+    function createDeleteBtn(uri, onDeleted, report = showToast) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'danger';
+      button.textContent = '删除';
+      button.onclick = async () => {
+        const scope = getStateScope();
+        if (!await confirmFileDeletion(uri)) return;
+        if (scope !== getStateScope()) {
+          report('当前任务已切换，请重新选择要删除的文件。');
+          return;
+        }
+        button.disabled = true;
+        try {
+          await callTool('ui_memory_action', {
+            action: 'forget', uri, sessionId: getSessionId(), workingDir: getWorkingDir(),
+          });
+          onDeleted();
+        } catch (err) {
+          report('删除失败：' + err.message);
+          button.disabled = false;
+        }
+      };
+      return button;
+    }
+
+    function switchTab(target, targetUri = '') {
+      for (const b of document.querySelectorAll('.tab')) {
+        b.classList.toggle('active', b.dataset.tab === target);
+      }
+      for (const name of ['recall', 'explorer', 'repo', 'queue', 'doctor']) {
+        $('#tab-' + name).classList.toggle('hidden', name !== target);
+      }
+      $('#panel-content').scrollTop = 0;
+      if (target === 'repo' && (targetUri || !repoLoadedOnce)) {
+        repoLoadedOnce = true;
+        void browseRepo(targetUri || repoCurrentUri);
+      }
+    }
+
+    function renderExplorerResults(data) {
+      const container = $('#exp-results');
+      container.innerHTML = '';
+      const parsed = extractExplorerList(data);
+      const list = parsed.items || [];
+
+      if (list.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'subtitle';
+        empty.textContent = parsed.targetUri
+          ? `未找到匹配条目（路径：${parsed.targetUri}）。`
+          : '未找到匹配的记忆条目。';
+        container.appendChild(empty);
+        return;
+      }
+
+      const summary = document.createElement('div');
+      summary.className = 'subtitle';
+      summary.textContent = `共返回 ${list.length} 项${parsed.targetUri ? ' · ' + parsed.targetUri : ''}`;
+      container.appendChild(summary);
+
+      for (const entry of list) {
+        const uri = typeof entry === 'string' ? entry : (entry.uri || entry.path || '');
+        const text = typeof entry === 'object' ? (entry.text || entry.content || entry.abstract || entry.overview || '') : '';
+        const isDir = Boolean(typeof entry === 'object' && entry.isDir);
+        const card = document.createElement('div');
+        card.className = 'item';
+
+        const header = document.createElement('div');
+        header.className = 'row';
+        header.style.justifyContent = 'space-between';
+
+        const leftInfo = document.createElement('span');
+        leftInfo.className = 'uri';
+        const scorePart = typeof entry === 'object' && entry.score != null ? ` · ${entry.score}` : '';
+        const prefix = isDir ? '📁 ' : '';
+        leftInfo.textContent = `${prefix}${uri || '(no uri)'}${scorePart}`;
+        header.appendChild(leftInfo);
+
+        const btnGroup = document.createElement('div');
+        btnGroup.className = 'row';
+        if (uri.startsWith('viking://')) {
+          if (isDir) {
+            const enterBtn = document.createElement('button');
+            enterBtn.type = 'button';
+            enterBtn.textContent = '浏览此目录';
+            enterBtn.onclick = () => void runExplorerList(uri);
+            btnGroup.appendChild(enterBtn);
+
+            const repoBtn = document.createElement('button');
+            repoBtn.type = 'button';
+            repoBtn.textContent = '在存储库打开';
+            repoBtn.onclick = () => switchTab('repo', uri);
+            btnGroup.appendChild(repoBtn);
+          } else {
+            const viewBtn = document.createElement('button');
+            viewBtn.type = 'button';
+            viewBtn.textContent = '全文';
+            viewBtn.onclick = () => void openUriReader(uri);
+            btnGroup.appendChild(viewBtn);
+            btnGroup.appendChild(createDeleteBtn(uri, () => card.remove()));
+          }
+        }
+        header.appendChild(btnGroup);
+        card.appendChild(header);
+
+        if (text) {
+          const body = document.createElement('div');
+          body.className = 'preview';
+          body.textContent = String(text).slice(0, 420);
+          card.appendChild(body);
+        }
+        container.appendChild(card);
+      }
+    }
+
+    async function runExplorerList(explicitUri = '') {
+      const request = ++explorerRequest;
+      $('#exp-results').textContent = '读取目录中…';
+      try {
+        const res = await callTool('ui_memory_action', {
+          action: 'list',
+          ...(explicitUri ? { uri: explicitUri } : { category: $('#exp-cat').value }),
+          limit: 60,
+          sessionId: getSessionId(),
+          workingDir: getWorkingDir(),
+        });
+        if (request === explorerRequest) renderExplorerResults(res);
+      } catch (err) {
+        if (request === explorerRequest) $('#exp-results').textContent = '读取目录失败：' + err.message;
+      }
+    }
+
+    function getParentVikingUri(uri) {
+      const clean = uri.slice('viking://'.length).replace(/\/+$/, '');
+      if (!clean || clean === '~') return '';
+      const idx = clean.lastIndexOf('/');
+      return 'viking://' + (idx === -1 ? '' : clean.slice(0, idx));
+    }
+
+    function renderRepoBreadcrumbs(uri) {
+      const box = $('#repo-breadcrumbs');
+      box.innerHTML = '';
+      const rest = uri.slice('viking://'.length);
+      const parts = rest.split('/').filter(Boolean);
+      if (!parts.length) {
+        box.textContent = 'viking://';
+        return;
+      }
+      let prefix = 'viking://';
+      parts.forEach((seg, idx) => {
+        if (idx > 0) {
+          const sep = document.createElement('span');
+          sep.className = 'crumb-sep';
+          sep.textContent = '/';
+          box.appendChild(sep);
+        }
+        prefix += (idx === 0 ? seg : '/' + seg);
+        const target = prefix;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'crumb';
+        btn.textContent = seg;
+        btn.onclick = () => void browseRepo(target);
+        box.appendChild(btn);
+      });
+    }
+
+    const repoOperations = {
+      write: { title: '编辑正文', submit: '保存正文', content: '正文' },
+      set_tags: { title: '管理检索标签', submit: '应用标签', content: '标签（每行一项，例如 topic=notes）', mode: '更新方式', options: [['append', '合并'], ['replace', '替换全部'], ['clear', '清空']] },
+      reindex: { title: '重建索引', submit: '提交重建', hint: '对上方路径重新建立索引。', mode: '重建范围', options: [['semantic_and_vectors', '语义与向量索引'], ['vectors_only', '仅向量索引']] },
+      add_resource: { title: '导入资料', submit: '提交导入', hint: '导入网页、Git 仓库 URL 或 192 KiB 以内的本地 UTF-8 文本。' },
+      add_skill: { title: '安装技能', submit: '安装技能', hint: '选择或粘贴 SKILL.md。安装后可在后续对话中按需读取技能。', content: 'SKILL.md', mode: '安装位置', options: [['personal', '个人技能'], ['shared', '共享技能']] },
+    };
+    let repoOperation = null;
+
+    function openRepoDialog(operation, item = {}) {
+      const dlg = $('#repo-dialog');
+      const state = { operation, item, revision: '', taskId: '', pending: false, done: false };
+      repoOperation = state;
+      $('#repo-op-form').reset();
+      const config = repoOperations[operation];
+      const { uri = '', isDir = false } = item;
+      $('#repo-op-title').textContent = config?.title || '存储库操作';
+      $('#repo-op-uri').textContent = uri;
+      $('#repo-op-hint').textContent = config?.hint || '';
+      $('#repo-op-status').textContent = '';
+      $('#repo-op-task').hidden = true;
+      $('#repo-op-task').disabled = false;
+      const choices = $('#repo-op-choices');
+      choices.replaceChildren();
+      if (!config) {
+        const actions = isDir ? [['摘要', 'abstract'], ['概览', 'overview']] : [];
+        if (!isDir && /\.(md|txt|json|ya?ml|toml|py|js|ts)$/i.test(uri)) actions.push(['编辑正文', 'write']);
+        actions.push(['检索标签', 'set_tags'], ['重建索引', 'reindex']);
+        for (const [label, action] of actions) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = label;
+          button.onclick = () => {
+            if (action === 'abstract' || action === 'overview') {
+              dlg.close();
+              void openUriReader(uri, action);
+            } else {
+              openRepoDialog(action, item);
+            }
+          };
+          choices.append(button);
+        }
+      }
+      choices.hidden = Boolean(config);
+      const submit = $('#repo-op-submit');
+      submit.hidden = !config;
+      submit.disabled = false;
+      submit.textContent = config?.submit || '';
+      $('#repo-op-source-row').hidden = operation !== 'add_resource';
+      $('#repo-op-parent-row').hidden = operation !== 'add_resource';
+      if (operation === 'add_resource') {
+        const current = repoResolvedUri || repoCurrentUri;
+        $('#repo-op-parent').value = /^viking:\/\/(?:~\/resources|user\/[^/]+\/resources|resources)(?:\/|$)/.test(current) ? current : '';
+      }
+      $('#repo-op-close').disabled = false;
+      $('#repo-op-file-row').hidden = !['add_resource', 'add_skill'].includes(operation);
+      $('#repo-op-file').accept = operation === 'add_skill' ? '.md' : '.md,.txt,.csv,.json,.html,.htm,.xml,.yaml,.yml';
+      $('#repo-op-recursive-row').hidden = operation !== 'reindex' || !isDir;
+      $('#repo-op-content-row').hidden = !config?.content;
+      $('#repo-op-content-label').textContent = config?.content || '';
+      $('#repo-op-mode-row').hidden = !config?.options;
+      $('#repo-op-mode-label').textContent = config?.mode || '';
+      const modes = $('#repo-op-mode');
+      modes.replaceChildren(...(config?.options || []).map(([value, label]) => new Option(label, value)));
+      if (!dlg.open) dlg.showModal();
+      if (operation === 'write' || operation === 'set_tags') void loadRepoEdit(state);
+    }
+
+    async function loadRepoEdit(state) {
+      const editing = state.operation === 'write';
+      const submit = $('#repo-op-submit');
+      const status = $('#repo-op-status');
+      const input = $('#repo-op-content');
+      submit.disabled = true;
+      input.readOnly = editing;
+      status.textContent = editing ? '正在读取正文…' : '正在读取当前标签…';
+      try {
+        const data = await repoAction(editing ? 'edit_read' : 'get_tags', { uri: state.item.uri });
+        if (repoOperation !== state || !$('#repo-dialog').open) return;
+        if (editing) {
+          input.value = data.text;
+          state.revision = data.revision;
+        } else {
+          state.tags = data.tags;
+          if ($('#repo-op-mode').value === 'replace' && !input.value) input.value = state.tags.join('\n');
+        }
+        status.textContent = editing ? '' : (state.tags.length ? `当前标签 · ${state.tags.join('，')}` : '当前没有检索标签。');
+      } catch (err) {
+        if (repoOperation !== state || !$('#repo-dialog').open) return;
+        status.textContent = '读取失败：' + err.message;
+      } finally {
+        if (repoOperation === state && $('#repo-dialog').open) {
+          input.readOnly = false;
+          submit.disabled = editing && !state.revision;
+        }
+      }
+    }
+
+    $('#repo-op-mode').onchange = () => {
+      if (repoOperation?.operation !== 'set_tags') return;
+      const mode = $('#repo-op-mode').value;
+      $('#repo-op-content-row').hidden = mode === 'clear';
+      if (mode === 'replace' && !$('#repo-op-content').value) $('#repo-op-content').value = repoOperation.tags?.join('\n') || '';
+    };
+
+    async function readLocalText(file) {
+      if (!file || file.size > 192 * 1024) throw new Error('请选择 192 KiB 以内的 UTF-8 文本文件。');
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+        if (text.includes('\0')) throw new Error();
+        return text;
+      } catch {
+        throw new Error('无法读取该文件，请选择 UTF-8 文本文件。');
+      }
+    }
+
+    $('#repo-op-file').onchange = async () => {
+      const state = repoOperation;
+      const file = $('#repo-op-file').files[0];
+      if (state?.operation !== 'add_skill' || !file) return;
+      try {
+        const text = await readLocalText(file);
+        if (repoOperation === state) $('#repo-op-content').value = text;
+      } catch (err) {
+        if (repoOperation === state) $('#repo-op-status').textContent = err.message;
+      }
+    };
+
+    function repoOperationResult(state, result) {
+      const changes = { write: '正文已保存。', set_tags: '检索标签已更新。', reindex: '重建索引请求已受理。', add_resource: '资料导入请求已受理。', add_skill: '技能安装请求已受理。' };
+      const path = typeof result.root_uri === 'string' ? ` · ${result.root_uri}` : '';
+      if (result.task_id) return `服务端已受理，可查询任务状态。${path}`;
+      if (result.unchanged) return '正文没有改动。';
+      if (result.tags_updated === false) return '这条路径没有可更新的语义索引。';
+      if (state.operation === 'add_skill' && (result.status === 'completed' || result.installed?.length)) return `技能已安装。${path}`;
+      return changes[state.operation] + path;
+    }
+
+    $('#repo-op-form').onsubmit = async (event) => {
+      event.preventDefault();
+      const state = repoOperation;
+      if (!state || state.pending || state.done || !repoOperations[state.operation]) return;
+      const submit = $('#repo-op-submit');
+      const status = $('#repo-op-status');
+      const mode = $('#repo-op-mode').value;
+      const content = $('#repo-op-content').value;
+      const uri = state.item.uri;
+      submit.disabled = true;
+      $('#repo-op-close').disabled = true;
+      state.pending = true;
+      status.textContent = '正在提交…';
+      try {
+        let args = { uri };
+        if (state.operation === 'write') args = { uri, content, revision: state.revision };
+        if (state.operation === 'set_tags') args = { uri, mode, content };
+        if (state.operation === 'reindex') args = { uri, mode, recursive: state.item.isDir && $('#repo-op-recursive').checked };
+        if (state.operation === 'add_skill') {
+          const file = $('#repo-op-file').files[0];
+          args = { content: content || (file ? await readLocalText(file) : ''), mode };
+        }
+        if (state.operation === 'add_resource') {
+          const file = $('#repo-op-file').files[0];
+          const source = $('#repo-op-source').value.trim();
+          if (Boolean(file) === Boolean(source)) throw new Error('请选择一个本地文件，或填写一个资料 URL。');
+          args = { uri: $('#repo-op-parent').value.trim(), ...(file ? { fileName: file.name, content: await readLocalText(file) } : { source }) };
+        }
+        const result = await repoAction(state.operation, args);
+        if (repoOperation !== state || !$('#repo-dialog').open) return;
+        state.done = true;
+        state.taskId = result.task_id || '';
+        status.textContent = repoOperationResult(state, result);
+        $('#repo-op-task').hidden = !state.taskId;
+        if ((state.operation === 'write' && !result.unchanged) || (state.operation === 'add_skill' && !state.taskId)) void browseRepo();
+      } catch (err) {
+        if (repoOperation === state && $('#repo-dialog').open) status.textContent = err.message;
+      } finally {
+        state.pending = false;
+        if (repoOperation === state && $('#repo-dialog').open) {
+          submit.disabled = state.done;
+          $('#repo-op-close').disabled = false;
+        }
+      }
+    };
+
+    $('#repo-op-task').onclick = async () => {
+      const state = repoOperation;
+      const button = $('#repo-op-task');
+      button.disabled = true;
+      try {
+        const data = await repoAction('task_status', { taskId: state.taskId });
+        if (repoOperation !== state || !$('#repo-dialog').open) return;
+        const labels = { pending: '排队中', accepted: '排队中', running: '处理中', completed: '已完成', success: '已完成', failed: '失败', cancelled: '已取消' };
+        const status = labels[data.status] || data.status || '服务端未提供状态';
+        const message = typeof data.error === 'string' ? data.error : data.error?.message;
+        $('#repo-op-status').textContent = `任务 ${status}${message ? ` · ${message}` : ''}`;
+        if (['completed', 'success'].includes(data.status)) void browseRepo();
+      } catch (err) {
+        if (repoOperation === state && $('#repo-dialog').open) $('#repo-op-status').textContent = '查询失败：' + err.message;
+      } finally {
+        if (repoOperation === state) button.disabled = false;
+      }
+    };
+    $('#repo-op-close').onclick = () => $('#repo-dialog').close();
+    $('#repo-dialog').addEventListener('cancel', (event) => {
+      if (repoOperation?.pending) event.preventDefault();
+    });
+    $('#repo-import-btn').onclick = () => openRepoDialog('add_resource');
+    $('#repo-skill-btn').onclick = () => openRepoDialog('add_skill');
+
+    function renderRepoList() {
+      const box = $('#repo-list');
+      if (!repoItems) return;
+      box.innerHTML = '';
+      const keyword = ($('#repo-filter').value || '').trim().toLowerCase();
+      const filtered = keyword
+        ? repoItems.filter((it) => `${it.name}\n${it.uri}\n${it.text || ''}`.toLowerCase().includes(keyword))
+        : repoItems;
+
+      const dirsCount = filtered.filter((x) => x.isDir).length;
+      const filesCount = filtered.length - dirsCount;
+      $('#repo-summary').textContent = `${dirsCount} 个目录 · ${filesCount} 个文件`;
+
+      if (filtered.length === 0) {
+        box.className = 'subtitle';
+        box.textContent = repoItems.length === 0 ? '该目录为空。' : '无匹配当前筛选条件的文件或目录。';
+        return;
+      }
+      box.className = '';
+      for (const it of filtered) {
+        const card = document.createElement('div');
+        card.className = it.isDir ? 'item repo-item repo-directory' : 'item repo-item';
+        const labelWrap = document.createElement('div');
+        labelWrap.className = 'repo-label';
+        const nameEl = document.createElement('strong');
+        nameEl.className = 'repo-name';
+        nameEl.textContent = `${it.isDir ? '📁 ' : '📄 '}${it.name || it.uri}`;
+        const uriEl = document.createElement('div');
+        uriEl.className = 'uri';
+        const sizeStr = it.size != null && !it.isDir ? ` · ${it.size} B` : '';
+        uriEl.textContent = `${it.uri}${sizeStr}`;
+        if (it.isDir) labelWrap.title = it.uri;
+        labelWrap.append(nameEl, uriEl);
+
+        const footer = document.createElement('div');
+        footer.className = 'repo-footer';
+        const feedback = document.createElement('div');
+        feedback.className = 'subtitle repo-feedback';
+        feedback.setAttribute('role', 'status');
+        const btns = document.createElement('div');
+        btns.className = 'row repo-actions';
+        if (it.isDir) {
+          const openDir = document.createElement('button');
+          openDir.type = 'button';
+          openDir.textContent = '进入';
+          openDir.onclick = () => void browseRepo(it.uri);
+          btns.appendChild(openDir);
+        } else {
+          const readBtn = document.createElement('button');
+          readBtn.type = 'button';
+          readBtn.textContent = '全文';
+          readBtn.setAttribute('aria-label', '全文审阅');
+          readBtn.onclick = () => void openUriReader(it.uri);
+          btns.appendChild(readBtn);
+          if (it.uri.startsWith('viking://')) {
+            feedback.dataset.draftUri = it.uri;
+            if (draftReferences.has(it.uri)) feedback.textContent = '已加入草稿';
+            const report = (text) => { feedback.textContent = text; };
+            btns.append(createReferenceButton(it.uri, report), createDeleteBtn(it.uri, () => {
+              if (repoItems) {
+                repoItems = repoItems.filter((entry) => entry.uri !== it.uri);
+                renderRepoList();
+              } else {
+                void browseRepo();
+              }
+            }, report));
+          }
+        }
+        if (/^viking:\/\/.+/.test(it.uri)) {
+          const more = document.createElement('button');
+          more.type = 'button';
+          more.textContent = '更多';
+          more.setAttribute('aria-label', `${it.name || it.uri}的更多操作`);
+          more.onclick = () => openRepoDialog('menu', it);
+          btns.appendChild(more);
+        }
+        card.appendChild(labelWrap);
+        if (it.isDir) {
+          card.appendChild(btns);
+          box.appendChild(card);
+          continue;
+        }
+        if (it.text) {
+          const desc = document.createElement('div');
+          desc.className = 'preview';
+          desc.textContent = it.text.slice(0, 300);
+          card.appendChild(desc);
+        }
+        footer.append(feedback, btns);
+        card.appendChild(footer);
+        box.appendChild(card);
+      }
+    }
+
+    async function browseRepo(targetUri = repoCurrentUri) {
+      const request = ++repoRequest;
+      const cleanTarget = targetUri.trim();
+      if (repoCurrentUri !== cleanTarget) $('#repo-filter').value = '';
+      repoCurrentUri = cleanTarget;
+      repoResolvedUri = '';
+      repoItems = null;
+      $('#repo-up-btn').disabled = true;
+      $('#repo-summary').textContent = '';
+      renderRepoBreadcrumbs(cleanTarget);
+      $('#repo-uri-input').value = cleanTarget;
+      for (const b of document.querySelectorAll('#repo-roots .chip-btn')) {
+        b.classList.toggle('active', b.dataset.uri === cleanTarget);
+      }
+      $('#repo-refresh-btn').disabled = true;
+      $('#repo-list').className = 'subtitle';
+      $('#repo-list').textContent = '正在加载目录…';
+      try {
+        const res = await callTool('ui_memory_action', {
+          action: 'browse',
+          uri: cleanTarget,
+          limit: 100,
+          sessionId: getSessionId(),
+          workingDir: getWorkingDir(),
+        });
+        if (request !== repoRequest) return;
+        const parsed = extractExplorerList(res);
+        repoItems = parsed.items;
+        repoResolvedUri = parsed.targetUri || cleanTarget;
+        $('#repo-uri-input').value = repoResolvedUri;
+        renderRepoBreadcrumbs(repoResolvedUri);
+        $('#repo-up-btn').disabled = !getParentVikingUri(repoResolvedUri);
+        renderRepoList();
+      } catch (err) {
+        if (request !== repoRequest) return;
+        $('#repo-list').className = 'subtitle';
+        $('#repo-list').textContent = '加载存储库失败：' + err.message;
+      } finally {
+        if (request === repoRequest) $('#repo-refresh-btn').disabled = false;
+      }
+    }
+
+    for (const tabBtn of document.querySelectorAll('.tab')) {
+      tabBtn.onclick = () => switchTab(tabBtn.dataset.tab);
+    }
+
+    for (const rootBtn of document.querySelectorAll('#repo-roots .chip-btn')) {
+      rootBtn.onclick = () => void browseRepo(rootBtn.dataset.uri || 'viking://~');
+    }
+    $('#repo-refresh-btn').onclick = () => void browseRepo(repoCurrentUri);
+    $('#repo-up-btn').onclick = () => {
+      const p = getParentVikingUri(repoResolvedUri || repoCurrentUri);
+      if (p) void browseRepo(p);
+    };
+    $('#repo-go-btn').onclick = () => {
+      const v = $('#repo-uri-input').value.trim();
+      if (!v.startsWith('viking://')) {
+        showToast('请输入合法的 viking:// 路径。');
+        return;
+      }
+      void browseRepo(v);
+    };
+    $('#repo-uri-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        $('#repo-go-btn').click();
+      }
+    });
+    $('#repo-filter').addEventListener('input', () => renderRepoList());
+
+    $('#refresh-btn').onclick = () => void refreshState(true);
+    $('#close-reader').onclick = () => $('#recall-reader-card').classList.add('hidden');
+    $('#recall-reader-card').onclick = (e) => {
+      if (e.target === $('#recall-reader-card')) $('#recall-reader-card').classList.add('hidden');
+    };
+    $('#copy-reader-btn').onclick = async () => {
+      const btn = $('#copy-reader-btn');
+      const txt = $('#reader-body').textContent || '';
+      const ok = await copyText(txt);
+      if (ok) {
+        btn.textContent = '已复制 ✓';
+        showToast('✓ 已复制全文内容。');
+        setTimeout(() => { btn.textContent = '复制'; }, 1600);
+      } else {
+        showToast('复制失败，请手动全选文本复制。');
+      }
+    };
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') $('#recall-reader-card').classList.add('hidden');
+    });
+
+    $('#exp-query').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        $('#exp-search-btn').click();
+      }
+    });
+
+    $('#exp-search-btn').onclick = async () => {
+      const query = $('#exp-query').value.trim();
+      if (!query) { showToast('请输入检索关键词，或点击“浏览目录”。'); return; }
+      const request = ++explorerRequest;
+      $('#exp-results').textContent = '搜索中…';
+      try {
+        const res = await callTool('ui_memory_action', {
+          action: 'search',
+          query,
+          category: $('#exp-cat').value,
+          limit: 25,
+          sessionId: getSessionId(),
+          workingDir: getWorkingDir(),
+        });
+        if (request === explorerRequest) renderExplorerResults(res);
+      } catch (err) {
+        if (request === explorerRequest) $('#exp-results').textContent = '搜索失败：' + err.message;
+      }
+    };
+
+    $('#exp-list-btn').onclick = () => void runExplorerList();
+
+    $('#mem-save-btn').onclick = async () => {
+      const content = $('#mem-content').value.trim();
+      const uri = $('#mem-uri').value.trim();
+      if (!content) { showToast('请输入记忆正文。'); return; }
+      $('#mem-save-btn').disabled = true;
+      showToast('写入记忆中…');
+      try {
+        await callTool('ui_memory_action', {
+          action: 'remember',
+          content,
+          ...(uri ? { uri } : {}),
+          sessionId: getSessionId(),
+          workingDir: getWorkingDir(),
+        });
+        $('#mem-content').value = '';
+        showToast('✓ 已写入 OpenViking 记忆。');
+      } catch (err) {
+        showToast('写入失败：' + err.message);
+      } finally {
+        $('#mem-save-btn').disabled = false;
+      }
+    };
+
+    $('#commit-now-btn').onclick = async () => {
+      $('#commit-now-btn').disabled = true;
+      showToast('正在提交当前会话并等待 OpenViking 接收…');
+      try {
+        const result = await callTool('ui_memory_action', {
+          action: 'commit',
+          sessionId: getSessionId(),
+          workingDir: getWorkingDir(),
+        });
+        showToast(result?.skipped ? '没有待提交消息。' : '✓ 会话已提交至 OpenViking。');
+        await refreshState(false, { fast: true, silent: true });
+      } catch (err) {
+        showToast('Commit 失败：' + err.message);
+      } finally {
+        $('#commit-now-btn').disabled = false;
+      }
+    };
+
+    $('#prewarm-btn').onclick = async () => {
+      $('#prewarm-btn').disabled = true;
+      showToast('刷新 Profile & Skills 预热缓存…');
+      try {
+        await callTool('ui_memory_action', {
+          action: 'prewarm',
+          sessionId: getSessionId(),
+          workingDir: getWorkingDir(),
+        });
+        showToast('✓ 预热缓存已刷新。');
+        await refreshState(false, { fast: true, silent: true });
+      } catch (err) {
+        showToast('预热失败：' + err.message);
+      } finally {
+        $('#prewarm-btn').disabled = false;
+      }
+    };
+
+    $('#copy-doctor-btn').onclick = async () => {
+      if (!state) return;
+      const btn = $('#copy-doctor-btn');
+      const ok = await copyText(JSON.stringify(state, null, 2));
+      if (ok) {
+        btn.textContent = '已复制 ✓';
+        showToast('✓ 已复制脱敏 Doctor JSON 报告。');
+        setTimeout(() => { btn.textContent = '复制诊断 JSON'; }, 1600);
+      } else {
+        showToast('复制失败，请检查剪贴板权限。');
+      }
+    };
+
+    let scrollHideTimer = null;
+    const markScrolling = () => {
+      document.documentElement.classList.add('is-scrolling');
+      if (scrollHideTimer) clearTimeout(scrollHideTimer);
+      scrollHideTimer = setTimeout(() => {
+        document.documentElement.classList.remove('is-scrolling');
+      }, 2000);
+    };
+    window.addEventListener('scroll', markScrolling, { passive: true, capture: true });
+    window.addEventListener('wheel', markScrolling, { passive: true, capture: true });
+
+    app.onhostcontextchanged = () => {
+      applyTheme(app.getHostContext() ?? {});
+      const scope = getStateScope();
+      if (panelConnected && scope !== viewedScope) {
+        draftReadSequence++;
+        draftReferences.clear();
+        clearDraftReferenceStatus();
+        viewedScope = scope;
+        stateSignature = '';
+        if (state) {
+          state = { ...state, workspace: null, lastRecall: null, prewarm: null, capture: null, sessionServerMeta: null };
+          renderAll();
+        }
+        void refreshState(false, { fast: true, silent: true });
+      }
+      const revision = app.getHostContext()?.cindy?.draft?.revision;
+      if (revision !== observedDraftRevision) {
+        observedDraftRevision = revision;
+        void reconcileDraftReferences();
+      }
+    };
+    document.addEventListener('visibilitychange', () => void watchPanelState(), { signal: lifetime.signal });
+    app.onteardown = async () => {
+      lifetime.abort();
+      return {};
+    };
+    const connectPromise = app.connect();
+
+    try {
+      const savedTheme = localStorage.getItem(THEME_CACHE_KEY);
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        document.documentElement.dataset.theme = savedTheme;
+        document.documentElement.style.colorScheme = savedTheme;
+      } else if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+      const cachedPanel = readJsonStorage(PANEL_CACHE_KEY);
+      if (cachedPanel) {
+        state = { ...cachedPanel, lastRecall: null };
+        renderAll();
+      }
+    } catch {}
+
+    try {
+      await connectPromise;
+      applyTheme(app.getHostContext() ?? {});
+      viewedScope = getStateScope();
+      panelConnected = true;
+      const sid = getSessionId();
+      if (sid) {
+        const sessionCache = readJsonStorage(`${PANEL_CACHE_KEY}:${sid}`);
+        if (sessionCache) {
+          state = sessionCache;
+          renderAll();
+        }
+      }
+      await refreshState(false, { fast: true, silent: true });
+      const healthAge = state?.health?.checkedAt ? Date.now() - state.health.checkedAt : Infinity;
+      if (state?.health?.ok == null || healthAge > 20000) {
+        await refreshState(true, { fast: false, silent: true });
+      }
+      void watchPanelState();
+    } catch {
+      showToast('无法连接 Cindy 宿主，请重新打开面板。');
+    }
+  </script>
+</body>
+</html>

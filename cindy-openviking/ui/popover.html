@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenViking 状态速览</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --ov-fg: rgba(15, 23, 42, 0.94);
+  --ov-muted: rgba(15, 23, 42, 0.64);
+  --ov-card: rgba(255, 255, 255, 0.56);
+  --ov-border: rgba(15, 23, 42, 0.12);
+  --ov-btn-bg: rgba(15, 23, 42, 0.05);
+  --ov-btn-hover: rgba(15, 23, 42, 0.10);
+  --ov-pill-bg: rgba(15, 23, 42, 0.05);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ov-fg: rgba(244, 244, 245, 0.94);
+    --ov-muted: rgba(244, 244, 245, 0.66);
+    --ov-card: rgba(255, 255, 255, 0.045);
+    --ov-border: rgba(255, 255, 255, 0.12);
+    --ov-btn-bg: rgba(255, 255, 255, 0.07);
+    --ov-btn-hover: rgba(255, 255, 255, 0.13);
+    --ov-pill-bg: rgba(255, 255, 255, 0.07);
+  }
+}
+:root[data-theme="light"] {
+  --ov-fg: rgba(15, 23, 42, 0.94);
+  --ov-muted: rgba(15, 23, 42, 0.64);
+  --ov-card: rgba(255, 255, 255, 0.56);
+  --ov-border: rgba(15, 23, 42, 0.12);
+  --ov-btn-bg: rgba(15, 23, 42, 0.05);
+  --ov-btn-hover: rgba(15, 23, 42, 0.10);
+  --ov-pill-bg: rgba(15, 23, 42, 0.05);
+}
+:root[data-theme="dark"] {
+  --ov-fg: rgba(244, 244, 245, 0.94);
+  --ov-muted: rgba(244, 244, 245, 0.66);
+  --ov-card: rgba(255, 255, 255, 0.045);
+  --ov-border: rgba(255, 255, 255, 0.12);
+  --ov-btn-bg: rgba(255, 255, 255, 0.07);
+  --ov-btn-hover: rgba(255, 255, 255, 0.13);
+  --ov-pill-bg: rgba(255, 255, 255, 0.07);
+}
+* { box-sizing: border-box; }
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 6px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+html:hover::-webkit-scrollbar-thumb { background-color: var(--msg-scrollbar, var(--ov-border)); }
+html, body {
+  margin: 0;
+  background: transparent;
+}
+body {
+  padding: 12px 13px;
+  font: 12.5px/1.45 var(--font-sans, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
+  color: var(--ov-fg);
+  -webkit-font-smoothing: antialiased;
+}
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+.title {
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: 0.1px;
+  color: var(--ov-fg);
+}
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--ov-pill-bg);
+  border: 1px solid var(--ov-border);
+  color: var(--ov-fg);
+  white-space: nowrap;
+}
+.status-pill.ok { color: #22c55e; border-color: rgba(34, 197, 94, 0.35); }
+.status-pill.fail { color: #f87171; border-color: rgba(248, 113, 113, 0.35); }
+.dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot.ok { background: #22c55e; box-shadow: 0 0 6px rgba(34, 197, 94, 0.65); }
+.dot.fail { background: #ef4444; box-shadow: 0 0 6px rgba(239, 68, 68, 0.65); }
+.dot.pending { background: #9ca3af; }
+.info-card {
+  background: var(--ov-card);
+  border: 1px solid var(--ov-border);
+  border-radius: 10px;
+  padding: 7px 10px;
+}
+.row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  padding: 3px 0;
+}
+.row + .row {
+  border-top: 1px solid var(--ov-border);
+  margin-top: 3px;
+  padding-top: 6px;
+}
+.row-label {
+  color: var(--ov-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.row-val {
+  color: var(--ov-fg);
+  font-weight: 550;
+  font-size: 12px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+button {
+  font: inherit;
+  font-weight: 500;
+  color: var(--ov-fg);
+  background: var(--ov-btn-bg);
+  border: 1px solid var(--ov-border);
+  border-radius: 8px;
+  padding: 5px 11px;
+  cursor: pointer;
+  transition: background-color .15s ease, opacity .15s ease;
+}
+button:hover:not(:disabled) { background: var(--ov-btn-hover); }
+button.primary {
+  background: var(--accent-cta-bg, var(--ov-fg));
+  border-color: transparent;
+  color: var(--accent-pure-cta-fg, var(--surface, Canvas));
+}
+button.primary:hover:not(:disabled) {
+  background: var(--accent-cta-bg, var(--ov-fg));
+  opacity: 0.9;
+}
+button:disabled { opacity: 0.48; cursor: not-allowed; }
+#msg {
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--ov-muted);
+}
+#msg:empty { display: none; }
+</style>
+<body>
+  <div class="head">
+    <div class="title">OpenViking 记忆</div>
+    <span id="status-pill" class="status-pill"><span class="dot pending"></span><span>就绪</span></span>
+  </div>
+  <div id="info" class="info-card">
+    <div class="row"><span class="row-label">工作区</span><span class="row-val">全局空间</span></div>
+    <div class="row"><span class="row-label">最近召回</span><span class="row-val">暂无</span></div>
+    <div class="row"><span class="row-label">待提交队列</span><span class="row-val">0 条</span></div>
+  </div>
+  <div class="actions">
+    <button id="open-panel" class="primary" type="button">打开完整面板</button>
+    <button id="commit-btn" type="button">立即 Commit</button>
+    <button id="prewarm-btn" type="button">刷新预热</button>
+  </div>
+  <div id="msg" role="status"></div>
+
+  <script type="module">
+    import { App } from '@modelcontextprotocol/ext-apps';
+    const app = new App({ name: 'OpenViking 状态', version: '1.0.0' }, {}, { autoResize: true });
+    const lifetime = new AbortController();
+    const $ = (sel) => document.querySelector(sel.startsWith('#') ? sel : '#' + sel);
+    const CACHE_KEY_LATEST = 'ov:status-cache:v1';
+    const THEME_CACHE_KEY = 'ov:theme-cache:v1';
+    let lastKnownHealth = null;
+
+    function detectDarkFromVar(bg) {
+      if (!bg || typeof bg !== 'string') return null;
+      const hex = bg.trim().match(/^#([0-9a-f]{6})$/i);
+      if (hex) {
+        const v = parseInt(hex[1], 16);
+        const lum = ((v >> 16) & 255) * 0.299 + ((v >> 8) & 255) * 0.587 + (v & 255) * 0.114;
+        return lum < 128;
+      }
+      const rgb = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+      if (rgb) {
+        const lum = Number(rgb[1]) * 0.299 + Number(rgb[2]) * 0.587 + Number(rgb[3]) * 0.114;
+        return lum < 128;
+      }
+      return null;
+    }
+
+    function applyTheme(ctx) {
+      let theme = ctx?.theme;
+      if (theme !== 'light' && theme !== 'dark') {
+        const inferred = detectDarkFromVar(ctx?.styles?.variables?.['--color-background-primary']);
+        if (inferred !== null) theme = inferred ? 'dark' : 'light';
+      }
+      if (theme === 'light' || theme === 'dark') {
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+        try { localStorage.setItem(THEME_CACHE_KEY, theme); } catch {}
+      }
+      for (const [k, v] of Object.entries(ctx?.styles?.variables ?? {})) {
+        document.documentElement.style.setProperty(k, v);
+      }
+    }
+
+    function readCache(key) {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function writeCache(sid, st) {
+      if (!st || typeof st !== 'object') return;
+      const snap = {
+        ts: Date.now(),
+        health: st.health || lastKnownHealth || null,
+        workspace: st.workspace || null,
+        lastRecall: st.lastRecall || null,
+        capture: st.capture ? {
+          totalPendingMessages: st.capture.totalPendingMessages || 0,
+          currentSession: st.capture.currentSession
+            ? { estPendingTokens: st.capture.currentSession.estPendingTokens || 0 }
+            : null,
+        } : null,
+      };
+      try {
+        localStorage.setItem(CACHE_KEY_LATEST, JSON.stringify(snap));
+        if (sid) localStorage.setItem(`${CACHE_KEY_LATEST}:${sid}`, JSON.stringify(snap));
+      } catch {}
+    }
+
+    function getSessionId() {
+      return app.getHostContext()?.cindy?.source?.sessionId || '';
+    }
+
+    function getWorkingDir() {
+      return app.getHostContext()?.cindy?.context?.workingDir || '';
+    }
+
+    async function callTool(name, args) {
+      const res = await app.callServerTool(
+        { name, arguments: args },
+        { timeout: 30000, maxTotalTimeout: 30000, signal: lifetime.signal },
+      );
+      if (res.isError) throw new Error(res.content?.find((b) => b.type === 'text')?.text || '失败');
+      return res.structuredContent || {};
+    }
+
+    function setPill(h) {
+      const pill = $('#status-pill');
+      pill.innerHTML = '';
+      const dot = document.createElement('span');
+      const txt = document.createElement('span');
+      if (h?.ok === true) {
+        dot.className = 'dot ok';
+        txt.textContent = '已连通';
+        pill.className = 'status-pill ok';
+      } else if (h?.ok === false) {
+        dot.className = 'dot fail';
+        txt.textContent = '未连通';
+        pill.className = 'status-pill fail';
+      } else {
+        dot.className = 'dot pending';
+        txt.textContent = '就绪';
+        pill.className = 'status-pill';
+      }
+      pill.append(dot, txt);
+    }
+
+    function renderPopover(st, sidOverride) {
+      const sid = sidOverride !== undefined ? sidOverride : getSessionId();
+      const rawHealth = st?.health || {};
+      if (rawHealth.ok === true || rawHealth.ok === false) {
+        lastKnownHealth = rawHealth;
+      }
+      const h = (rawHealth.ok == null && lastKnownHealth) ? lastKnownHealth : rawHealth;
+      setPill(h);
+
+      const lr = st?.lastRecall;
+      const cur = st?.capture?.currentSession;
+      const pending = st?.capture?.totalPendingMessages || 0;
+      const tokens = cur?.estPendingTokens || 0;
+      const recallStr = lr ? `${lr.count} 条${lr.source ? ' · ' + lr.source : ''}` : '暂无';
+      const queueStr = `${pending} 条 · 累计 ${tokens} tokens`;
+
+      const infoEl = $('#info');
+      infoEl.innerHTML = '';
+      const rows = [
+        ['工作区', st?.workspace?.peerId || '全局空间'],
+        ['最近召回', recallStr],
+        ['待提交队列', queueStr],
+      ];
+      for (const [label, val] of rows) {
+        const div = document.createElement('div');
+        div.className = 'row';
+        const l = document.createElement('span');
+        l.className = 'row-label';
+        l.textContent = label;
+        const v = document.createElement('span');
+        v.className = 'row-val';
+        v.textContent = val;
+        div.append(l, v);
+        infoEl.appendChild(div);
+      }
+      if (sidOverride === undefined) {
+        $('#commit-btn').disabled = !sid;
+      }
+    }
+
+    // Register lifecycle handlers & start handshake immediately to minimize popover reveal delay
+    app.onhostcontextchanged = () => applyTheme(app.getHostContext() ?? {});
+    app.onteardown = async () => { lifetime.abort(); return {}; };
+    const connectPromise = app.connect();
+
+    // Immediate zero-latency hydration before app.connect() resolves
+    try {
+      const savedTheme = localStorage.getItem(THEME_CACHE_KEY);
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        document.documentElement.dataset.theme = savedTheme;
+        document.documentElement.style.colorScheme = savedTheme;
+      } else if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+      const cached = readCache(CACHE_KEY_LATEST);
+      if (cached) renderPopover(cached, '');
+    } catch {}
+
+    async function load() {
+      const sid = getSessionId();
+      const wdir = getWorkingDir();
+      if (sid) {
+        const perSession = readCache(`${CACHE_KEY_LATEST}:${sid}`);
+        if (perSession) renderPopover(perSession);
+      }
+      let fastState = null;
+      try {
+        fastState = await callTool('ui_get_state', { sessionId: sid, workingDir: wdir, refreshHealth: false, fast: true });
+        if (lifetime.signal.aborted) return;
+        renderPopover(fastState);
+        writeCache(sid, fastState);
+      } catch (err) {
+        if (!lifetime.signal.aborted) $('#msg').textContent = '刷新失败：' + err.message;
+        return;
+      }
+      const healthAge = fastState?.health?.checkedAt ? Date.now() - fastState.health.checkedAt : Infinity;
+      if (fastState?.health?.ok == null || healthAge > 20000) {
+        try {
+          const liveState = await callTool('ui_get_state', { sessionId: sid, workingDir: wdir, refreshHealth: true, fast: false });
+          if (!lifetime.signal.aborted) {
+            renderPopover(liveState);
+            writeCache(sid, liveState);
+          }
+        } catch {
+          // retain fastState silently
+        }
+      }
+    }
+
+    $('#open-panel').onclick = async () => {
+      try {
+        const sid = getSessionId();
+        await app.callServerTool({
+          name: 'cindy.ui.open',
+          arguments: { viewId: sid ? 'ov-panel' : 'ov-global' },
+        });
+      } catch {
+        $('#msg').textContent = '请通过顶部「插件视图与命令」或左侧「OpenViking」打开。';
+      }
+    };
+
+    $('#commit-btn').onclick = async () => {
+      const sid = getSessionId();
+      const wdir = getWorkingDir();
+      $('#commit-btn').disabled = true;
+      $('#msg').textContent = '提交中…';
+      try {
+        const result = await callTool('ui_memory_action', { action: 'commit', sessionId: sid, workingDir: wdir });
+        $('#msg').textContent = result?.skipped ? '没有待提交消息。' : '✓ 已提交。';
+        const fastState = await callTool('ui_get_state', { sessionId: sid, workingDir: wdir, refreshHealth: false, fast: true });
+        if (!lifetime.signal.aborted) {
+          renderPopover(fastState);
+          writeCache(sid, fastState);
+        }
+      } catch (err) {
+        $('#msg').textContent = '失败：' + err.message;
+      } finally {
+        $('#commit-btn').disabled = !getSessionId();
+      }
+    };
+
+    $('#prewarm-btn').onclick = async () => {
+      const sid = getSessionId();
+      const wdir = getWorkingDir();
+      $('#prewarm-btn').disabled = true;
+      $('#msg').textContent = '刷新中…';
+      try {
+        await callTool('ui_memory_action', { action: 'prewarm', sessionId: sid, workingDir: wdir });
+        $('#msg').textContent = '✓ 预热已刷新。';
+        const fastState = await callTool('ui_get_state', { sessionId: sid, workingDir: wdir, refreshHealth: false, fast: true });
+        if (!lifetime.signal.aborted) {
+          renderPopover(fastState);
+          writeCache(sid, fastState);
+        }
+      } catch (err) {
+        $('#msg').textContent = '失败：' + err.message;
+      } finally {
+        $('#prewarm-btn').disabled = false;
+      }
+    };
+
+    try {
+      await connectPromise;
+      applyTheme(app.getHostContext() ?? {});
+      await load();
+    } catch {
+      $('#msg').textContent = '未连接 Cindy 宿主。';
+    }
+  </script>
+</body>
+</html>

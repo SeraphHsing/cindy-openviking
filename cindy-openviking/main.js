@@ -1,0 +1,719 @@
+'use strict';
+
+const CHANNEL_NAME = 'cindy-openviking';
+const DB_PATH = 'openviking.sqlite';
+const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
+
+let configCache = {};
+let statusSummary = { connected: null, latencyMs: null, pendingMessages: 0, working: false };
+let statusBadgeTitle = 'OpenViking ⚪';
+let dbReady = false;
+let persistChain = Promise.resolve();
+let lastProbeAt = 0;
+let probeInFlight = null;
+let localBusyCount = 0;
+let blinkTimer = null;
+let blinkWatchdog = null;
+let blinkOn = true;
+const sessionWorkdirs = new Map();
+const turnFooters = new Map();
+let footerConsumers = [];
+const turnFooterKey = ({ sessionId, clientId }) => JSON.stringify([sessionId, clientId]);
+const disclosureText = 'If this response actually relies on OpenViking memory or uses OpenViking tools, end with one short disclosure of what you read or used and what you wrote. In Chinese use “OpenViking：读取了什么 / 写入了什么”. Receiving unused recalled context alone does not require disclosure.';
+
+function publishTurnFooter(target) {
+  if (!target.sessionId || !target.clientId || typeof cindy.ui?.updateContribution !== 'function') return;
+  const title = turnFooters.get(turnFooterKey(target));
+  return cindy.ui.updateContribution('turn-ov', () => ({
+    title: title || 'OpenViking',
+    visible: configCache.native_footer !== false && Boolean(title),
+  }), { sessionId: target.sessionId, clientId: target.clientId });
+}
+
+function updateStatusbar() {
+  if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') return;
+  return cindy.ui.updateContribution('toolbar-ov', () => ({
+    title: statusBadgeTitle,
+    visible: true,
+  }));
+}
+
+function formatStatusTitle(summary = statusSummary, blinkState = blinkOn) {
+  const parts = ['OpenViking'];
+  if (summary.connected === false) {
+    parts.push('离线');
+  }
+  const working = Boolean(summary.working || localBusyCount > 0);
+  const dot = working
+    ? (blinkState ? '🟢' : '⚪')
+    : (summary.connected === true ? '🟢' : summary.connected === false ? '🔴' : '⚪');
+  return parts.join(' · ') + ' ' + dot;
+}
+
+function syncWorkingBlink() {
+  const active = Boolean(statusSummary.working || localBusyCount > 0);
+  if (active) {
+    if (!blinkTimer) {
+      blinkOn = false;
+      statusBadgeTitle = formatStatusTitle(statusSummary, blinkOn);
+      void updateStatusbar();
+      blinkTimer = setInterval(() => {
+        blinkOn = !blinkOn;
+        statusBadgeTitle = formatStatusTitle(statusSummary, blinkOn);
+        void updateStatusbar();
+      }, 360);
+    }
+    if (!blinkWatchdog) {
+      blinkWatchdog = setTimeout(() => {
+        localBusyCount = 0;
+        statusSummary = { ...statusSummary, working: false };
+        syncWorkingBlink();
+      }, 15000);
+    }
+    return;
+  }
+  if (blinkTimer) {
+    clearInterval(blinkTimer);
+    blinkTimer = null;
+  }
+  if (blinkWatchdog) {
+    clearTimeout(blinkWatchdog);
+    blinkWatchdog = null;
+  }
+  blinkOn = true;
+  statusBadgeTitle = formatStatusTitle(statusSummary, true);
+  void updateStatusbar();
+}
+
+function applyStatusSummary(patch = {}) {
+  const connected = typeof patch.connected === 'boolean' ? patch.connected : statusSummary.connected;
+  statusSummary = { ...statusSummary, ...patch, connected };
+  syncWorkingBlink();
+}
+
+async function withLocalBusy(fn) {
+  localBusyCount++;
+  syncWorkingBlink();
+  try {
+    return await fn();
+  } finally {
+    localBusyCount = Math.max(0, localBusyCount - 1);
+    syncWorkingBlink();
+  }
+}
+
+function scheduleHealthProbe(force = false) {
+  if (probeInFlight) return probeInFlight;
+  if (!force && lastProbeAt > 0 && Date.now() - lastProbeAt < 15000) {
+    return Promise.resolve(null);
+  }
+  probeInFlight = cindy.node
+    .request({ method: 'ov/probe-health', params: {}, timeoutMs: 6000 })
+    .then((h) => {
+      lastProbeAt = Date.now();
+      if (h && h.ok && h.result) {
+        applyStatusSummary({ connected: h.result.ok, latencyMs: h.result.latencyMs });
+      }
+      return h;
+    })
+    .catch(() => null)
+    .finally(() => {
+      probeInFlight = null;
+    });
+  return probeInFlight;
+}
+
+async function readKvConfig() {
+  try {
+    const res = await fetch('/kv');
+    if (res && res.ok) {
+      const json = await res.json();
+      if (json && typeof json === 'object' && !Array.isArray(json)) {
+        configCache = json;
+        return configCache;
+      }
+    }
+  } catch {
+    // ignore startup kv read errors
+  }
+  return configCache;
+}
+
+async function syncConfigToWorker() {
+  await readKvConfig();
+  for (const target of footerConsumers) void publishTurnFooter(target);
+  await cindy.node.request({
+    method: 'ov/init',
+    params: { config: configCache },
+    timeoutMs: 5000,
+  });
+}
+
+async function readCaptureRows(sql) {
+  const rows = [];
+  const pageSize = 100;
+  for (let offset = 0; ; offset += pageSize) {
+    const page = await cindy.library({ op: 'db.exec', dbPath: DB_PATH, sql: `${sql} LIMIT ? OFFSET ?`, params: [pageSize, offset] });
+    if (!page?.ok || !Array.isArray(page.rows)) throw new Error('Could not restore OpenViking capture queue');
+    rows.push(...page.rows);
+    if (page.rows.length < pageSize) return rows;
+  }
+}
+
+async function initLibraryAndHydrate() {
+  if (typeof cindy.library !== 'function') return;
+  try {
+    const opened = await cindy.library({ op: 'open' });
+    if (!opened || !opened.ok || opened.state === 'unavailable') return;
+
+    const openDb = await cindy.library({ op: 'db.open', dbPath: DB_PATH });
+    if (!openDb || !openDb.ok) return;
+
+    const uvRes = await cindy.library({ op: 'db.userVersion', dbPath: DB_PATH }).catch(() => null);
+    const currentVersion = uvRes && uvRes.ok ? Number(uvRes.userVersion || 0) : 0;
+
+    if (currentVersion < 1) {
+      const migrated = await cindy.library({
+        op: 'db.migrate',
+        dbPath: DB_PATH,
+        targetVersion: 1,
+        steps: [
+          {
+            toVersion: 1,
+            sql: [
+              `CREATE TABLE IF NOT EXISTS ov_sessions (
+                session_id TEXT PRIMARY KEY,
+                ov_session_id TEXT NOT NULL,
+                engine TEXT DEFAULT '',
+                workdir TEXT DEFAULT '',
+                peer_id TEXT DEFAULT '',
+                history_cursor TEXT DEFAULT '',
+                last_message_id TEXT DEFAULT '',
+                est_pending_tokens INTEGER DEFAULT 0,
+                server_pending_tokens INTEGER DEFAULT 0,
+                commit_count INTEGER DEFAULT 0,
+                last_activity_at INTEGER DEFAULT 0,
+                last_commit_at INTEGER DEFAULT 0,
+                state TEXT DEFAULT 'active',
+                last_error TEXT DEFAULT '',
+                updated_at INTEGER DEFAULT 0
+              )`,
+              `CREATE TABLE IF NOT EXISTS ov_pending (
+                msg_key TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                message_id TEXT DEFAULT '',
+                role TEXT NOT NULL,
+                content_clean TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                peer_id TEXT DEFAULT '',
+                created_at INTEGER DEFAULT 0,
+                attempts INTEGER DEFAULT 0,
+                next_retry_at INTEGER DEFAULT 0
+              )`,
+              `CREATE TABLE IF NOT EXISTS ov_recall_audit (
+                session_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER DEFAULT 0
+              )`,
+            ],
+          },
+        ],
+      });
+      if (!migrated || !migrated.ok) return;
+    }
+    dbReady = true;
+
+    const [sessionRows, pendingRows, auditRes] = await Promise.all([
+      readCaptureRows('SELECT session_id, ov_session_id, engine, workdir, peer_id, history_cursor, last_message_id, est_pending_tokens, server_pending_tokens, commit_count, last_activity_at, last_commit_at, state, last_error FROM ov_sessions ORDER BY last_activity_at DESC, session_id'),
+      readCaptureRows('SELECT msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at FROM ov_pending ORDER BY created_at, rowid'),
+      cindy.library({
+        op: 'db.exec',
+        dbPath: DB_PATH,
+        sql: 'SELECT payload_json FROM ov_recall_audit ORDER BY updated_at DESC LIMIT 100',
+      }),
+    ]);
+
+    const sessions = sessionRows.map((r) => ({
+      sessionId: r.session_id,
+      ovSessionId: r.ov_session_id,
+      engine: r.engine || '',
+      workdir: r.workdir || '',
+      peerId: r.peer_id || '',
+      historyCursor: r.history_cursor || '',
+      lastMessageId: r.last_message_id || '',
+      estPendingTokens: Number(r.est_pending_tokens) || 0,
+      serverPendingTokens: Number(r.server_pending_tokens) || 0,
+      commitCount: Number(r.commit_count) || 0,
+      lastActivityAt: Number(r.last_activity_at) || 0,
+      lastCommitAt: Number(r.last_commit_at) || 0,
+      state: r.state || 'active',
+      lastError: r.last_error || '',
+    }));
+
+    const pending = pendingRows.map((r) => ({
+      msgKey: r.msg_key,
+      sessionId: r.session_id,
+      messageId: r.message_id || '',
+      role: r.role,
+      contentClean: r.content_clean,
+      contentHash: r.content_hash,
+      peerId: r.peer_id || '',
+      createdAt: Number(r.created_at) || 0,
+      attempts: Number(r.attempts) || 0,
+      nextRetryAt: Number(r.next_retry_at) || 0,
+    }));
+
+    const audits = (auditRes?.rows || [])
+      .map((r) => {
+        try {
+          return JSON.parse(r.payload_json);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+
+    await cindy.node.request({
+      method: 'ov/hydrate',
+      params: { sessions, pending, audits },
+      timeoutMs: 8000,
+    });
+  } catch {
+    // keep running cleanly in memory if library is temporarily unavailable
+  }
+}
+
+function enqueuePersist(payload) {
+  if (!dbReady || !payload || typeof cindy.library !== 'function') return;
+  persistChain = persistChain
+    .then(async () => {
+      const statements = [];
+      const now = Date.now();
+
+      for (const s of payload.upsertSessions || []) {
+        if (!s || !s.sessionId) continue;
+        statements.push({
+          sql: `INSERT OR REPLACE INTO ov_sessions (
+            session_id, ov_session_id, engine, workdir, peer_id, history_cursor, last_message_id,
+            est_pending_tokens, server_pending_tokens, commit_count, last_activity_at, last_commit_at,
+            state, last_error, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          params: [
+            s.sessionId,
+            s.ovSessionId || `cd-${s.sessionId}`,
+            s.engine || '',
+            s.workdir || '',
+            s.peerId || '',
+            s.historyCursor || '',
+            s.lastMessageId || '',
+            Number(s.estPendingTokens) || 0,
+            Number(s.serverPendingTokens) || 0,
+            Number(s.commitCount) || 0,
+            Number(s.lastActivityAt) || 0,
+            Number(s.lastCommitAt) || 0,
+            s.state || 'active',
+            s.lastError || '',
+            now,
+          ],
+        });
+      }
+
+      for (const key of payload.deletePendingKeys || []) {
+        if (!key) continue;
+        statements.push({
+          sql: 'DELETE FROM ov_pending WHERE msg_key = ?',
+          params: [String(key)],
+        });
+      }
+
+      for (const m of payload.upsertPending || []) {
+        if (!m || !m.msgKey) continue;
+        statements.push({
+          sql: `INSERT OR REPLACE INTO ov_pending (
+            msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          params: [
+            m.msgKey,
+            m.sessionId,
+            m.messageId || '',
+            m.role,
+            m.contentClean,
+            m.contentHash,
+            m.peerId || '',
+            Number(m.createdAt) || now,
+            Number(m.attempts) || 0,
+            Number(m.nextRetryAt) || 0,
+          ],
+        });
+      }
+
+      for (const a of payload.upsertAudits || []) {
+        if (!a || !a.sessionId) continue;
+        statements.push({
+          sql: 'INSERT OR REPLACE INTO ov_recall_audit (session_id, payload_json, updated_at) VALUES (?, ?, ?)',
+          params: [a.sessionId, JSON.stringify(a), now],
+        });
+      }
+
+      if (statements.length === 0) return;
+      for (let i = 0; i < statements.length; i += 100) {
+        await cindy.library({
+          op: 'db.batch',
+          dbPath: DB_PATH,
+          statements: statements.slice(i, i + 100),
+        });
+      }
+    })
+    .catch(() => {});
+}
+
+function containsVikingUri(obj) {
+  if (typeof obj === 'string') return /viking:\/\//i.test(obj);
+  if (Array.isArray(obj)) return obj.some(containsVikingUri);
+  if (obj && typeof obj === 'object') return Object.values(obj).some(containsVikingUri);
+  return false;
+}
+
+function usesVikingUriAsLocalPath(toolName, input) {
+  if (/^(bash|shell|terminal|run_command|exec_command|powershell)$/i.test(toolName)) {
+    const command = typeof input === 'string' ? input : input?.command || input?.cmd || '';
+    if (/^\s*ov(?:\.exe)?\s/i.test(command) && !/[;&|<>`$\r\n]/.test(command)) return false;
+    return containsVikingUri(command);
+  }
+  if (/^(write|write_file|edit|edit_file|multiedit|multi_edit|replace)$/i.test(toolName)) {
+    const filePaths = (entry) => [entry?.path, entry?.file_path, entry?.filePath, entry?.filename, entry?.paths];
+    return containsVikingUri(filePaths(input)) || (Array.isArray(input?.edits) && input.edits.some((edit) => containsVikingUri(filePaths(edit))));
+  }
+  return /^(read|read_file|view_file|grep|glob|find_by_name|grep_search)$/i.test(toolName) && containsVikingUri(input);
+}
+
+function raceWithBudget(promise, budgetMs, fallbackValue) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallbackValue);
+      }
+    }, Math.max(50, budgetMs));
+    Promise.resolve(promise)
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallbackValue);
+        }
+      });
+  });
+}
+
+async function handleHookEvent(msg) {
+  if (msg.name === 'will-tool-call') {
+    const toolName = String(msg.data?.toolName || '');
+    if (usesVikingUriAsLocalPath(toolName, msg.data?.input)) {
+      await cindy.send({
+        type: 'event-verdict',
+        hookId: msg.hookId,
+        action: 'tool',
+        tool: {
+          decision: 'deny',
+          reason: 'viking:// 是 OpenViking 虚拟路径。请用 ov_read、ov_search 或 call_tool 读写。',
+        },
+      });
+      return true;
+    }
+    await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+    return true;
+  }
+
+  if (msg.name === 'did-tool-result') {
+    await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+    return true;
+  }
+
+  if (msg.name === 'will-compose-context') {
+    const hardBudgetMs = msg.deadline ? Math.max(180, msg.deadline - Date.now() - 180) : 1650;
+    const sid = String(msg.data?.sessionId || '');
+    const workdir = sid ? sessionWorkdirs.get(sid) || '' : '';
+    const rpcPromise = cindy.node.request({
+      method: 'ov/recall-context',
+      params: {
+        sessionId: sid,
+        text: msg.data?.text || '',
+        workdir,
+        workdirIsLocal: Boolean(workdir),
+        budgetMs: Math.max(150, hardBudgetMs - 100),
+      },
+      timeoutMs: hardBudgetMs + 100,
+    });
+
+    const withSettings = Promise.all([rpcPromise, readKvConfig()]).then(([reply]) => reply);
+    const res = await withLocalBusy(() => raceWithBudget(withSettings, hardBudgetMs, null));
+    const verdict = res && res.ok && res.result ? res.result : { action: 'allow', blocks: [] };
+    if (configCache.prompt_disclosure === true && configCache.enabled !== false) {
+      verdict.blocks = [{ id: 'openviking-disclosure', text: disclosureText }, ...(verdict.blocks || [])];
+      verdict.action = 'context';
+    }
+    if (verdict.action === 'context' && Array.isArray(verdict.blocks) && verdict.blocks.length > 0) {
+      await cindy.send({
+        type: 'event-verdict',
+        hookId: msg.hookId,
+        action: 'context',
+        blocks: verdict.blocks.slice(0, 32),
+      });
+    } else {
+      await cindy.send({
+        type: 'event-verdict',
+        hookId: msg.hookId,
+        action: 'allow',
+      });
+    }
+    if (sid && (verdict.audit || !res)) {
+      const audit = verdict.audit || {
+        ts: Date.now(), sessionId: sid, source: 'none', fallbackUsed: 'budget-guard',
+        triggerReason: '召回未在宿主时限内返回，本轮未提交记忆上下文。',
+        count: 0, items: [],
+      };
+      void cindy.node.request({ method: 'ov/record-recall-audit', params: { audit }, timeoutMs: 3000 }).catch(() => {});
+    }
+    return true;
+  }
+
+  if (msg.name === 'will-search-memory') {
+    const hardBudgetMs = msg.deadline ? Math.max(180, msg.deadline - Date.now() - 160) : 1200;
+    const sid = String(msg.data?.sessionId || '');
+    const workdir = sid ? sessionWorkdirs.get(sid) || '' : '';
+    const rpcPromise = cindy.node.request({
+      method: 'ov/search-memory',
+      params: {
+        sessionId: sid,
+        query: msg.data?.query || '',
+        type: msg.data?.type || '',
+        limit: msg.data?.limit || 10,
+        workdir,
+        workdirIsLocal: Boolean(workdir),
+        budgetMs: Math.max(150, hardBudgetMs - 100),
+      },
+      timeoutMs: hardBudgetMs + 100,
+    });
+
+    const res = await withLocalBusy(() => raceWithBudget(rpcPromise, hardBudgetMs, null));
+    const verdict = res && res.ok && res.result ? res.result : { action: 'allow', entries: [] };
+    if (verdict.action === 'memories' && Array.isArray(verdict.entries) && verdict.entries.length > 0) {
+      await cindy.send({
+        type: 'event-verdict',
+        hookId: msg.hookId,
+        action: 'memories',
+        entries: verdict.entries.slice(0, 50),
+      });
+    } else {
+      await cindy.send({
+        type: 'event-verdict',
+        hookId: msg.hookId,
+        action: 'allow',
+      });
+    }
+    return true;
+  }
+
+  return false;
+}
+
+if (bc) {
+  bc.onmessage = async (event) => {
+    const data = event && event.data;
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'settings-changed') {
+      await syncConfigToWorker();
+      void scheduleHealthProbe(true);
+      return;
+    }
+    if (data.type === 'env-hint-request') {
+      const res = await cindy.node.request({ method: 'ov/env-hints', params: {}, timeoutMs: 3000 });
+      bc.postMessage({
+        type: 'env-hint-result',
+        requestId: data.requestId,
+        hint: res && res.ok ? res.result.hint : { found: false },
+      });
+      return;
+    }
+    if (data.type === 'probe-health-request') {
+      await syncConfigToWorker();
+      const res = await cindy.node.request({ method: 'ov/probe-health', params: {}, timeoutMs: 6000 });
+      const payload = res && res.ok ? res.result : { ok: false, error: res?.message || 'Worker failed' };
+      statusBadgeTitle = formatStatusTitle({ connected: payload.ok, latencyMs: payload.latencyMs });
+      void updateStatusbar();
+      bc.postMessage({
+        type: 'probe-health-result',
+        requestId: data.requestId,
+        ...payload,
+      });
+    }
+  };
+}
+
+async function handleToolCall(msg) {
+  try {
+    const rawArgs = msg.args && typeof msg.args === 'object' ? { ...msg.args } : {};
+    const { session_context: hostSessionContext, ...cleanArgs } = rawArgs;
+    const sessionContext = hostSessionContext || msg.sessionContext || null;
+    if (sessionContext?.session_id) {
+      if (sessionContext.workdir_is_local === true && sessionContext.workdir) sessionWorkdirs.set(sessionContext.session_id, sessionContext.workdir);
+      else sessionWorkdirs.delete(sessionContext.session_id);
+    }
+
+    let method = 'ov/tool';
+    let params = {
+      tool: msg.tool,
+      args: cleanArgs,
+      sessionContext,
+    };
+    if (msg.tool === 'ui_get_state' || msg.tool === 'ui_memory_action') {
+      method = msg.tool === 'ui_get_state' ? 'ov/ui-state' : 'ov/ui-action';
+      const sessionId = sessionContext?.session_id || cleanArgs.sessionId || '';
+      const verifiedDir = sessionWorkdirs.get(sessionId);
+      const workingDir = cleanArgs.workingDir || sessionContext?.workdir || verifiedDir || '';
+      params = {
+        ...cleanArgs,
+        sessionId,
+        workingDir,
+        workdirIsLocal: Boolean(verifiedDir) && workingDir === verifiedDir,
+      };
+    }
+
+    const invokeRpc = () => cindy.node.request({
+      method,
+      params,
+      timeoutMs: 35000,
+    });
+    const isFastRead = method === 'ov/ui-state' && Boolean(params.fast);
+    const res = isFastRead ? await invokeRpc() : await withLocalBusy(invokeRpc);
+
+    if (!res || !res.ok) {
+      await cindy.send({
+        type: 'tool-result',
+        callId: msg.callId,
+        ok: true,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: res?.message || 'OpenViking Worker 请求失败' }],
+        },
+      });
+      return;
+    }
+
+    await cindy.send({
+      type: 'tool-result',
+      callId: msg.callId,
+      ok: true,
+      result: res.result,
+    });
+  } catch (err) {
+    await cindy.send({
+      type: 'tool-result',
+      callId: msg.callId,
+      ok: true,
+      result: {
+        isError: true,
+        content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+      },
+    });
+  }
+}
+
+cindy.onHostMessage(async (msg) => {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'ui-consumers') {
+    footerConsumers = (Array.isArray(msg.consumers) ? msg.consumers : []).filter((target) => target.id === 'turn-ov');
+    if (footerConsumers.length) await readKvConfig();
+    for (const target of footerConsumers) void publishTurnFooter(target);
+    void updateStatusbar();
+    void scheduleHealthProbe(false);
+    return;
+  }
+
+  if (msg.type === 'node-notification' || (msg.type === 'event' && msg.name === 'node-notification')) {
+    const notifMethod = msg.method || msg.data?.method;
+    const notifParams = msg.params !== undefined ? msg.params : msg.data?.params;
+    if (notifMethod === 'ov/turn-footer' && notifParams) {
+      const key = turnFooterKey(notifParams);
+      turnFooters.set(key, notifParams.title);
+      if (turnFooters.size > 500) turnFooters.delete(turnFooters.keys().next().value);
+      void publishTurnFooter(notifParams);
+    } else if (notifMethod === 'ov/persist' && notifParams) {
+      enqueuePersist(notifParams);
+    } else if (notifMethod === 'ov/status-summary' && notifParams) {
+      if (notifParams.connected === true || notifParams.connected === false) {
+        lastProbeAt = Date.now();
+      }
+      applyStatusSummary(notifParams);
+    }
+    return;
+  }
+
+  if (msg.type === 'event' && msg.name === 'node-status') {
+    if (msg.state === 'crashed') {
+      localBusyCount = 0;
+      statusSummary = { connected: false, latencyMs: null, pendingMessages: statusSummary.pendingMessages, working: false };
+      syncWorkingBlink();
+      statusBadgeTitle = 'OpenViking · 异常 🔴';
+      void updateStatusbar();
+    }
+    return;
+  }
+
+  if (msg.type === 'event') {
+    if (msg.hookId && await handleHookEvent(msg)) return;
+
+    const data = msg.data || {};
+    if ([
+      'did-message-created',
+      'did-turn-end',
+      'did-task-state-changed',
+      'did-session-created',
+      'did-session-archived',
+      'did-session-switched',
+      'did-native-recovery',
+    ].includes(msg.name)) {
+      const verifiedDir = sessionWorkdirs.get(data.sessionId);
+      const workdir = data.workdir || verifiedDir || '';
+      const enriched = {
+        ...data,
+        workdir,
+        workdirIsLocal: Boolean(verifiedDir) && workdir === verifiedDir,
+      };
+      void cindy.node.request({
+        method: 'ov/host-event',
+        params: {
+          name: msg.name,
+          topic: msg.topic || '',
+          seq: msg.seq,
+          dropped: msg.dropped || 0,
+          data: enriched,
+        },
+        timeoutMs: 25000,
+      });
+      if (msg.name === 'did-session-switched' || msg.name === 'did-session-created') {
+        void scheduleHealthProbe(false);
+      }
+    }
+    return;
+  }
+
+  if (msg.type === 'tool-call') {
+    await handleToolCall(msg);
+  }
+});
+
+void (async () => {
+  await Promise.all([syncConfigToWorker(), cindy.ping().catch(() => {})]);
+  await Promise.all([initLibraryAndHydrate(), scheduleHealthProbe(true)]);
+})();

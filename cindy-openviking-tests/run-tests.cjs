@@ -1,0 +1,953 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const vm = require('node:vm');
+
+const PLUGIN_DIR = path.resolve(__dirname, '..', 'cindy-openviking');
+
+const { normalizeConfig, resolveOvUrl, buildOvHeaders, detectOvCliConfHint } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'config.cjs'));
+const { sanitizePeerId, normalizeGitRemote, resolveWorkspacePeer } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'workspace.cjs'));
+const { PrewarmManager, RecallManager, estimateTokens, isBypassed } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'recall.cjs'));
+const { sanitizeCapturedText, shouldCaptureSanitizedText, CaptureManager } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'capture.cjs'));
+const { formatListToolsResult, validateToolArgs } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'mcp-proxy.cjs'));
+
+let passed = 0;
+async function test(name, fn) {
+  await fn();
+  passed++;
+  console.log(`✓ ${name}`);
+}
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+async function runMockOpenVikingServer() {
+  const requests = [];
+  const commits = [];
+  const batchedMessages = [];
+  let searchMode = 'ok';
+  let failBatch = false;
+  let sessionCounter = 0;
+  let repositoryText = '# 原始正文\n';
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    let body = null;
+    try { body = rawBody ? JSON.parse(rawBody) : null; } catch { body = rawBody; }
+
+    requests.push({ method: req.method, url: req.url, headers: req.headers, body });
+
+    const json = (status, obj, extraHeaders = {}) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (req.url === '/health') {
+      return json(200, { status: 'ok', result: { healthy: true } });
+    }
+    if (req.url === '/api/v1/system/status') {
+      return json(200, { status: 'ok', result: { account: 'acc-test', user: 'test-user' } });
+    }
+    if (req.url.startsWith('/api/v1/fs/ls')) {
+      if (req.url.includes('viking%3A%2F%2Fuser&')) {
+        return json(200, { status: 'ok', result: [{ name: 'test-user', isDir: true }] });
+      }
+      return json(200, { status: 'ok', result: [{ name: 'pref.md', isDir: false, abstract: 'Use TypeScript' }] });
+    }
+    if (req.url.startsWith('/api/v1/content/read')) {
+      if (decodeURIComponent(req.url).includes('/guide 文档.md')) return json(200, { status: 'ok', result: repositoryText });
+      return json(200, { status: 'ok', result: 'Senior Engineer preferring strict modularity.' });
+    }
+    if (req.url.startsWith('/api/v1/content/abstract?')) return json(200, { status: 'ok', result: '目录摘要' });
+    if (req.url.startsWith('/api/v1/content/overview?')) return json(200, { status: 'ok', result: '目录概览' });
+    if (req.url.startsWith('/api/v1/fs/attrs?')) return json(200, { status: 'ok', result: { attrs: { tags: ['topic=notes'] } } });
+    if (req.url === '/api/v1/content/write') {
+      repositoryText = body.content;
+      return json(200, { status: 'ok', result: { root_uri: body.uri } });
+    }
+    if (req.url === '/api/v1/content/set_tags') return json(200, { status: 'ok', result: { tags_updated: true } });
+    if (req.url === '/api/v1/resources/temp_upload') return json(200, { status: 'ok', result: { temp_file_id: 'upload-1' } });
+    if (req.url === '/api/v1/resources') return json(200, { status: 'ok', result: { task_id: 'import-1' } });
+    if (req.url === '/api/v1/skills' && req.method === 'POST') return json(200, { status: 'ok', result: { task_id: 'skill-1' } });
+    if (req.url === '/api/v1/content/reindex') return json(200, { status: 'ok', result: { status: 'accepted', task_id: 'index-1' } });
+    if (req.url === '/api/v1/tasks/index-1') return json(200, { status: 'ok', result: { status: 'completed' } });
+    if (req.url.startsWith('/api/v1/skills')) {
+      return json(200, { status: 'ok', result: { skills: [{ name: 'cindy-plugin-creator', uri: 'viking://user/test-user/skills/cindy-plugin-creator', description: 'Build Cindy plugins' }] } });
+    }
+    if (req.url === '/api/v1/search/search') {
+      if (searchMode === 'oversized') {
+        const first = 'viking://~/memories/first.md';
+        const second = 'viking://~/memories/second.md';
+        return json(200, { status: 'ok', result: {
+          rendered: `[${first}] ${'x'.repeat(2000)}\n[${second}] second`,
+          entries: [{ uri: first, text: 'first' }, { uri: second, text: 'second' }],
+        } });
+      }
+      if (searchMode === 'slow') {
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      if (searchMode === 'fail') {
+        return json(500, { status: 'error', error: { message: 'boom' } });
+      }
+      return json(200, {
+        status: 'ok',
+        result: {
+          rendered: '- Remembered preference: Windows & NAS Cindy',
+          entries: [{ uri: 'viking://user/test-user/memories/preferences/env.md', category: 'preferences', score: 0.91, text: 'Windows & NAS Cindy' }],
+          stats: { rewrite: 'off', used_tokens: 42 },
+        },
+      });
+    }
+    if (req.url === '/api/v1/search/recall') {
+      return json(404, { status: 'error', error: { message: 'legacy route missing' } });
+    }
+    if (req.url === '/api/v1/search/find') {
+      return json(200, {
+        status: 'ok',
+        result: {
+          memories: [{ uri: 'viking://user/test-user/memories/preferences/fallback.md', category: 'preferences', score: 0.85, abstract: 'Fallback hit' }],
+        },
+      });
+    }
+    if (req.url.endsWith('/messages/batch')) {
+      if (failBatch) return json(typeof failBatch === 'number' ? failBatch : 503, { status: 'error', error: { message: 'Upload rejected' } });
+      batchedMessages.push({ url: req.url, messages: body?.messages || [] });
+      return json(200, { status: 'ok', result: { accepted: (body?.messages || []).length } });
+    }
+    if (req.url.endsWith('/commit')) {
+      commits.push({ url: req.url, body });
+      return json(200, { status: 'ok', result: { status: 'accepted', archived: true } });
+    }
+    if (/^\/api\/v1\/sessions\/[^/]+$/.test(req.url)) {
+      return json(200, { status: 'ok', result: { session_id: req.url.split('/').pop(), pending_tokens: 25000, commit_count: commits.length } });
+    }
+    if (req.url.endsWith('/context?token_budget=128000')) {
+      return json(200, { status: 'ok', result: { latest_archive_overview: 'Summary overview', messages: [] } });
+    }
+    if (req.url === '/mcp' && req.method === 'POST') {
+      const rpc = body;
+      const sid = req.headers['mcp-session-id'];
+      if (rpc.method === 'initialize') {
+        sessionCounter++;
+        return json(
+          200,
+          { jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'mock-ov', version: '1.0' } } },
+          { 'mcp-session-id': 'sid-' + sessionCounter },
+        );
+      }
+      if (!sid) {
+        return json(400, { jsonrpc: '2.0', id: rpc.id, error: { message: 'missing session expired' } });
+      }
+      if (rpc.method === 'notifications/initialized') {
+        res.writeHead(202);
+        return res.end();
+      }
+      if (rpc.method === 'tools/list') {
+        return json(200, {
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            tools: [
+              { name: 'search', description: 'Live search', inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+              { name: 'find', description: 'Live find', inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+              { name: 'read', description: 'Live read', inputSchema: { type: 'object', properties: { uris: { type: 'array' } }, required: ['uris'] } },
+              { name: 'write', description: 'Live write', inputSchema: { type: 'object', properties: { uri: { type: 'string' }, content: { type: 'string' }, mode: { type: 'string' } }, required: ['uri', 'content'] } },
+              { name: 'remember', description: 'Live remember', inputSchema: { type: 'object', properties: { messages: { type: 'array' } }, required: ['messages'] } },
+              { name: 'forget', description: 'Live forget', inputSchema: { type: 'object', properties: { uri: { type: 'string' } }, required: ['uri'] } },
+              { name: 'unknown_server_tool', inputSchema: { type: 'object' } },
+            ],
+          },
+        });
+      }
+      if (rpc.method === 'tools/call') {
+        const { name, arguments: toolArgs } = rpc.params || {};
+        if (name === 'write' && toolArgs?.uri?.endsWith('/write-http-400.md')) {
+          return json(400, { jsonrpc: '2.0', id: rpc.id, error: { message: 'session expired' } });
+        }
+        if (name === 'write' && toolArgs?.mode === 'append' && String(toolArgs?.uri || '').includes('new-note.md')) {
+          return json(200, { jsonrpc: '2.0', id: rpc.id, result: {
+            isError: true, content: [{ type: 'text', text: 'NotFound: target file does not exist' }],
+          } });
+        }
+        if (name === 'list' || name === 'find') {
+          const result = { content: [] };
+          let text;
+          if (name === 'list') {
+            if (toolArgs.uri.endsWith('/missing')) {
+              result.isError = true;
+              text = 'NOT_FOUND: Directory not found';
+            } else if (toolArgs.uri.endsWith('/empty')) {
+              text = 'Directory is empty.';
+            } else if (toolArgs.uri === 'viking://') {
+              result.structuredContent = { entries: [{ path: 'user', isDir: true }] };
+            } else {
+              text = '[dir] cases\n[file] viking://user/test-user/memories/entities/openviking 记忆插件.md';
+            }
+          } else {
+            text = toolArgs.query === 'no hits' ? 'No matching items found.'
+              : 'Found 1 item(s):\n\n- [memory 52%] viking://user/test-user/memories/entities/openviking 记忆插件.md\n    # OpenViking 记忆插件\n';
+          }
+          if (text) result.content.push({ type: 'text', text });
+          return json(200, { jsonrpc: '2.0', id: rpc.id, result });
+        }
+        return json(200, {
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify({ mockTool: name, args: toolArgs }) }],
+            structuredContent: { mockTool: name, args: toolArgs },
+          },
+        });
+      }
+    }
+    if (req.url === '/mcp' && req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    return json(404, { status: 'error', error: { message: 'not found' } });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    commits,
+    batchedMessages,
+    setSearchMode: (m) => { searchMode = m; },
+    setFailBatch: (value) => { failBatch = value; },
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+function installGlobalCindyFetchShim() {
+  globalThis.cindy = {
+    fetch: async ({ url, method = 'GET', headers = {}, body, timeoutMs = 5000 }) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const resp = await fetch(url, {
+          method,
+          headers,
+          body,
+          signal: controller.signal,
+        });
+        const text = await resp.text();
+        const hdrObj = {};
+        resp.headers.forEach((v, k) => { hdrObj[k] = v; });
+        return { ok: true, status: resp.status, headers: hdrObj, body: text };
+      } catch (err) {
+        return { ok: false, status: 0, message: err.message };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    host: {
+      call: async (_srv, tool, args) => {
+        if (tool === 'get_chat_history') {
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                messages: [
+                  { messageId: 'hist-1', role: 'user', content: 'Recovered earlier question about OpenViking setup', createdAt: 1000, historyCursor: 'c1' },
+                ],
+              }),
+            }],
+          };
+        }
+        return { isError: true, content: [{ type: 'text', text: 'unsupported' }] };
+      },
+    },
+  };
+}
+
+async function main() {
+  const mock = await runMockOpenVikingServer();
+  installGlobalCindyFetchShim();
+
+  try {
+    await test('config normalization maps snake_case & legacy camelCase safely', async () => {
+      const c1 = normalizeConfig({ endpoint: 'https://example.com///', recall_timeout_ms: 99999, recall_rewrite: true });
+      assert.equal(c1.endpoint, 'https://example.com');
+      assert.equal(c1.recallTimeoutMs, 1900);
+      assert.equal(c1.recallRewrite, true);
+      assert.equal(resolveOvUrl(c1, 'health'), 'https://example.com/health');
+
+      const hdrs = buildOvHeaders({ account: 'a1', user: 'u1', sendIdentityHeaders: false }, { actorPeerId: 'repo-x' });
+      assert.equal(hdrs['X-OpenViking-Account'], undefined);
+      assert.equal(hdrs['X-OpenViking-Actor-Peer'], 'repo-x');
+
+      const hint = detectOvCliConfHint();
+      assert.equal('apiKey' in hint, false);
+      assert.equal('api_key' in hint, false);
+    });
+
+    await test('workspace peerId resolves explicit file & git remote without subprocess', async () => {
+      const tmp = makeTempDir('ov-ws-');
+      const sub = path.join(tmp, 'nested', 'dir');
+      fs.mkdirSync(path.join(tmp, '.openviking'), { recursive: true });
+      fs.mkdirSync(sub, { recursive: true });
+      fs.writeFileSync(path.join(tmp, '.openviking', 'config.json'), JSON.stringify({ version: 1, peer: { id: 'ext-foo-repo' } }));
+
+      const res = resolveWorkspacePeer(sub, true);
+      assert.equal(res.peerId, 'x-ext-foo-repo');
+      assert.equal(resolveWorkspacePeer(sub, false).peerId, '');
+
+      assert.equal(normalizeGitRemote('git@github.com:org/MyRepo.git'), 'github.com/org/myrepo');
+      assert.equal(sanitizePeerId('__self'), 'self');
+      fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    await test('mcp two-stage list_tools returns overview, rules, and self-correction errors', async () => {
+      const overview = formatListToolsResult('', { liveTools: [], liveSource: 'fallback' });
+      assert.ok(overview.structuredContent.categories.length >= 6);
+
+      const memCat = formatListToolsResult('memory', { liveTools: [], liveSource: 'fallback' });
+      assert.ok(memCat.structuredContent.rules.length > 0);
+      assert.ok(memCat.structuredContent.tools.some((t) => t.name === 'ov_commit'));
+
+      const bad = validateToolArgs('read', {}, { required: ['uris'] });
+      assert.equal(bad.ok, false);
+      assert.match(bad.message, /uris/);
+    });
+
+    await test('recall prewarm, fast search, fallback to find, 6h cache, and budget guard', async () => {
+      const cfg = normalizeConfig({ endpoint: mock.baseUrl, recall_timeout_ms: 1400 });
+      const pm = new PrewarmManager();
+      await pm.refresh(cfg, 'peer1');
+      assert.equal(pm.getSnapshot(cfg, 'peer1').hasProfile, true);
+
+      const rm = new RecallManager(pm);
+      const r1 = await rm.recallForContext({ cfg, sessionId: 's1', ovSessionId: 'cd-s1', text: 'How did we configure NAS Cindy?', peerId: 'peer1', budgetMs: 1400 });
+      assert.equal(r1.action, 'context');
+      assert.ok(r1.blocks.some((b) => b.id === 'openviking-profile'));
+      assert.ok(r1.blocks.some((b) => b.id === 'openviking-memory' && b.text.includes('<openviking-context>')));
+      assert.ok(r1.audit.triggerReason && r1.audit.triggerReason.length > 0);
+      assert.ok(Array.isArray(r1.audit.keywords) && r1.audit.keywords.includes('NAS'));
+      assert.equal(r1.audit.items[0].reason, '');
+      assert.equal(r1.audit.items[0].injection, 'unknown');
+      assert.ok(r1.audit.items[0].matchedKeywords.includes('NAS'));
+      assert.equal(rm.getAudit('another-session'), null);
+
+      // Search body must keep query_expansion:"off" & rewrite:"off" inside 2s hook
+      const lastSearchReq = mock.requests.filter((x) => x.url === '/api/v1/search/search').pop();
+      assert.equal(lastSearchReq.body.query_expansion, 'off');
+      assert.equal(lastSearchReq.body.rewrite, 'off');
+      assert.equal(lastSearchReq.body.dedup_turns, 5);
+
+      // Verify /search 500 -> /recall 404 -> /find fallback
+      mock.setSearchMode('fail');
+      const r2 = await rm.recallForContext({ cfg, sessionId: 's1', ovSessionId: 'cd-s1', text: 'Fallback test query?', peerId: 'peer1', budgetMs: 1400 });
+      assert.equal(r2.audit.fallbackUsed, 'find');
+      assert.equal(r2.audit.items[0].injection, 'submitted');
+      mock.setSearchMode('oversized');
+      const capped = await rm.recallForContext({
+        cfg: { ...cfg, recallMaxContentChars: 1000 },
+        sessionId: 'budget', text: 'Check truncated memory entries', budgetMs: 1400,
+      });
+      assert.deepEqual(capped.audit.items.map((item) => item.injection), ['submitted', 'budget']);
+      mock.setSearchMode('ok');
+
+      // Budget guard (< 380ms skips remote search and serves prewarm cleanly)
+      const r3 = await rm.recallForContext({ cfg, sessionId: 's1', ovSessionId: 'cd-s1', text: 'Tight budget check', peerId: 'peer1', budgetMs: 200 });
+      assert.equal(r3.audit.fallbackUsed, 'budget-guard');
+      assert.equal(r3.action, 'context');
+
+      // will-search-memory returns normalized entries
+      const sm = await rm.searchMemoryForHook({ cfg, sessionId: 's1', query: 'fallback', type: 'user', limit: 5 });
+      assert.equal(sm.action, 'memories');
+      assert.equal(sm.entries[0].type, 'user');
+
+      assert.equal(isBypassed({ bypassEngines: 'pi', bypassSessionPatterns: 'tmp-*' }, { engine: 'pi', sessionId: 'a' }), true);
+      assert.equal(estimateTokens('中文测试abcd') > 5, true);
+    });
+
+    await test('capture sanitizer strips injected blocks & triggers backfill + commits', async () => {
+      const cleaned = sanitizeCapturedText('<openviking-context>secret loop</openviking-context>\n<system-reminder>hi</system-reminder>\nReal technical discussion about 25GbE NAS.');
+      assert.equal(cleaned, 'Real technical discussion about 25GbE NAS.');
+      assert.equal(shouldCaptureSanitizedText('收到', 'user').ok, false);
+      assert.equal(shouldCaptureSanitizedText('/compact', 'user').ok, false);
+      assert.equal(shouldCaptureSanitizedText(cleaned, 'user').ok, true);
+
+      const persisted = [];
+      const cap = new CaptureManager({ onPersist: (p) => persisted.push(p) });
+      const cfg = normalizeConfig({ endpoint: mock.baseUrl, commit_token_threshold: 20000, idle_commit_minutes: 30 });
+
+      // Dropped event backfills get_chat_history + captures new message
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        dropped: 2,
+        data: {
+          sessionId: 'sessA',
+          messageId: 'm2',
+          role: 'user',
+          content: '<openviking-context>ignore</openviking-context>Please optimize Cindy OpenViking plugin recall latency.',
+          createdAt: Date.now(),
+          historyCursor: 'c2',
+        },
+      });
+      assert.equal(mock.batchedMessages.some((b) => b.url.includes('cd-sessA')), false);
+      assert.ok(persisted.length > 0);
+
+      const beforeTurnCommit = mock.commits.length;
+      await cap.handleHostEvent(cfg, { name: 'did-turn-end', data: { sessionId: 'sessA' } });
+      assert.ok(mock.batchedMessages.some((b) => b.url.includes('cd-sessA')));
+      assert.equal(mock.commits.length, beforeTurnCommit + 1);
+
+      // A successful threshold commit leaves nothing for compaction or archive.
+      const commitsBefore = mock.commits.length;
+      await cap.handleHostEvent(cfg, {
+        name: 'did-native-recovery',
+        data: { sessionId: 'sessA', engine: 'claude-code', nativeEvent: 'PreCompact' },
+      });
+      await cap.handleHostEvent(cfg, { name: 'did-session-archived', data: { sessionId: 'sessA' } });
+      await cap.handleHostEvent(cfg, { name: 'did-task-state-changed', data: { sessionId: 'sessA', state: { status: 'archived' } } });
+      assert.equal(mock.commits.length, commitsBefore);
+
+      // Idle TTL commit sweep commits stale active session
+      const st = cap.ensureSessionState('sessIdle');
+      st.estPendingTokens = 150;
+      st.lastActivityAt = Date.now() - 35 * 60 * 1000;
+      assert.equal((await cap.sweepIdleAndRetry(cfg)).committed, 0);
+      const sweepRes = await cap.sweepIdleAndRetry(cfg, { startup: true });
+      assert.equal(sweepRes.committed, 1);
+
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        data: { sessionId: 'sessRetry', messageId: 'retry-1', role: 'user', content: 'Verify no partial commit on failed upload' },
+      });
+      const beforeFailedUpload = mock.commits.length;
+      mock.setFailBatch(true);
+      try {
+        const deferred = await cap.flushAndForceCommit(cfg, 'sessRetry');
+        assert.equal(deferred.ok, false);
+        assert.equal(deferred.pending, 1);
+        assert.equal(mock.commits.length, beforeFailedUpload);
+        assert.equal(cap.getSessionStats('sessRetry').sessionPendingMessages, 1);
+      } finally {
+        mock.setFailBatch(false);
+      }
+
+      const noCommitBefore = mock.commits.length;
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        data: { sessionId: 'sessRejected', messageId: 'rejected-1', role: 'user', content: 'Persist this distinct message across a rejected upload.' },
+      });
+      mock.setFailBatch(401);
+      try {
+        const first = await cap.flushAndForceCommit(cfg, 'sessRejected');
+        assert.equal(first.ok, false);
+        assert.equal(first.pending, 1);
+        const saved = JSON.parse(JSON.stringify(cap.pending.filter((item) => item.sessionId === 'sessRejected')));
+        assert.equal(saved.length, 1);
+        const restarted = new CaptureManager();
+        restarted.hydrate({ sessions: [JSON.parse(JSON.stringify(first.session))], pending: saved });
+        await restarted.handleHostEvent(cfg, { name: 'did-session-archived', data: { sessionId: 'sessRejected' } });
+        assert.ok(restarted.pending.some((item) => item.messageId === 'rejected-1'));
+        assert.equal(mock.commits.length, noCommitBefore);
+        mock.setFailBatch(false);
+        const retry = await restarted.flushAndForceCommit(cfg, 'sessRejected');
+        assert.equal(retry.ok, true);
+        assert.equal(restarted.getSessionStats('sessRejected').sessionPendingMessages, 0);
+        assert.equal(mock.commits.length, noCommitBefore + 1);
+        assert.equal(mock.batchedMessages.filter((batch) => batch.url.includes('sessRejected')).length, 1);
+      } finally {
+        mock.setFailBatch(false);
+      }
+    });
+
+    await test('live spawned node/worker.cjs handles JSON-RPC + MCP proxy + UI state', async () => {
+      const workerPath = path.join(PLUGIN_DIR, 'node', 'worker.cjs');
+      // Spawn worker with an injected preload evaluating globalThis.cindy mock over stdio cleanly
+      const preload = `
+        const http = require('node:http');
+        globalThis.cindy = {
+          fetch: async ({ url, method = 'GET', headers = {}, body, timeoutMs = 5000 }) => {
+            const resp = await fetch(url, { method, headers, body });
+            const text = await resp.text();
+            const hdrObj = {};
+            resp.headers.forEach((v, k) => { hdrObj[k] = v; });
+            return { ok: true, status: resp.status, headers: hdrObj, body: text };
+          },
+          host: { call: async (_host, _tool, args) => ({
+            content: [{ type: 'text', text: JSON.stringify({ messages: args.from ? [
+              { id: 'different-row', clientId: 'wrong-client', agentMeta: { turnCompleted: true } },
+              { id: 'progress-1', clientId: 'progress-client', agentMeta: { assistantPhase: 'commentary' } },
+              { id: 'citation-1', clientId: 'citation-client', agentMeta: { assistantPhase: 'final_answer', turnCompleted: true } },
+            ] : [] }) }]
+          }) }
+        };
+        require(${JSON.stringify(workerPath)});
+      `;
+      const child = spawn(process.execPath, ['-e', preload], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const pending = new Map();
+      const notifications = [];
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.id != null && pending.has(msg.id)) {
+            const { resolve, reject } = pending.get(msg.id);
+            pending.delete(msg.id);
+            if (msg.error) reject(new Error(msg.error.message));
+            else resolve(msg.result);
+          } else if (msg.id == null && msg.method) {
+            notifications.push(msg);
+          }
+        }
+      });
+
+      let rpcId = 1;
+      const rpc = (method, params) => new Promise((resolve, reject) => {
+        const id = rpcId++;
+        pending.set(id, { resolve, reject });
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+      const beforeWarmup = mock.requests.length;
+      const initRes = await rpc('ov/init', { config: { endpoint: mock.baseUrl, recall_timeout_ms: 1500 } });
+      assert.equal(initRes.ok, true);
+
+      const warmDeadline = Date.now() + 1500;
+      while (!mock.requests.slice(beforeWarmup).some((request) => request.body?.method === 'tools/list') && Date.now() < warmDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.ok(mock.requests.slice(beforeWarmup).some((request) => request.body?.method === 'tools/list'));
+
+      const healthRes = await rpc('ov/probe-health', {});
+      assert.equal(healthRes.ok, true);
+
+      // Sending a host event after health check must NOT flip statusbar summary to connected:false
+      notifications.length = 0;
+      await rpc('ov/host-event', {
+        name: 'did-message-created',
+        data: { sessionId: 'abc', messageId: 'm-live-1', role: 'user', content: 'Checking OpenViking persistence' },
+      });
+      const statusNotif = notifications.find((n) => n.method === 'ov/status-summary');
+      assert.ok(statusNotif);
+      assert.equal(statusNotif.params.connected, true);
+
+      // refreshHealth:false after prior probe should keep cached ok:true instead of null ("未连通")
+      const uiStateCached = await rpc('ov/ui-state', { sessionId: 'abc', refreshHealth: false });
+      assert.equal(uiStateCached.structuredContent.health.ok, true);
+      assert.equal(uiStateCached.structuredContent.health.cached, true);
+
+      const localDirectory = makeTempDir('ov-locality-test-');
+      const configPath = path.join(localDirectory, '.openviking');
+      fs.mkdirSync(configPath);
+      const peerFile = path.join(configPath, 'workspace.json');
+      try {
+        fs.writeFileSync(peerFile, JSON.stringify({ version: 1, peer: { id: 'matched-local-directory' } }));
+        const local = await rpc('ov/ui-state', { fast: true, workingDir: localDirectory, workdirIsLocal: true });
+        const remote = await rpc('ov/ui-state', { fast: true, workingDir: localDirectory, workdirIsLocal: false });
+        assert.equal(local.structuredContent.workspace.peerId, 'matched-local-directory');
+        assert.equal(remote.structuredContent.workspace.peerId, '');
+        assert.equal(remote.structuredContent.workspace.source, 'remote-skipped');
+      } finally {
+        fs.rmSync(peerFile, { force: true });
+        fs.rmdirSync(configPath);
+        fs.rmdirSync(localDirectory);
+      }
+
+      const searchTool = await rpc('ov/tool', { tool: 'ov_search', args: { query: 'NAS Cindy', mode: 'context' }, sessionContext: { session_id: 'abc' } });
+      assert.equal(searchTool.structuredContent.mockTool, 'search');
+      assert.equal(searchTool.structuredContent.args.mode, 'context');
+      assert.equal('read_content' in searchTool.structuredContent.args, false);
+      assert.equal('target_uri' in searchTool.structuredContent.args, false);
+
+      const scopedSearch = await rpc('ov/tool', { tool: 'ov_search', args: { query: 'NAS Cindy', target_uri: 'viking://~/resources' } });
+      assert.equal(scopedSearch.structuredContent.args.mode, 'list');
+      assert.equal(scopedSearch.structuredContent.args.read_content, true);
+      assert.equal(scopedSearch.structuredContent.args.target_uri, 'viking://~/resources');
+
+      const rememberTool = await rpc('ov/tool', { tool: 'ov_remember', args: { content: 'Always backup SQLite via Cindy library gate' } });
+      assert.equal(rememberTool.structuredContent.mockTool, 'remember');
+      assert.equal(rememberTool.structuredContent.args.messages[0].role, 'user');
+
+      const rememberCreate = await rpc('ov/tool', {
+        tool: 'ov_remember',
+        args: { uri: 'viking://user/default/resources/proj/notes/new-note.md', content: 'First line' },
+      });
+      assert.equal(rememberCreate.structuredContent.mockTool, 'write');
+      assert.equal(rememberCreate.structuredContent.args.mode, 'replace');
+
+      const doctorTool = await rpc('ov/tool', { tool: 'call_tool', args: { name: 'ov_doctor', args: {} }, sessionContext: { session_id: 'abc' } });
+      assert.equal(doctorTool.structuredContent.health.ok, true);
+      assert.equal(doctorTool.structuredContent.mcp.sessionActive, true);
+      assert.ok(doctorTool.structuredContent.mcp.cachedToolCount >= 6);
+      assert.equal(doctorTool.structuredContent.engineMatrix.length, 4);
+
+      const uiState = await rpc('ov/ui-state', { sessionId: 'abc', refreshHealth: true });
+      assert.equal(uiState.structuredContent.findings.length >= 4, true);
+
+      const uiStateFast = await rpc('ov/ui-state', { sessionId: 'abc', refreshHealth: false, fast: true });
+      assert.equal(uiStateFast.structuredContent.health.ok, true);
+      assert.equal(uiStateFast.structuredContent.health.cached, true);
+      assert.equal(uiStateFast.structuredContent.findings.length >= 4, true);
+
+      mock.setSearchMode('oversized');
+      const recall = await rpc('ov/recall-context', { sessionId: 'abc', text: 'Recall NAS Cindy setup' });
+      mock.setSearchMode('ok');
+      const beforeVerdict = await rpc('ov/ui-state', { sessionId: 'abc', fast: true });
+      assert.equal(beforeVerdict.structuredContent.lastRecall, null);
+      const wait = rpc('ov/ui-state', {
+        sessionId: 'abc', fast: true, waitAfter: beforeVerdict.structuredContent.revision,
+      });
+      const wake = await Promise.race([wait.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 80))]);
+      assert.equal(wake, false);
+      await rpc('ov/record-recall-audit', { audit: recall.audit });
+      const changed = await wait;
+      assert.notEqual(changed.structuredContent.revision, beforeVerdict.structuredContent.revision);
+      assert.equal(changed.structuredContent.lastRecall.ts, recall.audit.ts);
+      await rpc('ov/tool', { tool: 'ov_search', args: { query: 'Confirm NAS setup' }, sessionContext: { session_id: 'abc' } });
+      for (const messageId of ['progress-1', 'unknown-row']) {
+        await rpc('ov/host-event', {
+          name: 'did-message-created',
+          data: {
+            sessionId: 'abc', messageId, role: 'assistant',
+            content: `Checking [${recall.audit.items[0].uri}]`, createdAt: new Date().toISOString(),
+          },
+        });
+      }
+      const afterProgress = await rpc('ov/ui-state', { sessionId: 'abc', fast: true });
+      assert.notEqual(afterProgress.structuredContent.lastRecall.replyObserved, true);
+      assert.equal(notifications.some((event) => event.method === 'ov/turn-footer'), false);
+      await rpc('ov/host-event', {
+        name: 'did-message-created',
+        data: {
+          sessionId: 'abc', messageId: 'citation-1', role: 'assistant',
+          content: `Cited [${recall.audit.items[0].uri}]`, createdAt: new Date().toISOString(),
+        },
+      });
+      const cited = await rpc('ov/ui-state', { sessionId: 'abc', fast: true });
+      assert.deepEqual(cited.structuredContent.lastRecall.items[0].referenceEvidence, ['reply']);
+      assert.equal(cited.structuredContent.lastRecall.replyObserved, true);
+      const footer = notifications.find((event) => event.method === 'ov/turn-footer');
+      assert.equal(footer.params.clientId, 'citation-client');
+      assert.match(footer.params.title, /注入 2 条/);
+      assert.match(footer.params.title, /明确引用 1 条/);
+      assert.match(footer.params.title, /读取 1 次/);
+
+      const uiSearch = await rpc('ov/ui-action', { action: 'search', query: 'OpenViking', category: 'memories' });
+      assert.ok(Array.isArray(uiSearch.structuredContent.items) && uiSearch.structuredContent.items.length >= 1);
+      assert.equal(uiSearch.structuredContent.items[0].uri, 'viking://user/test-user/memories/entities/openviking 记忆插件.md');
+      assert.equal(uiSearch.structuredContent.items[0].score, 0.52);
+
+      const uiList = await rpc('ov/ui-action', { action: 'list', category: 'memories' });
+      assert.ok(Array.isArray(uiList.structuredContent.items) && uiList.structuredContent.items.length === 2);
+      assert.equal(uiList.structuredContent.items[0].isDir, true);
+      assert.equal(uiList.structuredContent.items[0].uri, 'viking://~/memories/cases');
+      assert.equal(uiList.structuredContent.items[1].uri, 'viking://user/test-user/memories/entities/openviking 记忆插件.md');
+
+      const uiBrowse = await rpc('ov/ui-action', { action: 'browse', uri: 'viking://~' });
+      assert.ok(Array.isArray(uiBrowse.structuredContent.items) && uiBrowse.structuredContent.items.length >= 1);
+      assert.equal(uiBrowse.structuredContent.items[0].uri, 'viking://~/cases');
+      const missing = await rpc('ov/ui-action', { action: 'browse', uri: 'viking://~/missing' });
+      assert.equal(missing.isError, true);
+      assert.match(missing.content[0].text, /NOT_FOUND/);
+      const empty = await rpc('ov/ui-action', { action: 'browse', uri: 'viking://~/empty' });
+      assert.deepEqual(empty.structuredContent.items, []);
+      const noHits = await rpc('ov/ui-action', { action: 'search', query: 'no hits' });
+      assert.deepEqual(noHits.structuredContent.items, []);
+
+      const invalidRead = await rpc('ov/tool', { tool: 'call_tool', args: { name: 'read', args: { uris: 'not-an-array' } } });
+      assert.equal(invalidRead.isError, true);
+      assert.match(invalidRead.content[0].text, /RULES \(memory\)/);
+      const unexpected = await rpc('ov/tool', { tool: 'call_tool', args: { name: 'unknown_server_tool', args: {} } });
+      assert.equal(unexpected.isError, true);
+      const absent = await rpc('ov/tool', { tool: 'call_tool', args: { name: 'set_acl', args: { uri: 'viking://resources/demo', acl: {} } } });
+      assert.equal(absent.isError, true);
+      const write400 = await rpc('ov/tool', { tool: 'call_tool', args: { name: 'write', args: { uri: 'viking://resources/write-http-400.md', content: 'mock content' } } });
+      assert.equal(write400.isError, true);
+      const dispatched = mock.requests.filter((request) => request.body?.method === 'tools/call').map((request) => request.body.params);
+      assert.equal(dispatched.filter((call) => call.arguments?.uri?.endsWith?.('/write-http-400.md')).length, 1);
+      assert.equal(dispatched.some((call) => call.name === 'unknown_server_tool' || call.name === 'set_acl' || call.arguments?.uris === 'not-an-array'), false);
+
+      const root = await rpc('ov/ui-action', { action: 'browse', uri: 'viking://' });
+      assert.equal(root.structuredContent.items[0].uri, 'viking://user');
+
+      const invoke = (action, args) => rpc('ov/ui-action', { action, ...args });
+      const folder = 'viking://resources/project/';
+      const uri = folder + 'guide 文档.md';
+      for (const [action, output] of [['abstract', '目录摘要'], ['overview', '目录概览']]) {
+        assert.deepEqual((await invoke(action, { uri: folder })).structuredContent, { text: output });
+      }
+      assert.deepEqual((await invoke('get_tags', { uri })).structuredContent.tags, ['topic=notes']);
+      await invoke('set_tags', { uri, mode: 'append', content: 'topic=插件\nlang=zh' });
+      assert.deepEqual(mock.requests.findLast((r) => r.url === '/api/v1/content/set_tags').body, {
+        uri, mode: 'append', tags: ['topic=插件', 'lang=zh'], recursive: false,
+      });
+      const edit = (await invoke('edit_read', { uri })).structuredContent;
+      assert.equal(edit.text, '# 原始正文\n');
+      const saved = await invoke('write', { uri, revision: edit.revision, content: '# 新正文\n' });
+      assert.equal(saved.structuredContent.root_uri, uri);
+      const stale = await invoke('write', { uri, revision: edit.revision, content: '# 过期正文' });
+      assert.equal(stale.isError, true);
+      assert.equal(mock.requests.filter((r) => r.url === '/api/v1/content/write').length, 1);
+      const resource = await invoke('add_resource', { uri: folder, source: 'https://example.com/docs' });
+      assert.equal(resource.structuredContent.task_id, 'import-1');
+      assert.deepEqual(mock.requests.findLast((r) => r.url === '/api/v1/resources').body, {
+        parent: folder, path: 'https://example.com/docs', wait: false,
+      });
+      const upload = await invoke('add_resource', { uri: folder, fileName: '资料.md', content: '# 本地资料\n' });
+      assert.equal(upload.structuredContent.task_id, 'import-1');
+      const multipart = mock.requests.findLast((r) => r.url === '/api/v1/resources/temp_upload');
+      const boundary = multipart.headers['content-type'].split('boundary=')[1];
+      assert.ok(multipart.body.startsWith(`--${boundary}\r\n`));
+      assert.match(multipart.body, /filename="资料\.md"[\s\S]+# 本地资料/);
+      assert.deepEqual(mock.requests.findLast((r) => r.url === '/api/v1/resources').body, {
+        parent: folder, temp_file_id: 'upload-1', wait: false,
+      });
+      const skillData = '---\nname: test\ndescription: Demo\n---\n# Test';
+      const skill = await invoke('add_skill', { content: skillData });
+      assert.equal(skill.structuredContent.task_id, 'skill-1');
+      assert.deepEqual(mock.requests.findLast((r) => r.url === '/api/v1/skills' && r.method === 'POST').body, {
+        data: skillData, target_uri: 'viking://~/skills', wait: false,
+      });
+      const reindex = await invoke('reindex', { uri: folder, mode: 'vectors_only', recursive: true });
+      assert.equal(reindex.structuredContent.task_id, 'index-1');
+      assert.deepEqual(mock.requests.findLast((r) => r.url === '/api/v1/content/reindex').body, {
+        uri: folder, mode: 'vectors_only', recursive: true, force: true, wait: false,
+      });
+      assert.equal((await invoke('task_status', { taskId: 'index-1' })).structuredContent.status, 'completed');
+
+      child.kill();
+    });
+
+    await test('main.js deadline guard & fast uri-guard protect 2s turn budget', async () => {
+      const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
+      const sent = [];
+      const dbBatches = [];
+      const rpcCalls = [];
+      const badgeTitles = [];
+      let hostHandler = null;
+      let hostSettings = { endpoint: mock.baseUrl };
+      const sandbox = {
+        BroadcastChannel: undefined,
+        fetch: async () => ({ ok: true, json: async () => hostSettings }),
+        cindy: {
+          ping: async () => ({}),
+          library: async (req) => {
+            if (req.op === 'open') return { ok: true, state: 'ready' };
+            if (req.op === 'db.open') return { ok: true };
+            if (req.op === 'db.userVersion') return { ok: true, userVersion: 1 };
+            if (req.op === 'db.exec') return { ok: true, rows: [] };
+            if (req.op === 'db.batch') {
+              dbBatches.push(req.statements || []);
+              return { ok: true };
+            }
+            return { ok: false };
+          },
+          ui: {
+            updateContribution: (id, build, target) => {
+              if (typeof build === 'function') badgeTitles.push({ id, ...build(), target });
+            },
+          },
+          node: {
+            request: async ({ method, params }) => {
+              rpcCalls.push({ method, params });
+              if (method === 'ov/recall-context') {
+                // Simulate hung worker beyond 2s deadline
+                await new Promise((r) => setTimeout(r, 2500));
+                return { ok: true, result: { action: 'context', blocks: [{ id: 'late', text: 'late' }] } };
+              }
+              if (method === 'ov/tool') {
+                return { ok: true, result: { content: [{ type: 'text', text: 'ok' }] } };
+              }
+              return { ok: true, result: { ok: true, config: {}, latencyMs: 5 } };
+            },
+          },
+          send: async (msg) => { sent.push(msg); },
+          onHostMessage: (fn) => { hostHandler = fn; },
+        },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        Promise,
+        Map,
+        Set,
+        Date,
+        JSON,
+        Number,
+        String,
+        Array,
+        Object,
+        Math,
+        Boolean,
+        Error,
+      };
+      vm.runInNewContext(mainCode, sandbox, { filename: 'main.js' });
+      assert.equal(typeof hostHandler, 'function');
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 1. Instant uri-guard deny on local Read with viking://
+      await hostHandler({
+        type: 'event',
+        name: 'will-tool-call',
+        hookId: 'h-tool-1',
+        data: { engine: 'claude-code', toolName: 'Read', input: { file_path: 'viking://user/default/memories/a.md' } },
+      });
+      const v1 = sent.find((x) => x.hookId === 'h-tool-1');
+      assert.equal(v1.action, 'tool');
+      assert.equal(v1.tool.decision, 'deny');
+
+      const virtualPath = 'viking://user/default/memories/a.md';
+      for (const [toolName, input, expected] of [
+        ['Write', { file_path: virtualPath, content: 'text' }, 'deny'],
+        ['Edit', { path: virtualPath, old_string: 'old', new_string: '' }, 'deny'],
+        ['Bash', { command: `cat '${virtualPath}'` }, 'deny'],
+        ['Bash', { command: `ov read '${virtualPath}'` }, 'allow'],
+        ['Write', { file_path: 'a.md', content: virtualPath }, 'allow'],
+      ]) {
+        const hookId = `uri-${sent.length}`;
+        await hostHandler({ type: 'event', name: 'will-tool-call', hookId, data: { toolName, input } });
+        const verdict = sent.find((entry) => entry.hookId === hookId);
+        assert.equal(verdict.tool?.decision || verdict.action, expected);
+      }
+
+      const workdir = 'C:\\workspace\\sample-project';
+      for (const workdir_is_local of [true, false]) {
+        await hostHandler({ type: 'tool-call', tool: 'ui_get_state', args: {
+          sessionId: 'same-path', workingDir: workdir,
+          session_context: { session_id: 'same-path', workdir, workdir_is_local },
+        } });
+        assert.equal(rpcCalls.findLast((call) => call.method === 'ov/ui-state').params.workdirIsLocal, workdir_is_local);
+        await hostHandler({ type: 'event', name: 'did-session-switched', data: { sessionId: 'same-path', workdir } });
+        assert.equal(rpcCalls.findLast((call) => call.method === 'ov/host-event').params.data.workdirIsLocal, workdir_is_local);
+      }
+
+      // 2. will-compose-context NEVER exceeds deadline even if worker stalls
+      const t0 = Date.now();
+      await hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-ctx-1',
+        deadline: t0 + 450,
+        data: { sessionId: 's-fast', text: 'hello test' },
+      });
+      const elapsed = Date.now() - t0;
+      const v2 = sent.find((x) => x.hookId === 'h-ctx-1');
+      assert.equal(v2.action, 'allow');
+      assert.ok(elapsed < 440, `verdict took ${elapsed}ms, expected < 440ms`);
+
+      await hostHandler({
+        type: 'ui-consumers',
+        consumers: [{ id: 'turn-ov', sessionId: 's-fast', clientId: 'reply-1' }],
+      });
+      assert.ok(badgeTitles.some((entry) => entry.id === 'turn-ov' && !entry.visible));
+      await hostHandler({
+        type: 'node-notification', method: 'ov/turn-footer',
+        params: { sessionId: 's-fast', clientId: 'reply-1', title: 'OpenViking · 读取 1 次' },
+      });
+      assert.ok(badgeTitles.some((entry) => entry.id === 'turn-ov' && entry.visible && entry.target.clientId === 'reply-1'));
+      hostSettings = { ...hostSettings, native_footer: false, prompt_disclosure: true };
+      await hostHandler({
+        type: 'ui-consumers',
+        consumers: [{ id: 'turn-ov', sessionId: 's-fast', clientId: 'reply-1' }],
+      });
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'turn-ov').at(-1).visible, false);
+      await hostHandler({
+        type: 'event', name: 'will-compose-context', hookId: 'h-disclosure',
+        deadline: Date.now() + 450, data: { sessionId: 's-fast', text: 'disclosure setting' },
+      });
+      const disclosure = sent.find((entry) => entry.hookId === 'h-disclosure');
+      assert.deepEqual(Array.from(disclosure.blocks, (block) => block.id), ['openviking-disclosure']);
+
+      // 3. Cindy delivers node-notification as { type: 'event', name: 'node-notification', method, params }
+      await hostHandler({
+        type: 'event',
+        name: 'node-notification',
+        method: 'ov/persist',
+        params: {
+          upsertSessions: [{ sessionId: 's-db-1', engine: 'agy', workdir: 'C:\\workspace\\sample-project', lastActivityAt: 100 }],
+        },
+      });
+      await hostHandler({
+        type: 'event',
+        name: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: true, latencyMs: 88, recallCount: 3, pendingMessages: 1, working: false },
+      });
+      await hostHandler({
+        type: 'event',
+        name: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: true, latencyMs: 88, recallCount: 3, pendingMessages: 1, working: true },
+      });
+      await hostHandler({
+        type: 'event',
+        name: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: true, latencyMs: 88, recallCount: 3, pendingMessages: 1, working: false },
+      });
+      await hostHandler({
+        type: 'event', name: 'node-notification', method: 'ov/status-summary',
+        params: { connected: null, working: false },
+      });
+      assert.equal(badgeTitles.filter((entry) => entry.id === 'toolbar-ov').at(-1).title, 'OpenViking 🟢');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(dbBatches.length, 1);
+      assert.match(dbBatches[0][0].sql, /INSERT OR REPLACE INTO ov_sessions/);
+      assert.equal(
+        badgeTitles.some((b) => b.id === 'toolbar-ov' && b.title === 'OpenViking 🟢'),
+        true,
+      );
+      assert.equal(
+        badgeTitles.some((b) => b.id === 'toolbar-ov' && b.title.includes('⚪')),
+        true,
+      );
+      await hostHandler({
+        type: 'event',
+        name: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: false, latencyMs: null, pendingMessages: 0, working: false },
+      });
+      assert.equal(
+        badgeTitles.some((b) => b.id === 'toolbar-ov' && b.title.includes('离线') && b.title.includes('🔴')),
+        true,
+      );
+
+      await hostHandler({ type: 'ui-consumers' });
+      assert.equal(badgeTitles.filter((b) => b.id === 'toolbar-ov').length >= 2, true);
+
+      // 4. Cindy injects host session_context into args.session_context
+      await hostHandler({
+        type: 'tool-call',
+        callId: 'tc-1',
+        tool: 'ov_search',
+        args: {
+          query: 'test',
+          session_context: { session_id: 's-ctx-9', workdir: 'C:\\workspace\\sample-project', workdir_is_local: true, workdir_is_read_only: false },
+        },
+      });
+      const toolRpc = rpcCalls.find((c) => c.method === 'ov/tool');
+      assert.equal(toolRpc.params.sessionContext.session_id, 's-ctx-9');
+      assert.equal(toolRpc.params.sessionContext.workdir, 'C:\\workspace\\sample-project');
+      assert.equal('session_context' in toolRpc.params.args, false);
+    });
+
+    console.log(`\nALL ${passed} TEST SUITES PASSED`);
+  } finally {
+    await mock.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -1,0 +1,711 @@
+'use strict';
+
+const { parseListSetting } = require('./config.cjs');
+const {
+  getSystemStatus,
+  listFs,
+  readContent,
+  listSkills,
+  searchContext,
+  recallContext,
+  findMemories,
+} = require('./ov-http.cjs');
+
+const PREWARM_TTL_MS = 8 * 60 * 1000;
+const RECALL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const RECALL_CACHE_MAX_ENTRIES = 64;
+const CINDY_MAX_CONTEXT_CHARS = 28000; // safe margin below Cindy's 32768 JSON wrapper cap
+const CINDY_MAX_MEMORY_CHARS = 30000;
+
+function estimateTokens(text) {
+  if (!text) return 0;
+  let cjk = 0;
+  const s = String(text);
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 0x3000) cjk++;
+  }
+  const other = s.length - cjk;
+  return Math.ceil(cjk * 1.5 + other / 4);
+}
+
+function globToRegex(glob) {
+  let re = '^';
+  const pat = String(glob || '');
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i];
+    if (ch === '*') {
+      if (pat[i + 1] === '*') {
+        re += '.*';
+        i++;
+      } else {
+        re += '[^/]*';
+      }
+    } else if (/[.+?^${}()|[\]\\]/.test(ch)) {
+      re += '\\' + ch;
+    } else {
+      re += ch;
+    }
+  }
+  re += '$';
+  return new RegExp(re, 'i');
+}
+
+function isBypassed(cfg, { sessionId = '', engine = '', workdir = '' } = {}) {
+  const bypassedEngines = parseListSetting(cfg?.bypassEngines).map((e) => e.toLowerCase());
+  if (engine && bypassedEngines.includes(String(engine).toLowerCase())) {
+    return true;
+  }
+  const patterns = parseListSetting(cfg?.bypassSessionPatterns);
+  if (patterns.length === 0) return false;
+  const slashDir = typeof workdir === 'string' && workdir.includes('\\') ? workdir.replace(/\\/g, '/') : '';
+  const haystacks = [sessionId, workdir, slashDir].filter(Boolean);
+  for (const pat of patterns) {
+    try {
+      const re = globToRegex(pat);
+      if (haystacks.some((h) => re.test(String(h)))) return true;
+    } catch {
+      // ignore invalid user glob
+    }
+  }
+  return false;
+}
+
+function sanitizeWrapperTags(body) {
+  return String(body || '')
+    .replace(/<\/?relevant-memor(?:y|ies)\b[^>]*>/gi, 'legacy-memory-tag')
+    .replace(/<\/?openviking-context\b[^>]*>/gi, 'openviking-context-tag');
+}
+
+function elideProfileText(content, maxChars = 2800) {
+  const text = String(content || '').trim();
+  if (!text || text.length <= maxChars) return text;
+  const lines = text.split('\n');
+  if (lines.length <= 12) return text.slice(0, maxChars).trimEnd() + '\n... [profile truncated]';
+  const head = lines.slice(0, 6).join('\n');
+  const marker = '\n... [profile middle elided] ...\n';
+  const remaining = Math.max(200, maxChars - head.length - marker.length);
+  const tailLines = [];
+  let used = 0;
+  for (let i = lines.length - 1; i >= 6; i--) {
+    const cost = lines[i].length + 1;
+    if (used + cost > remaining) break;
+    tailLines.unshift(lines[i]);
+    used += cost;
+  }
+  if (tailLines.length === 0) return text.slice(0, maxChars).trimEnd() + '\n... [profile truncated]';
+  return head + marker + tailLines.join('\n');
+}
+
+function inferCindyMemoryType(item, requestedType) {
+  if (requestedType && ['user', 'feedback', 'project', 'reference'].includes(requestedType)) {
+    return requestedType;
+  }
+  const uri = String(item?.uri || '').toLowerCase();
+  const cat = String(item?.category || item?.type || '').toLowerCase();
+  if (uri.includes('/preferences/') || cat === 'preferences' || cat === 'profile') return 'user';
+  if (uri.includes('/experiences/') || uri.includes('/cases/') || cat === 'experiences' || cat === 'cases') return 'feedback';
+  if (uri.includes('/entities/') || uri.includes('/resources/') || cat === 'entities' || cat === 'resources') return 'reference';
+  return 'project';
+}
+
+const STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'what', 'when', 'where', 'which', 'about',
+  'into', 'please', 'help', 'check', 'make', 'sure', 'could', 'would', 'should', 'can', 'will', 'how', 'why',
+  '为什么', '怎么', '如何', '什么', '能否', '可以', '看看', '一下', '这个', '那个', '现在', '目前', '同时',
+  '应该', '需要', '必须', '但是', '然后', '或者', '还是', '因为', '所以', '进行', '完成', '测试', '继续',
+  '好的', '收到', '如果', '已经', '没有', '显示', '似乎', '之类', '一个', '这样',
+]);
+
+function extractRecallKeywords(query = '', serverStats = null) {
+  const seen = new Set();
+  const out = [];
+  const pushTerm = (term) => {
+    const clean = typeof term === 'string' ? term.trim() : '';
+    if (!clean || clean.length < 2) return;
+    const lower = clean.toLowerCase();
+    if (STOPWORDS.has(lower) || STOPWORDS.has(clean)) return;
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    out.push(clean.slice(0, 32));
+  };
+
+  if (serverStats && typeof serverStats === 'object') {
+    for (const k of [serverStats.keywords, serverStats.queries, serverStats.terms]) {
+      if (Array.isArray(k)) {
+        for (const t of k) pushTerm(t);
+      } else if (typeof k === 'string') {
+        for (const t of k.split(/[,，\s]+/)) pushTerm(t);
+      }
+    }
+  }
+
+  const text = String(query || '').slice(0, 600);
+  for (const m of text.matchAll(/[a-zA-Z0-9][a-zA-Z0-9_.:/-]{1,30}/g)) {
+    pushTerm(m[0]);
+    if (out.length >= 8) return out;
+  }
+  const cjkParts = text
+    .split(/[\s,，。！？；：、“”‘’（）()\[\]{}<>《》/|\\、·…\d a-zA-Z_.:-]+/)
+    .filter((p) => p && p.length >= 2);
+  for (const part of cjkParts) {
+    // Trim common leading/trailing function chars to expose meaningful nouns/verbs
+    const stripped = part.replace(/^(请|帮我|查看|把|将|按|在|用|从|向|和|与|的|了)+|(的|了|吗|呢|吧|中|里|下)+$/g, '');
+    pushTerm(stripped || part);
+    if (out.length >= 8) break;
+  }
+  return out.slice(0, 8);
+}
+
+function buildTriggerReason({ source, fallbackUsed, rewriteState, hasProfile, error }) {
+  if (rewriteState === 'no_relevant') {
+    return '服务端 Query Rewrite 判定本轮对话无需注入历史记忆';
+  }
+  if (fallbackUsed === 'budget-guard') {
+    return '剩余时间不足，跳过远端检索' + (hasProfile ? '，仅注入预热画像' : '');
+  }
+  if (fallbackUsed === 'short-query') {
+    return '用户输入较短，跳过远端语义检索' + (hasProfile ? '，仅保留画像预热' : '');
+  }
+  if (fallbackUsed === 'cache-6h') {
+    return '远端搜索超时或不可达，命中 6 小时本地记忆缓存兜底';
+  }
+  if (fallbackUsed === 'recall') {
+    return '上下文检索降级至 /api/v1/search/recall 语义匹配';
+  }
+  if (fallbackUsed === 'find') {
+    return '上下文检索降级至 /api/v1/search/find 记忆向量检索';
+  }
+  if (source === 'search') {
+    return '发送前自动触发语义检索（score >= 0.35 · context/coding）';
+  }
+  return error ? '远端检索失败，未找到可用缓存' : '本轮未触发语义召回';
+}
+
+class PrewarmManager {
+  constructor() {
+    this.cache = new Map();
+    this.inflight = new Map();
+    this.userSpaceByEndpoint = new Map();
+  }
+
+  cacheKey(cfg, peerId) {
+    return `${cfg.endpoint}::${cfg.account || ''}::${cfg.user || ''}::${peerId || ''}`;
+  }
+
+  getSnapshot(cfg, peerId = '') {
+    const entry = this.cache.get(this.cacheKey(cfg, peerId));
+    return entry || null;
+  }
+
+  getFreshOrTrigger(cfg, peerId = '') {
+    const key = this.cacheKey(cfg, peerId);
+    const entry = this.cache.get(key);
+    const now = Date.now();
+    if (!entry || now - entry.fetchedAt > PREWARM_TTL_MS) {
+      void this.refresh(cfg, peerId);
+    }
+    return entry || null;
+  }
+
+  async resolveUserSpace(cfg, peerId = '') {
+    const epKey = `${cfg.endpoint}::${cfg.account || ''}::${cfg.user || ''}`;
+    if (this.userSpaceByEndpoint.has(epKey)) return this.userSpaceByEndpoint.get(epKey);
+
+    let fallback = cfg.user || 'default';
+    try {
+      const st = await getSystemStatus(cfg, 3000);
+      if (st.ok && typeof st.result?.user === 'string' && st.result.user.trim()) {
+        fallback = st.result.user.trim();
+      }
+      const ls = await listFs(cfg, 'viking://user&output=original'.replace('&', '%26'), 3000);
+      if (ls.ok && Array.isArray(ls.result)) {
+        const dirs = ls.result
+          .filter((e) => e && e.isDir && typeof e.name === 'string')
+          .map((e) => e.name.trim())
+          .filter((n) => n && !n.startsWith('.') && n !== 'memories' && n !== 'skills');
+        if (dirs.includes(fallback)) {
+          this.userSpaceByEndpoint.set(epKey, fallback);
+          return fallback;
+        }
+        if (dirs.includes('default')) {
+          this.userSpaceByEndpoint.set(epKey, 'default');
+          return 'default';
+        }
+        if (dirs.length === 1) {
+          this.userSpaceByEndpoint.set(epKey, dirs[0]);
+          return dirs[0];
+        }
+      }
+    } catch {
+      // fall back cleanly
+    }
+    this.userSpaceByEndpoint.set(epKey, fallback);
+    return fallback;
+  }
+
+  async refresh(cfg, peerId = '') {
+    const key = this.cacheKey(cfg, peerId);
+    if (this.inflight.has(key)) return this.inflight.get(key);
+
+    const job = (async () => {
+      try {
+        const space = await this.resolveUserSpace(cfg, peerId);
+        const profileUri = `viking://user/${space}/memories/profile.md`;
+        const prefsUri = `viking://user/${space}/memories/preferences`;
+
+        const [profileRes, prefsRes, skillsRes] = await Promise.all([
+          readContent(cfg, profileUri, 3000).catch(() => ({ ok: false })),
+          listFs(cfg, prefsUri, 3000).catch(() => ({ ok: false })),
+          listSkills(cfg, 3000).catch(() => ({ ok: false })),
+        ]);
+
+        const parts = [];
+        if (profileRes.ok && typeof profileRes.result === 'string' && profileRes.result.trim()) {
+          parts.push(`<user-profile>\n${sanitizeWrapperTags(elideProfileText(profileRes.result, 2400))}\n</user-profile>`);
+        }
+
+        if (prefsRes.ok && Array.isArray(prefsRes.result) && prefsRes.result.length > 0) {
+          const lines = prefsRes.result
+            .filter((item) => item && !item.isDir && item.name)
+            .slice(0, 12)
+            .map((item) => `- ${item.rel_path || item.name}${item.abstract ? ': ' + item.abstract.trim() : ''}`);
+          if (lines.length > 0) {
+            parts.push(`<user-preferences>\n${lines.join('\n')}\n</user-preferences>`);
+          }
+        }
+
+        const rawSkills = skillsRes.ok
+          ? (Array.isArray(skillsRes.result)
+              ? skillsRes.result
+              : (Array.isArray(skillsRes.result?.skills) ? skillsRes.result.skills : []))
+          : [];
+        const skillNames = [];
+        if (rawSkills.length > 0) {
+          const lines = rawSkills
+            .filter((s) => s && (s.name || s.uri))
+            .slice(0, 16)
+            .map((s) => {
+              const name = String(s.name || s.uri).trim();
+              skillNames.push(name);
+              const desc = s.description ? ` — ${String(s.description).trim().slice(0, 120)}` : '';
+              return `- ${name}${desc}`;
+            });
+          if (lines.length > 0) {
+            parts.push(`<available-skills>\n${lines.join('\n')}\n</available-skills>`);
+          }
+        }
+
+        const entry = {
+          fetchedAt: Date.now(),
+          space,
+          peerId,
+          blockText: parts.join('\n\n').slice(0, 4800),
+          skillCount: skillNames.length,
+          hasProfile: parts.some((p) => p.startsWith('<user-profile>')),
+          lastError: '',
+        };
+        this.cache.set(key, entry);
+        return entry;
+      } catch (err) {
+        const prev = this.cache.get(key) || {
+          fetchedAt: Date.now() - PREWARM_TTL_MS + 60000,
+          space: 'default',
+          peerId,
+          blockText: '',
+          skillCount: 0,
+          hasProfile: false,
+        };
+        prev.lastError = err instanceof Error ? err.message : String(err);
+        this.cache.set(key, prev);
+        return prev;
+      } finally {
+        this.inflight.delete(key);
+      }
+    })();
+
+    this.inflight.set(key, job);
+    return job;
+  }
+
+  hydrateFromList(entries = []) {
+    if (!Array.isArray(entries)) return;
+    for (const item of entries) {
+      if (item && item.cacheKey && item.blockText !== undefined) {
+        this.cache.set(item.cacheKey, item);
+      }
+    }
+  }
+}
+
+class RecallManager {
+  constructor(prewarmManager) {
+    this.prewarm = prewarmManager || new PrewarmManager();
+    this.resultCache = new Map();
+    this.auditsBySession = new Map();
+    this.latestAudit = null;
+  }
+
+  hydrate({ audits = [], resultCache = [], prewarms = [] } = {}) {
+    if (Array.isArray(audits)) {
+      for (const item of audits) {
+        if (item && item.sessionId) {
+          this.auditsBySession.set(item.sessionId, item);
+          if (!this.latestAudit || (item.ts || 0) >= (this.latestAudit.ts || 0)) {
+            this.latestAudit = item;
+          }
+        }
+      }
+    }
+    if (Array.isArray(resultCache)) {
+      const now = Date.now();
+      for (const entry of resultCache) {
+        if (entry && entry.key && entry.expiresAt > now) {
+          this.resultCache.set(entry.key, entry);
+        }
+      }
+    }
+    this.prewarm.hydrateFromList(prewarms);
+  }
+
+  getAudit(sessionId = '') {
+    return sessionId ? this.auditsBySession.get(sessionId) || null : this.latestAudit;
+  }
+
+  storeAudit(audit) {
+    if (audit.sessionId && (this.getAudit(audit.sessionId)?.ts || 0) > audit.ts) return;
+    if (audit.sessionId) this.auditsBySession.set(audit.sessionId, audit);
+    if (!this.latestAudit || this.latestAudit.ts <= audit.ts) this.latestAudit = audit;
+  }
+
+  putCache(key, items, renderedText) {
+    if (this.resultCache.size >= RECALL_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.resultCache.keys().next().value;
+      if (oldestKey) this.resultCache.delete(oldestKey);
+    }
+    const entry = {
+      key,
+      items,
+      renderedText,
+      expiresAt: Date.now() + RECALL_CACHE_TTL_MS,
+      cachedAt: Date.now(),
+    };
+    this.resultCache.set(key, entry);
+    return entry;
+  }
+
+  getValidCache(key) {
+    const hit = this.resultCache.get(key);
+    if (!hit) return null;
+    if (hit.expiresAt <= Date.now()) {
+      this.resultCache.delete(key);
+      return null;
+    }
+    return hit;
+  }
+
+  buildSearchCacheKey(cfg, ovSessionId, peerId, query) {
+    const q = String(query || '').trim().toLowerCase().slice(0, 200);
+    return `${cfg.endpoint}::${peerId || ''}::${ovSessionId || ''}::${q}`;
+  }
+
+  formatContextBlock(renderedText, items = [], maxChars = 12000) {
+    let body = String(renderedText || '').trim();
+    if (!body && Array.isArray(items) && items.length > 0) {
+      body = items
+        .map((it) => {
+          const uri = it.uri ? `[${it.uri}] ` : '';
+          const txt = String(it.text || it.content || it.abstract || it.overview || '').trim();
+          return `- ${uri}${txt}`;
+        })
+        .filter((line) => line.length > 3)
+        .join('\n');
+    }
+    if (!body) return '';
+    body = sanitizeWrapperTags(body);
+    if (body.length > maxChars) {
+      body = body.slice(0, maxChars - 24).trimEnd() + '\n... [context truncated]';
+    }
+    return [
+      '<openviking-context>',
+      'Relevant memory from OpenViking (historical context from past sessions/notes; verify against current files and use ov_search / ov_read when deeper details are needed).',
+      body,
+      '</openviking-context>',
+    ].join('\n');
+  }
+
+  /**
+   * 2-second hard-capped recall path for Cindy `will-compose-context`.
+   */
+  async recallForContext({ cfg, sessionId = '', ovSessionId = '', text = '', peerId = '', engine = '', workdir = '', budgetMs = 1500, recordAudit = true } = {}) {
+    const startedAt = Date.now();
+    if (!cfg || !cfg.enabled || !cfg.recallEnabled) {
+      return { action: 'allow', blocks: [], audit: null };
+    }
+    if (isBypassed(cfg, { sessionId, engine, workdir })) {
+      return { action: 'allow', blocks: [], audit: null };
+    }
+
+    const prewarmEntry = this.prewarm.getFreshOrTrigger(cfg, peerId);
+    const query = String(text || '').trim();
+    const hardLimit = Math.min(Number(cfg.recallMaxContentChars) || 12000, CINDY_MAX_CONTEXT_CHARS);
+    const prewarmChars = prewarmEntry && prewarmEntry.blockText ? prewarmEntry.blockText.length : 0;
+    const recallCharCap = Math.max(1500, hardLimit - prewarmChars - 300);
+
+    const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1500, Number(budgetMs) || 1500));
+    const cacheKey = this.buildSearchCacheKey(cfg, ovSessionId, peerId, query);
+
+    let source = 'none';
+    let fallbackUsed = '';
+    let renderedText = '';
+    let items = [];
+    let errorMsg = '';
+    let serverStats = null;
+    let rewriteState = '';
+
+    if (query.length >= 2 && reqTimeout >= 380) {
+      const searchBody = {
+        query: query.slice(0, 2000),
+        mode: 'context',
+        purpose: 'coding',
+        limit: cfg.recallLimit || 8,
+        score_threshold: 0.35,
+        // Disable 5s expansion fuse inside Cindy's 2s hook unless rewrite is explicitly requested.
+        query_expansion: 'off',
+        rewrite: cfg.recallRewrite ? 'auto' : 'off',
+        ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
+      };
+
+      const res = await searchContext(cfg, searchBody, peerId, Math.max(350, reqTimeout));
+      if (res.ok && res.result) {
+        source = 'search';
+        const r = res.result;
+        serverStats = r.stats && typeof r.stats === 'object' ? r.stats : null;
+        rewriteState = String(r.stats?.rewrite || '').toLowerCase();
+        if (rewriteState !== 'no_relevant') {
+          renderedText = String(r.digest || '').trim() || String(r.rendered || '').trim();
+          items = Array.isArray(r.entries) ? r.entries : [];
+        }
+        if (renderedText || items.length > 0) {
+          this.putCache(cacheKey, items, renderedText);
+        }
+      } else {
+        errorMsg = res.error?.message || `HTTP ${res.status || 0}`;
+        const elapsed = Date.now() - startedAt;
+        const leftMs = reqTimeout - elapsed;
+        if (leftMs >= 420 && (!res.status || res.status === 404 || res.status === 405 || res.status === 422 || res.status >= 500)) {
+          const recRes = await recallContext(
+            cfg,
+            { query: query.slice(0, 2000), max_chars: recallCharCap, min_score: 0.35, render: true },
+            peerId,
+            Math.max(350, leftMs),
+          );
+          if (recRes.ok && recRes.result) {
+            source = 'recall';
+            fallbackUsed = 'recall';
+            renderedText = String(recRes.result.rendered || '').trim();
+            items = Array.isArray(recRes.result.entries) ? recRes.result.entries : [];
+            if (renderedText || items.length > 0) this.putCache(cacheKey, items, renderedText);
+          }
+        }
+        if (source === 'none') {
+          const finalLeft = reqTimeout - (Date.now() - startedAt);
+          if (finalLeft >= 400) {
+            const findRes = await findMemories(
+              cfg,
+              { query: query.slice(0, 2000), target_uri: 'viking://~/memories', limit: cfg.recallLimit || 8, read_content: true },
+              peerId,
+              Math.max(350, finalLeft),
+            );
+            if (findRes.ok && findRes.result) {
+              source = 'find';
+              fallbackUsed = 'find';
+              const list = findRes.result.memories || findRes.result.entries || findRes.result.items || [];
+              items = Array.isArray(list) ? list : [];
+              if (items.length > 0) this.putCache(cacheKey, items, '');
+            }
+          }
+        }
+        if (source === 'none') {
+          const cached = this.getValidCache(cacheKey);
+          if (cached) {
+            source = 'cache-6h';
+            fallbackUsed = 'cache-6h';
+            items = cached.items || [];
+            renderedText = cached.renderedText || '';
+          }
+        }
+      }
+    } else {
+      fallbackUsed = reqTimeout < 380 ? 'budget-guard' : 'short-query';
+    }
+
+    const blocks = [];
+    let totalChars = 0;
+
+    if (prewarmEntry && prewarmEntry.blockText) {
+      const blockText = prewarmEntry.blockText.slice(0, 4800);
+      blocks.push({ id: 'openviking-profile', text: blockText });
+      totalChars += blockText.length;
+    }
+
+    const memBlockText = this.formatContextBlock(renderedText, items, Math.min(recallCharCap, CINDY_MAX_CONTEXT_CHARS - totalChars));
+    if (memBlockText && totalChars + memBlockText.length <= CINDY_MAX_CONTEXT_CHARS) {
+      blocks.push({ id: 'openviking-memory', text: memBlockText });
+      totalChars += memBlockText.length;
+    }
+
+    const keywords = extractRecallKeywords(query, serverStats);
+    const rewrittenQuery = String(serverStats?.rewritten_query || serverStats?.rewrittenQuery || '').trim();
+    const triggerReason = buildTriggerReason({
+      source,
+      fallbackUsed,
+      rewriteState,
+      hasProfile: Boolean(prewarmEntry && prewarmEntry.blockText),
+      error: errorMsg,
+    });
+
+    const fullMemory = this.formatContextBlock(renderedText, items, Infinity);
+    const sentMemory = blocks.find((block) => block.id === 'openviking-memory')?.text || '';
+    const normalizedItems = items.slice(0, 25).map((it) => {
+      const uri = String(it.uri || '');
+      const preview = String(it.text || it.content || it.abstract || it.overview || uri || '').slice(0, 160);
+      const score = typeof it.score === 'number' ? Number(it.score.toFixed(3)) : null;
+      const detail = String(it.detail || it.tier || '');
+      const haystack = `${uri}\n${preview}`.toLowerCase();
+      const matchedKeywords = keywords.filter((kw) => haystack.includes(kw.toLowerCase()));
+      const reason = [it.match_reason, it.reason]
+        .find((value) => typeof value === 'string' && value.trim())?.trim() || '';
+      const injection = mentionsUri(sentMemory, uri) ? 'submitted'
+        : mentionsUri(fullMemory, uri) ? 'budget'
+          : 'unknown';
+      return {
+        uri,
+        category: String(it.category || it.type || 'memory'),
+        score,
+        detail,
+        matchedKeywords,
+        reason,
+        injection,
+        preview,
+      };
+    });
+
+    const audit = {
+      ts: Date.now(),
+      startedAt,
+      sessionId,
+      ovSessionId,
+      peerId,
+      trigger: 'will-compose-context',
+      triggerReason,
+      keywords,
+      rewrittenQuery,
+      rewrite: cfg.recallRewrite ? 'auto' : 'off',
+      latencyMs: Date.now() - startedAt,
+      source,
+      fallbackUsed,
+      error: errorMsg,
+      count: normalizedItems.length,
+      blockChars: totalChars,
+      estimatedTokens: estimateTokens(blocks.map((b) => b.text).join('\n')),
+      hasProfile: Boolean(prewarmEntry && prewarmEntry.blockText),
+      queryPreview: query.slice(0, 140),
+      items: normalizedItems,
+    };
+
+    if (recordAudit) this.storeAudit(audit);
+
+    return {
+      action: blocks.length > 0 ? 'context' : 'allow',
+      blocks,
+      audit,
+    };
+  }
+
+  /**
+   * 1.5s bounded search handler for Cindy `will-search-memory`.
+   */
+  async searchMemoryForHook({ cfg, sessionId = '', query = '', type = '', limit = 10, peerId = '', engine = '', workdir = '', budgetMs = 1150 } = {}) {
+    if (!cfg || !cfg.enabled || !cfg.recallEnabled) {
+      return { action: 'allow', entries: [] };
+    }
+    if (isBypassed(cfg, { sessionId, engine, workdir })) {
+      return { action: 'allow', entries: [] };
+    }
+    const q = String(query || '').trim();
+    if (!q) return { action: 'allow', entries: [] };
+
+    const cappedLimit = Math.max(1, Math.min(50, Number(limit) || 10));
+    const timeoutMs = Math.max(350, Math.min(1200, Number(budgetMs) || 1150));
+
+    let targetUri = 'viking://~/memories';
+    if (type === 'user') targetUri = 'viking://~/memories/preferences';
+    else if (type === 'feedback') targetUri = 'viking://~/memories/experiences';
+    else if (type === 'reference') targetUri = 'viking://~/memories/entities';
+
+    const res = await findMemories(
+      cfg,
+      { query: q.slice(0, 2000), target_uri: targetUri, limit: cappedLimit, read_content: true },
+      peerId,
+      timeoutMs,
+    );
+
+    if (!res.ok || !res.result) {
+      return { action: 'allow', entries: [] };
+    }
+
+    const rawList = res.result.memories || res.result.entries || res.result.items || [];
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      return { action: 'allow', entries: [] };
+    }
+
+    const entries = [];
+    let usedChars = 0;
+
+    for (let i = 0; i < rawList.length && entries.length < 50; i++) {
+      const item = rawList[i];
+      if (!item || typeof item !== 'object') continue;
+      const uri = String(item.uri || `ov-${i}`);
+      const id = uri.slice(0, 128);
+      const title = String(item.title || uri.split('/').pop() || 'OpenViking Memory').slice(0, 256);
+      const memType = inferCindyMemoryType(item, type);
+      const rawContent = String(item.text || item.content || item.abstract || item.overview || uri).trim();
+      if (!rawContent) continue;
+
+      const remaining = CINDY_MAX_MEMORY_CHARS - usedChars;
+      if (remaining < 32) break;
+      const content = rawContent.slice(0, remaining);
+      entries.push({ id, title, type: memType, content });
+      usedChars += content.length;
+    }
+
+    return {
+      action: entries.length > 0 ? 'memories' : 'allow',
+      entries,
+    };
+  }
+}
+
+function mentionsUri(text, uri) {
+  if (!uri || !uri.startsWith('viking://')) return false;
+  let from = 0;
+  while (from < text.length) {
+    const index = text.indexOf(uri, from);
+    if (index === -1) return false;
+    from = index + uri.length;
+    if (from === text.length || /[\s"'\x60\])>，。]/.test(text[from])) return true;
+  }
+  return false;
+}
+
+module.exports = {
+  PREWARM_TTL_MS,
+  RECALL_CACHE_TTL_MS,
+  estimateTokens,
+  isBypassed,
+  sanitizeWrapperTags,
+  elideProfileText,
+  PrewarmManager,
+  RecallManager,
+  mentionsUri,
+};

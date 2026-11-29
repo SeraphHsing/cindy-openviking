@@ -1,0 +1,59 @@
+{
+  "name": "OpenViking Memory",
+  "description": "Offers automatic memory recall in tasks with OpenViking enabled, plus conversation capture, repository and skill access, and connection diagnostics.",
+  "whenToUse": "Use when recalling user preferences or past decisions across sessions, searching OpenViking memories or virtual files (viking://), storing experience skills or project rules, or saving insights from the current conversation.",
+  "tools": {
+    "ov_search": {
+      "description": "Search OpenViking long-term memories, virtual resources, rules, and past experiences.",
+      "parameters": {
+        "/properties/query": { "description": "Natural language query or rule task context." },
+        "/properties/mode": { "description": "Search mode: context, memory, skill, rule, or experience." },
+        "/properties/target_uri": { "description": "Optional root viking:// URI filter." },
+        "/properties/limit": { "description": "Maximum entries to return (1-25)." }
+      }
+    },
+    "ov_remember": {
+      "description": "Save a durable user preference, fact, or project decision into OpenViking long-term memory.",
+      "parameters": {
+        "/properties/content": { "description": "Clear, concise memory content to store." },
+        "/properties/uri": { "description": "Optional target viking:// memory path." }
+      }
+    },
+    "ov_read": {
+      "description": "Read a viking:// virtual file or list/tree directory entries.",
+      "parameters": {
+        "/properties/uri": { "description": "Valid viking:// URI." },
+        "/properties/mode": { "description": "read (content), list (directory), or tree." },
+        "/properties/offset": { "description": "Optional line or character offset for read." },
+        "/properties/limit": { "description": "Optional read line/item limit." }
+      }
+    },
+    "list_tools": {
+      "description": "List available OpenViking MCP server and orchestration tools. Omit category for category overview; pass category for tool schemas and RULES.",
+      "parameters": {
+        "/properties/category": { "description": "Category name from the overview." }
+      }
+    },
+    "call_tool": {
+      "description": "Execute a specific OpenViking tool returned by list_tools.",
+      "parameters": {
+        "/properties/name": { "description": "Exact tool name from list_tools." },
+        "/properties/args": { "description": "JSON arguments object for the operation." }
+      }
+    }
+  },
+  "network": {
+    "secrets": {
+      "ov_api_key": {
+        "label": "OpenViking API Key",
+        "hint": "API Key for cloud OpenViking (api.vikingdb.cn-beijing.volces.com). Can be imported from ~/.openviking/ovcli.conf in settings."
+      }
+    },
+    "connections": {
+      "ov_custom": {
+        "label": "Custom OpenViking Server (HTTPS)",
+        "hint": "Add custom self-hosted HTTPS OpenViking domain and API Key pairs."
+      }
+    }
+  }
+}

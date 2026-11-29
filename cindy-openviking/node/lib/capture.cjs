@@ -1,0 +1,599 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const {
+  getSession,
+  sendSessionMessagesBatch,
+  sendSessionMessage,
+  commitSession,
+} = require('./ov-http.cjs');
+const { estimateTokens, isBypassed } = require('./recall.cjs');
+
+const BATCH_LIMIT = 100;
+const MAX_SEEN_KEYS = 4000;
+
+const ACK_RE = /^(?:ok|okay|k|yes|yep|no|nope|thanks|thank you|thx|done|收到|好的|好|嗯|可以|继续|不用|不需要|没了|好了)[.!?。！？\s]*$/i;
+const SLASH_COMMAND_RE = /^\/[a-z0-9_-]{1,64}\b/i;
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text || '')).digest('hex');
+}
+
+function oneLine(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+function hasEnoughSignal(text) {
+  const cjk = text.match(/[\u3400-\u9fff]/g)?.length || 0;
+  const alnum = text.match(/[a-z0-9]/gi)?.length || 0;
+  return cjk >= 4 || alnum >= 6 || text.length >= 12;
+}
+
+function isPunctuationOnly(text) {
+  return !/[\p{L}\p{N}\u3400-\u9fff]/u.test(text);
+}
+
+/**
+ * Strip injected OpenViking wrappers, Cindy system reminders, and metadata headers
+ * before sending messages back to OpenViking so memory recall never feeds on itself.
+ */
+function sanitizeCapturedText(text) {
+  let value = String(text || '');
+  value = value
+    .replace(/\u0000/g, '')
+    .replace(/<openviking-context\b[^>]*>[\s\S]*?<\/openviking-context>/gi, ' ')
+    .replace(/<user-profile\b[^>]*>[\s\S]*?<\/user-profile>/gi, ' ')
+    .replace(/<user-preferences\b[^>]*>[\s\S]*?<\/user-preferences>/gi, ' ')
+    .replace(/<available-skills\b[^>]*>[\s\S]*?<\/available-skills>/gi, ' ')
+    .replace(/<relevant-memor(?:y|ies)\b[^>]*>[\s\S]*?<\/relevant-memor(?:y|ies)>/gi, ' ')
+    .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, ' ')
+    .replace(/<!--\s*ov:[\s\S]*?-->/gi, ' ')
+    .replace(/^[ \t]*\[Subagent Context\][^\n]*$/gim, ' ')
+    .replace(/^\s*Sender\s*\([^)]+\)\s*```[\s\S]*?```\s*/gim, ' ')
+    .replace(/^\s*Conversation (?:metadata|info):\s*```[\s\S]*?```\s*/gim, ' ')
+    .replace(/^\s*More detail: use the OpenViking MCP .*$/gim, ' ')
+    .replace(/^[ \t]*\[\d{4}-\d{2}-\d{2}[T ][-+0-9:.Z]{5,35}\][ \t]*/gm, '');
+
+  return value
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function extractTextFromCindyContent(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const chunks = [];
+    for (const part of content) {
+      if (!part) continue;
+      if (typeof part === 'string') {
+        chunks.push(part);
+      } else if (typeof part === 'object') {
+        if (typeof part.text === 'string') chunks.push(part.text);
+        else if (typeof part.content === 'string') chunks.push(part.content);
+        else if (typeof part.output === 'string') chunks.push(part.output);
+        else if (part.name && part.attachment_index !== undefined) {
+          chunks.push(`[attachment: ${part.name}]`);
+        } else if (part.type === 'tool_use' || part.tool_name || part.name) {
+          const name = part.tool_name || part.name || 'tool';
+          chunks.push(`[tool-call ${name}]`);
+        }
+      }
+    }
+    return chunks.join('\n');
+  }
+  if (content && typeof content === 'object') {
+    if (typeof content.text === 'string') return content.text;
+    if (typeof content.content === 'string') return content.content;
+    try {
+      return JSON.stringify(content);
+    } catch {
+      return String(content);
+    }
+  }
+  return '';
+}
+
+function normalizeRole(role) {
+  const r = String(role || '').toLowerCase();
+  if (r === 'user' || r === 'tool_result' || r === 'tool') return 'user';
+  if (r === 'assistant' || r === 'tool_use') return 'assistant';
+  return '';
+}
+
+function shouldCaptureSanitizedText(sanitized, role, maxLength = 24000) {
+  if (!sanitized) return { ok: false, text: '' };
+  const text = sanitized.length > maxLength ? sanitized.slice(0, maxLength - 16) + '\n[truncated]' : sanitized;
+  const compact = oneLine(text);
+  const isToolSummary = /^\[tool-(?:call|result)\b/i.test(compact);
+
+  if (!isToolSummary && role === 'user' && SLASH_COMMAND_RE.test(compact)) return { ok: false, text: '' };
+  if (!isToolSummary && ACK_RE.test(compact)) return { ok: false, text: '' };
+  if (!isToolSummary && isPunctuationOnly(compact)) return { ok: false, text: '' };
+  if (!isToolSummary && !hasEnoughSignal(compact)) return { ok: false, text: '' };
+  if (/^\[cindy-openviking\]/i.test(compact)) return { ok: false, text: '' };
+
+  return { ok: true, text };
+}
+
+function isRetryableFailure(res) {
+  const status = Number(res?.status || 0);
+  if (!status) return true;
+  if (status === 408 || status === 429 || status >= 500) return true;
+  return false;
+}
+
+class CaptureManager {
+  constructor({ onPersist } = {}) {
+    this.onPersist = typeof onPersist === 'function' ? onPersist : () => {};
+    this.sessions = new Map();
+    this.pending = []; // array of queued messages across sessions
+    this.seenKeys = new Set();
+    this.sessionLocks = new Map();
+    this.flushInFlight = false;
+  }
+
+  hydrate({ sessions = [], pending = [] } = {}) {
+    this.sessions.clear();
+    this.pending = [];
+    this.seenKeys.clear();
+    for (const s of sessions) {
+      if (s && s.sessionId) {
+        this.sessions.set(s.sessionId, s);
+      }
+    }
+    for (const m of pending) {
+      if (m && m.msgKey && m.sessionId) {
+        this.pending.push(m);
+        this.trackSeen(m.msgKey);
+      }
+    }
+  }
+
+  trackSeen(key) {
+    if (!key) return;
+    if (this.seenKeys.size >= MAX_SEEN_KEYS) {
+      const first = this.seenKeys.values().next().value;
+      if (first) this.seenKeys.delete(first);
+    }
+    this.seenKeys.add(key);
+  }
+
+  ovSessionId(sessionId) {
+    const s = String(sessionId || '').trim();
+    return s.startsWith('cd-') ? s : `cd-${s}`;
+  }
+
+  ensureSessionState(sessionId, meta = {}) {
+    if (!sessionId) return null;
+    let st = this.sessions.get(sessionId);
+    if (!st) {
+      st = {
+        sessionId,
+        ovSessionId: this.ovSessionId(sessionId),
+        engine: meta.engine || '',
+        workdir: meta.workdir || '',
+        peerId: meta.peerId || '',
+        historyCursor: '',
+        lastMessageId: '',
+        estPendingTokens: 0,
+        serverPendingTokens: 0,
+        commitCount: 0,
+        lastActivityAt: Date.now(),
+        lastCommitAt: 0,
+        state: 'active',
+        lastError: '',
+      };
+      this.sessions.set(sessionId, st);
+    } else {
+      if (meta.engine) st.engine = meta.engine;
+      if (meta.workdir) st.workdir = meta.workdir;
+      if (typeof meta.peerId === 'string') st.peerId = meta.peerId;
+    }
+    return st;
+  }
+
+  getSessionStats(sessionId = '') {
+    const sid = sessionId || '';
+    const st = sid ? this.sessions.get(sid) : null;
+    const sessionPending = sid
+      ? this.pending.filter((m) => m.sessionId === sid).length
+      : this.pending.length;
+    return {
+      totalSessions: this.sessions.size,
+      totalPendingMessages: this.pending.length,
+      sessionPendingMessages: sessionPending,
+      currentSession: st || null,
+    };
+  }
+
+  listSessionsSummary(limit = 20) {
+    const arr = Array.from(this.sessions.values()).sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+    return arr.slice(0, limit).map((s) => ({
+      ...s,
+      queuedCount: this.pending.filter((m) => m.sessionId === s.sessionId).length,
+    }));
+  }
+
+  async withSessionLock(sessionId, fn) {
+    const prev = this.sessionLocks.get(sessionId) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.catch(() => {});
+    this.sessionLocks.set(sessionId, tail);
+    try {
+      return await run;
+    } finally {
+      if (this.sessionLocks.get(sessionId) === tail) {
+        this.sessionLocks.delete(sessionId);
+      }
+    }
+  }
+
+  enqueueRawMessage(cfg, sessionState, rawMsg) {
+    const sessionId = sessionState.sessionId;
+    const role = normalizeRole(rawMsg.role);
+    if (!role) return false;
+
+    const rawText = extractTextFromCindyContent(rawMsg.content);
+    const sanitized = sanitizeCapturedText(rawText);
+    const checked = shouldCaptureSanitizedText(sanitized, role);
+    if (!checked.ok) return false;
+
+    const contentHash = sha256(`${role}\n${checked.text}`);
+    const messageId = String(rawMsg.messageId || rawMsg.id || '');
+    const msgKey = messageId ? `${sessionId}:${messageId}:${contentHash.slice(0, 12)}` : `${sessionId}:${contentHash}`;
+
+    if (this.seenKeys.has(msgKey)) return false;
+
+    const item = {
+      msgKey,
+      sessionId,
+      messageId,
+      role,
+      contentClean: checked.text,
+      contentHash,
+      peerId: sessionState.peerId || '',
+      createdAt: Number(rawMsg.createdAt) || Date.now(),
+      attempts: 0,
+      nextRetryAt: 0,
+    };
+
+    this.trackSeen(msgKey);
+    this.pending.push(item);
+
+    if (rawMsg.historyCursor) sessionState.historyCursor = String(rawMsg.historyCursor);
+    if (messageId) sessionState.lastMessageId = messageId;
+    sessionState.lastActivityAt = Math.max(sessionState.lastActivityAt || 0, item.createdAt);
+    sessionState.state = 'active';
+
+    this.onPersist({
+      upsertSessions: [sessionState],
+      upsertPending: [item],
+    });
+    return true;
+  }
+
+  async backfillGap(cfg, sessionState) {
+    if (typeof globalThis.cindy?.host?.call !== 'function') return 0;
+    try {
+      const args = {
+        session_ids: [sessionState.sessionId],
+        roles: ['user', 'assistant', 'tool_use', 'tool_result', 'error'],
+        order: 'asc',
+        limit: 100,
+      };
+      if (sessionState.historyCursor) args.cursor = sessionState.historyCursor;
+      const res = await globalThis.cindy.host.call('cindy_helper', 'get_chat_history', args);
+      if (!res || res.isError) return 0;
+      const textBlock = Array.isArray(res.content) ? res.content.find((b) => b && b.type === 'text') : null;
+      if (!textBlock || !textBlock.text) return 0;
+      let parsed;
+      try {
+        parsed = JSON.parse(textBlock.text);
+      } catch {
+        return 0;
+      }
+      const rows = Array.isArray(parsed) ? parsed : (parsed.messages || parsed.rows || parsed.items || []);
+      let added = 0;
+      for (const row of rows) {
+        if (this.enqueueRawMessage(cfg, sessionState, {
+          messageId: row.messageId || row.id,
+          role: row.role,
+          content: row.content,
+          createdAt: row.createdAt,
+          historyCursor: row.historyCursor || row.cursor,
+        })) {
+          added++;
+        }
+      }
+      return added;
+    } catch {
+      return 0;
+    }
+  }
+
+  async handleHostEvent(cfg, event, peerResolver) {
+    if (!cfg || !cfg.enabled || !cfg.captureEnabled) return;
+    const { name, dropped, data = {} } = event || {};
+    const sessionId = String(data.sessionId || '').trim();
+    if (!sessionId) return;
+
+    const peer = typeof peerResolver === 'function' ? peerResolver(data.workdir || '') : { peerId: '' };
+    const st = this.ensureSessionState(sessionId, {
+      engine: data.engine || data.agent || '',
+      workdir: data.workdir || '',
+      peerId: peer.peerId || '',
+    });
+    if (!st) return;
+
+    if (isBypassed(cfg, { sessionId, engine: st.engine, workdir: st.workdir })) {
+      return;
+    }
+
+    if (Number(dropped) > 0) {
+      await this.backfillGap(cfg, st);
+    }
+
+    if (name === 'did-message-created') {
+      this.enqueueRawMessage(cfg, st, data);
+      return;
+    }
+
+    if (name === 'did-turn-end') {
+      if (!(Number(dropped) > 0) && st.historyCursor) await this.backfillGap(cfg, st);
+      await this.flushAndMaybeCommit(cfg, sessionId);
+      return;
+    }
+
+    if (name === 'did-native-recovery') {
+      const ne = String(data.nativeEvent || '');
+      if (ne === 'PreCompact' || ne === 'contextCompaction' || ne === 'compaction_start') {
+        await this.backfillGap(cfg, st);
+        await this.flushAndForceCommit(cfg, sessionId, { reason: `native-recovery:${ne}` });
+      }
+      return;
+    }
+
+    if (name === 'did-session-archived') {
+      await this.backfillGap(cfg, st);
+      await this.flushAndForceCommit(cfg, sessionId, { reason: 'did-session-archived', markArchived: true });
+      return;
+    }
+
+    if (name === 'did-task-state-changed') {
+      const status = String(data.state?.status || '').toLowerCase();
+      st.lastActivityAt = Date.now();
+      if (status === 'archived') {
+        await this.backfillGap(cfg, st);
+        await this.flushAndForceCommit(cfg, sessionId, { reason: 'task-archived', markArchived: true });
+      } else if (['completed', 'error', 'cancelled', 'interrupted'].includes(status) &&
+        this.pending.some((item) => item.sessionId === sessionId)) {
+        await this.flushAndMaybeCommit(cfg, sessionId);
+      } else {
+        this.onPersist({ upsertSessions: [st] });
+      }
+    }
+  }
+
+  buildWirePayload(item) {
+    const body = {
+      role: item.role,
+      parts: [{ type: 'text', text: item.contentClean }],
+    };
+    if (item.peerId) body.peer_id = item.peerId;
+    return body;
+  }
+
+  async flushSessionLocked(cfg, sessionId, { retryNow = false } = {}) {
+    const st = this.sessions.get(sessionId);
+    if (!st) return { sent: 0, tokensAdded: 0 };
+
+    const now = Date.now();
+    const ready = [];
+    for (const item of this.pending) {
+      if (item.sessionId !== sessionId) continue;
+      if (!retryNow && item.nextRetryAt > now) break;
+      ready.push(item);
+    }
+    if (ready.length === 0) return { sent: 0, tokensAdded: 0 };
+
+    let totalSent = 0;
+    let totalTokens = 0;
+    let deliveryError = '';
+    const deliveredKeys = [];
+
+    for (let i = 0; i < ready.length; i += BATCH_LIMIT) {
+      const slice = ready.slice(i, i + BATCH_LIMIT);
+      const wireMsgs = slice.map((m) => this.buildWirePayload(m));
+      let res = await sendSessionMessagesBatch(cfg, st.ovSessionId, wireMsgs, st.peerId, 15000);
+
+      if (!res.ok && (res.status === 404 || res.status === 405)) {
+        // Fallback serial delivery when server lacks batch endpoint or route
+        let serialOk = true;
+        for (let j = 0; j < slice.length; j++) {
+          const singleRes = await sendSessionMessage(cfg, st.ovSessionId, wireMsgs[j], st.peerId, 10000);
+          if (singleRes.ok) {
+            totalSent++;
+            totalTokens += estimateTokens(slice[j].contentClean);
+            deliveredKeys.push(slice[j].msgKey);
+          } else {
+            this.scheduleRetry(slice.slice(j), singleRes);
+            deliveryError = singleRes.error?.message || `HTTP ${singleRes.status || 0}`;
+            serialOk = false;
+            break;
+          }
+        }
+        if (!serialOk) break;
+        continue;
+      }
+
+      if (res.ok) {
+        totalSent += slice.length;
+        for (const m of slice) {
+          totalTokens += estimateTokens(m.contentClean);
+          deliveredKeys.push(m.msgKey);
+        }
+      } else {
+        this.scheduleRetry(slice, res);
+        deliveryError = res.error?.message || `HTTP ${res.status || 0}`;
+        break;
+      }
+    }
+
+    if (deliveredKeys.length > 0) {
+      const dropSet = new Set(deliveredKeys);
+      this.pending = this.pending.filter((m) => !dropSet.has(m.msgKey));
+      st.estPendingTokens = (st.estPendingTokens || 0) + totalTokens;
+      st.lastError = deliveryError;
+      this.onPersist({
+        deletePendingKeys: deliveredKeys,
+        upsertPending: ready.filter((item) => this.pending.includes(item)),
+        upsertSessions: [st],
+      });
+    } else {
+      st.lastError = deliveryError;
+      this.onPersist({
+        upsertPending: ready.filter((item) => this.pending.includes(item)),
+        upsertSessions: [st],
+      });
+    }
+
+    return { sent: totalSent, tokensAdded: totalTokens, deliveryError };
+  }
+
+  scheduleRetry(items, res) {
+    const retryable = isRetryableFailure(res);
+    const now = Date.now();
+    for (const item of items) {
+      item.attempts = (item.attempts || 0) + 1;
+      const delayMs = retryable ? 5000 * 2 ** Math.min(item.attempts - 1, 6) : 300000;
+      item.nextRetryAt = now + Math.min(300000, delayMs);
+    }
+  }
+
+  async commitLocked(cfg, sessionId, { keepRecentCount = 0, reason = 'manual', markArchived = false } = {}) {
+    const st = this.ensureSessionState(sessionId);
+    if (!st) return { ok: false, error: 'Missing sessionId' };
+
+    if (markArchived) {
+      st.state = 'archived';
+      this.onPersist({ upsertSessions: [st] });
+    }
+    const retryNow = reason === 'manual' || reason === 'manual-tool' || reason === 'manual-ui';
+    const { deliveryError } = await this.flushSessionLocked(cfg, sessionId, { retryNow });
+    const pending = this.pending.filter((item) => item.sessionId === sessionId).length;
+    if (pending) {
+      const failure = deliveryError || st.lastError;
+      const detail = failure ? `（${failure}）` : '';
+      return { ok: false, error: `还有 ${pending} 条消息待上传${detail}，提交已暂缓。`, pending, session: st };
+    }
+    if (deliveryError) return { ok: false, error: `消息上传失败，提交已暂缓：${deliveryError}`, session: st };
+    if (!(st.estPendingTokens > 0 || st.serverPendingTokens > 0)) {
+      return { ok: true, skipped: true, result: { skipped: true, reason: 'no-pending-messages' }, session: st };
+    }
+
+    const res = await commitSession(cfg, st.ovSessionId, keepRecentCount, st.peerId, 30000);
+    if (res.ok) {
+      const skipped = res.result?.status === 'skipped' || res.result?.archived === false;
+      if (keepRecentCount === 0) {
+        st.estPendingTokens = 0;
+        st.serverPendingTokens = 0;
+      } else {
+        const meta = await getSession(cfg, st.ovSessionId, false, 4000);
+        if (meta.ok && typeof meta.result?.pending_tokens === 'number') {
+          st.estPendingTokens = meta.result.pending_tokens;
+          st.serverPendingTokens = meta.result.pending_tokens;
+        }
+      }
+      if (!skipped) {
+        st.commitCount = (st.commitCount || 0) + 1;
+        st.lastCommitAt = Date.now();
+      }
+      st.lastError = '';
+      if (markArchived) st.state = 'archived';
+      else if (reason === 'idle-ttl') st.state = 'idle_committed';
+      this.onPersist({ upsertSessions: [st] });
+      return { ok: true, skipped, result: res.result, session: st };
+    }
+
+    st.lastError = res.error?.message || `Commit HTTP ${res.status || 0}`;
+    if (markArchived) st.state = 'archived';
+    this.onPersist({ upsertSessions: [st] });
+    return { ok: false, status: res.status, error: st.lastError, session: st };
+  }
+
+  async flushAndMaybeCommit(cfg, sessionId) {
+    return await this.withSessionLock(sessionId, async () => {
+      const { deliveryError } = await this.flushSessionLocked(cfg, sessionId);
+      const st = this.sessions.get(sessionId);
+      if (!st) return { flushed: true, committed: false };
+      if (deliveryError || !(st.estPendingTokens || 0) || this.pending.some((item) => item.sessionId === sessionId)) {
+        return { flushed: true, committed: false };
+      }
+
+      const threshold = Number(cfg.commitTokenThreshold) || 20000;
+      const meta = await getSession(cfg, st.ovSessionId, false, 4000);
+      if (!meta.ok || typeof meta.result?.pending_tokens !== 'number') return { flushed: true, committed: false };
+      st.serverPendingTokens = meta.result.pending_tokens;
+      st.estPendingTokens = st.serverPendingTokens;
+      this.onPersist({ upsertSessions: [st] });
+      if ((st.estPendingTokens || 0) < threshold) return { flushed: true, committed: false };
+
+      const commitRes = await this.commitLocked(cfg, sessionId, { keepRecentCount: 0, reason: 'token-threshold' });
+      return { flushed: true, committed: commitRes.ok && !commitRes.skipped, commitRes };
+    });
+  }
+
+  async flushAndForceCommit(cfg, sessionId, opts = {}) {
+    return await this.withSessionLock(sessionId, async () => {
+      return await this.commitLocked(cfg, sessionId, opts);
+    });
+  }
+
+  async sweepIdleAndRetry(cfg, { startup = false } = {}) {
+    if (!cfg || !cfg.enabled || !cfg.captureEnabled || this.flushInFlight) return { swept: 0, committed: 0 };
+    this.flushInFlight = true;
+    const now = Date.now();
+    const idleMs = Math.max(5, Number(cfg.idleCommitMinutes) || 30) * 60 * 1000;
+    let swept = 0;
+    let committed = 0;
+
+    try {
+      const sessionIds = new Set([
+        ...this.pending.filter((m) => startup || m.attempts > 0).map((m) => m.sessionId),
+        ...Array.from(this.sessions.values())
+          .filter((s) => (s.estPendingTokens || 0) > 0 &&
+            (s.state === 'archived' || (startup && s.state === 'active' && now - (s.lastActivityAt || 0) >= idleMs)))
+          .map((s) => s.sessionId),
+      ]);
+
+      for (const sid of sessionIds) {
+        await this.withSessionLock(sid, async () => {
+          const st = this.sessions.get(sid);
+          if (!st || isBypassed(cfg, { sessionId: sid, engine: st.engine, workdir: st.workdir })) return;
+          swept++;
+          const { deliveryError } = await this.flushSessionLocked(cfg, sid);
+          const remainingForSid = this.pending.some((m) => m.sessionId === sid);
+          const archived = st.state === 'archived';
+          const startupIdle = startup && st.state === 'active' && now - (st.lastActivityAt || 0) >= idleMs;
+          if (!deliveryError && !remainingForSid && (st.estPendingTokens || 0) > 0 && (archived || startupIdle)) {
+            const res = await this.commitLocked(cfg, sid, { keepRecentCount: 0, reason: 'idle-ttl', markArchived: archived });
+            if (res.ok && !res.skipped) committed++;
+          }
+        });
+      }
+      return { swept, committed };
+    } finally {
+      this.flushInFlight = false;
+    }
+  }
+}
+
+module.exports = {
+  BATCH_LIMIT,
+  sanitizeCapturedText,
+  extractTextFromCindyContent,
+  normalizeRole,
+  shouldCaptureSanitizedText,
+  CaptureManager,
+};
