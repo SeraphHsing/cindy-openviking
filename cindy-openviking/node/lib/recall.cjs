@@ -192,14 +192,16 @@ class PrewarmManager {
     this.userSpaceByEndpoint = new Map();
   }
 
-  cacheKey(cfg, peerId) {
-    return `${connectionScope(cfg)}:${peerId}`;
+  cacheKey(cfg) {
+    return connectionScope(cfg);
   }
 
   invalidateScope(scope) {
     this.userSpaceByEndpoint.delete(scope);
     for (const map of [this.cache, this.inflight]) {
-      for (const key of map.keys()) if (key.startsWith(scope + ':')) map.delete(key);
+      for (const key of map.keys()) {
+        if (key === scope || key.startsWith(scope + ':')) map.delete(key);
+      }
     }
   }
 
@@ -273,6 +275,9 @@ class PrewarmManager {
         if ([profileRes, prefsRes, skillsRes].some(authRejected)) {
           this.invalidateScope(connectionScope(cfg));
           return null;
+        }
+        if (!profileRes.ok && !prefsRes.ok && !skillsRes.ok) {
+          return this.cache.get(key) || null;
         }
 
         const parts = [];

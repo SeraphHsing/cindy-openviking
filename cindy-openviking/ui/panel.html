@@ -807,6 +807,55 @@ pre.viewer {
     })();
     let browsePaused = false;
     let followedActivityAt = 0;
+    let stateOwnerKey = '';
+    let latestKnownActiveTarget = null;
+
+    function getSessionOwnerKey() {
+      return JSON.stringify([selectedPeerId || '', getSessionId() || '']);
+    }
+
+    function clearSessionScopedState({ clearHealth = false } = {}) {
+      stateOwnerKey = '';
+      stateSignature = '';
+      if (state) {
+        state = {
+          ...state,
+          ...(clearHealth ? { health: { ok: null } } : {}),
+          workspace: null,
+          lastRecall: null,
+          capture: null,
+          sessionServerMeta: null,
+          sessionPolicy: null,
+        };
+      }
+    }
+
+    function updateLatestKnownActiveTarget(candidate, { authoritative = false } = {}) {
+      if (!candidate || !candidate.sessionId) return;
+      const nextAt = Number(candidate.at) || 0;
+      const prevAt = Number(latestKnownActiveTarget?.at) || 0;
+      if (authoritative || !latestKnownActiveTarget || candidate.running || nextAt >= prevAt) {
+        latestKnownActiveTarget = {
+          peerId: String(candidate.peerId || '').trim(),
+          peerName: String(candidate.peerName || '').trim(),
+          sessionId: String(candidate.sessionId || '').trim(),
+          title: String(candidate.title || '').trim(),
+          workdir: String(candidate.workdir || '').trim(),
+          at: nextAt,
+          running: Boolean(candidate.running),
+        };
+      }
+    }
+
+    function isMatchingActiveTarget(peerId, sessionId) {
+      if (!sessionId || !latestKnownActiveTarget?.sessionId) return false;
+      return String(peerId || '').trim() === String(latestKnownActiveTarget.peerId || '').trim() &&
+        String(sessionId || '').trim() === String(latestKnownActiveTarget.sessionId || '').trim();
+    }
+
+    function isInternalDialogueWorkdir(wdir) {
+      return /[/\\]dialogues[/\\]\d{4}-\d{2}-\d{2}[/\\][0-9a-f-]{8,}$/i.test(String(wdir || '').trim());
+    }
 
     function saveAutoFollowPref(val) {
       autoFollow = Boolean(val);
@@ -980,8 +1029,10 @@ pre.viewer {
       const boundSid = getBoundTaskSessionId();
       const sid = getSessionId();
       const title = boundSid ? cindyCtx.context?.task?.title : selectedSessionTitle;
-      const wdir = getWorkingDir();
-      const peer = state?.workspace?.peerId ? ` · peer: ${state.workspace.peerId}` : '';
+      const rawWdir = getWorkingDir();
+      const wdir = isInternalDialogueWorkdir(rawWdir) ? '' : rawWdir;
+      const stateMatchesCurrent = stateOwnerKey === getSessionOwnerKey();
+      const peer = stateMatchesCurrent && state?.workspace?.peerId ? ` · peer: ${state.workspace.peerId}` : '';
       const devPrefix = selectedPeerId ? `[远程设备：${selectedPeerName || selectedPeerId.slice(0, 8)}] ` : '';
       if (sid) {
         $('#scope-info').textContent = `${devPrefix}当前对话：${title || sid}${peer}${wdir ? ' · ' + wdir : ''}`;
@@ -1294,12 +1345,17 @@ pre.viewer {
 
         card.append(top, meta);
         const openSession = () => {
-          browsePaused = true;
+          if (autoFollow && isMatchingActiveTarget(selectedPeerId, s.sessionId)) {
+            browsePaused = false;
+            followedActivityAt = Math.max(followedActivityAt, Number(latestKnownActiveTarget?.at) || 0);
+          } else {
+            browsePaused = true;
+          }
           selectedSessionId = s.sessionId;
           selectedSessionTitle = displayTitle;
           selectedSessionWorkdir = s.workdir || '';
           saveLastSelection();
-          stateSignature = '';
+          clearSessionScopedState();
           updateScopeLine(app.getHostContext() ?? {});
           renderDeviceBar();
           switchTab('recall');
@@ -1370,8 +1426,9 @@ pre.viewer {
       selectedSessionId = nextSessionId;
       selectedSessionTitle = candidate.title || nextSessionId;
       selectedSessionWorkdir = candidate.workdir || '';
+      updateLatestKnownActiveTarget(candidate);
       saveLastSelection();
-      stateSignature = '';
+      clearSessionScopedState({ clearHealth: peerChanged });
       updateScopeLine(app.getHostContext() ?? {});
       renderDeviceBar();
       if (fromStartup || activeTab === 'sessions') {
@@ -1398,6 +1455,7 @@ pre.viewer {
           if (showFeedback) showToast('近 5 分钟内暂无活跃对话（已保持自动跟随，有新对话时将自动切换）。');
           return false;
         }
+        updateLatestKnownActiveTarget(best, { authoritative: true });
         if (onlyIfNewer && Number(best.at || 0) <= followedActivityAt &&
             String(best.peerId || '') === selectedPeerId && String(best.sessionId || '') === selectedSessionId) {
           return false;
@@ -1421,7 +1479,7 @@ pre.viewer {
       selectedSessionId = '';
       selectedSessionTitle = '';
       selectedSessionWorkdir = '';
-      stateSignature = '';
+      clearSessionScopedState({ clearHealth: true });
       panelRevision = '';
       repoLoadedOnce = false;
       lastKnownHealth = null;
@@ -1759,12 +1817,17 @@ pre.viewer {
             d.tabIndex = 0;
             d.setAttribute('role', 'button');
             const openThis = () => {
-              browsePaused = true;
+              if (autoFollow && isMatchingActiveTarget(selectedPeerId, s.sessionId)) {
+                browsePaused = false;
+                followedActivityAt = Math.max(followedActivityAt, Number(latestKnownActiveTarget?.at) || 0);
+              } else {
+                browsePaused = true;
+              }
               selectedSessionId = s.sessionId;
               selectedSessionTitle = displayTitle;
               selectedSessionWorkdir = s.workdir || cat?.workdir || '';
               saveLastSelection();
-              stateSignature = '';
+              clearSessionScopedState();
               updateScopeLine(app.getHostContext() ?? {});
               renderDeviceBar();
               switchTab('recall');
@@ -1873,15 +1936,26 @@ pre.viewer {
         if (unchanged) return { changed: false };
         const signature = JSON.stringify(snapshot);
         state = next;
+        stateOwnerKey = getSessionOwnerKey();
+        const liveTarget = next.latestCrossDeviceActive || (next.activeHint?.sessionId
+          ? { peerId: selectedPeerId, peerName: selectedPeerName, ...next.activeHint }
+          : null);
+        if (liveTarget?.sessionId) {
+          updateLatestKnownActiveTarget(liveTarget, { authoritative: Boolean(next.latestCrossDeviceActive) });
+          if (!getBoundTaskSessionId() && autoFollow && browsePaused && selectedSessionId &&
+              isMatchingActiveTarget(selectedPeerId, selectedSessionId)) {
+            browsePaused = false;
+            followedActivityAt = Math.max(followedActivityAt, Number(liveTarget.at) || 0);
+          }
+        }
         if (signature !== stateSignature) {
           stateSignature = signature;
           if (!selectedPeerId) savePanelCaches(sid, state);
           renderAll();
+        } else {
+          renderDeviceBar();
         }
         if (!getBoundTaskSessionId() && autoFollow && !browsePaused) {
-          const liveTarget = next.latestCrossDeviceActive || (next.activeHint?.sessionId
-            ? { peerId: selectedPeerId, peerName: selectedPeerName, ...next.activeHint }
-            : null);
           if (liveTarget?.sessionId && Number(liveTarget.at || 0) > followedActivityAt) {
             const differs = String(liveTarget.peerId || '') !== selectedPeerId || String(liveTarget.sessionId || '') !== selectedSessionId;
             if (differs) {
@@ -2722,7 +2796,7 @@ pre.viewer {
       selectedSessionId = '';
       selectedSessionTitle = '';
       selectedSessionWorkdir = '';
-      stateSignature = '';
+      clearSessionScopedState();
       updateScopeLine(app.getHostContext() ?? {});
       renderDeviceBar();
       switchTab('sessions');
@@ -2806,11 +2880,8 @@ pre.viewer {
         draftReferences.clear();
         clearDraftReferenceStatus();
         viewedScope = scope;
-        stateSignature = '';
-        if (state) {
-          state = { ...state, workspace: null, lastRecall: null, prewarm: null, capture: null, sessionServerMeta: null };
-          renderAll();
-        }
+        clearSessionScopedState();
+        if (state) renderAll();
         void refreshState(false, { fast: true, silent: true });
       }
       const revision = app.getHostContext()?.cindy?.draft?.revision;
@@ -2844,7 +2915,15 @@ pre.viewer {
       }
       const cachedPanel = readJsonStorage(PANEL_CACHE_KEY);
       if (cachedPanel) {
-        state = { ...cachedPanel, lastRecall: null };
+        state = {
+          ...cachedPanel,
+          workspace: null,
+          lastRecall: null,
+          capture: null,
+          sessionServerMeta: null,
+          sessionPolicy: null,
+        };
+        stateOwnerKey = '';
         renderAll();
       }
     } catch {}
@@ -2859,12 +2938,14 @@ pre.viewer {
             const discovered = await callTool('ui_memory_action', { action: 'discover_active', subscribe: true });
             if (Array.isArray(discovered?.peers)) knownPeers = discovered.peers;
             if (discovered?.best?.sessionId) {
+              updateLatestKnownActiveTarget(discovered.best, { authoritative: true });
               selectedPeerId = String(discovered.best.peerId || '').trim();
               selectedPeerName = String(discovered.best.peerName || (selectedPeerId ? selectedPeerId.slice(0, 8) : '')).trim();
               selectedSessionId = String(discovered.best.sessionId || '').trim();
               selectedSessionTitle = String(discovered.best.title || selectedSessionId).trim();
               selectedSessionWorkdir = String(discovered.best.workdir || '').trim();
               followedActivityAt = Number(discovered.best.at) || Date.now();
+              clearSessionScopedState({ clearHealth: Boolean(selectedPeerId) });
               saveLastSelection();
               autoFocused = true;
             }
@@ -2881,6 +2962,7 @@ pre.viewer {
               selectedSessionId = String(savedSel.sessionId || '').trim();
               selectedSessionTitle = String(savedSel.sessionTitle || selectedSessionId).trim();
               selectedSessionWorkdir = String(savedSel.sessionWorkdir || '').trim();
+              clearSessionScopedState({ clearHealth: Boolean(selectedPeerId) });
               if (selectedPeerId) {
                 void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
               }
@@ -2903,6 +2985,7 @@ pre.viewer {
         const sessionCache = readJsonStorage(`${PANEL_CACHE_KEY}:${sid}`);
         if (sessionCache) {
           state = sessionCache;
+          stateOwnerKey = getSessionOwnerKey();
           renderAll();
         }
       }

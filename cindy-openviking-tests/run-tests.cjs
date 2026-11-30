@@ -339,6 +339,9 @@ async function main() {
       const pm = new PrewarmManager();
       await pm.refresh(cfg, 'peer1');
       assert.equal(pm.getSnapshot(cfg, 'peer1').hasProfile, true);
+      // User-level profile & skills prewarm must be shared across all peerIds under the same connection scope
+      assert.equal(pm.getSnapshot(cfg, 'peer-other').hasProfile, true);
+      assert.equal(pm.getSnapshot(cfg, '').hasProfile, true);
 
       const rm = new RecallManager(pm);
       const r1 = await rm.recallForContext({ cfg, sessionId: 's1', ovSessionId: 'cd-s1', text: 'How did we configure NAS Cindy?', peerId: 'peer1', budgetMs: 1400 });

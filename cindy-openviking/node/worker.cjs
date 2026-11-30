@@ -432,6 +432,13 @@ function ensureAuxiliaryRemoteState(endpoint) {
   if (!mcpClient.mcpSessionId || !Array.isArray(mcpClient.liveTools) || mcpClient.liveTools.length === 0) {
     void warmMcpSession('', false);
   }
+  if (cfg.recallEnabled && connectionScope(cfg) && !prewarmManager.getSnapshot(cfg)?.fetchedAt) {
+    void prewarmManager.refresh(cfg, '').then((entry) => {
+      if (entry?.fetchedAt && cfg === currentConfig) {
+        bumpPanelVersion();
+      }
+    }).catch(() => {});
+  }
 }
 
 function handleRemoteActivity(event) {
@@ -1411,7 +1418,13 @@ async function handleRequest(request) {
     }
     mcpClient.setConnection(next);
     if (next.enabled && scope) {
-      if (next.recallEnabled) void prewarmManager.refresh(next, '');
+      if (next.recallEnabled) {
+        void prewarmManager.refresh(next, '').then((entry) => {
+          if (entry?.fetchedAt && next === currentConfig) {
+            bumpPanelVersion();
+          }
+        }).catch(() => {});
+      }
       void warmMcpSession('', method === 'ov/set-config');
     }
     emitStatusSummary(lastHealthSnapshot, { panelChanged: true, forceStatus: true });
