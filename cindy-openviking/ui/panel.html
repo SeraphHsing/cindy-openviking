@@ -207,7 +207,7 @@ body {
 .tab:hover { color: var(--ov-fg); background: var(--ov-btn-bg); }
 .tab.active {
   background: var(--ov-tab-active);
-  border-color: var(--ov-border);
+  border-color: var(--ov-border-strong);
   color: var(--ov-fg);
 }
 .card {
@@ -335,7 +335,7 @@ pre.viewer {
   max-height: 320px;
   overflow-y: auto;
 }
-.kw-chip, .chip-btn {
+.kw-chip {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
@@ -345,9 +345,21 @@ pre.viewer {
   border: 1px solid var(--ov-border);
   color: var(--ov-fg);
 }
-.chip-btn { cursor: pointer; font-weight: 500; }
-.chip-btn:hover { background: var(--ov-btn-hover); }
-.chip-btn.active { background: var(--ov-tab-active); border-color: var(--ov-border-strong); font-weight: 600; }
+.chip-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--ov-muted);
+  cursor: pointer;
+  transition: background-color .15s ease, color .15s ease, border-color .15s ease;
+}
+.chip-btn:hover { color: var(--ov-fg); background: var(--ov-btn-bg); }
+.chip-btn.active { background: var(--ov-tab-active); border-color: var(--ov-border-strong); color: var(--ov-fg); }
 .reason-line {
   margin-top: 4px;
   font-size: 11.5px;
@@ -423,6 +435,92 @@ pre.viewer {
 .crumb-sep { color: var(--ov-muted); font-size: 11px; }
 #toast { font-size: 12px; margin-bottom: 8px; color: var(--ov-muted); white-space: pre-wrap; }
 #toast:empty { display: none; }
+.device-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.device-pill {
+  padding: 5px 10px;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ov-muted);
+  cursor: pointer;
+  transition: background-color .15s ease, color .15s ease, border-color .15s ease;
+}
+.device-pill:hover {
+  color: var(--ov-fg);
+  background: var(--ov-btn-bg);
+}
+.device-pill.active {
+  background: var(--ov-tab-active);
+  border-color: var(--ov-border-strong);
+  color: var(--ov-fg);
+}
+.selected-session-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--ov-border);
+  background: var(--ov-card);
+  font-size: 12px;
+}
+.policy-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ov-border);
+  background: var(--ov-card);
+  font-size: 12px;
+}
+.policy-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  user-select: none;
+}
+.session-card {
+  cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.session-card:hover {
+  border-color: var(--ov-border-strong);
+  background: var(--ov-btn-bg);
+}
+.session-card.selected {
+  border-color: var(--ov-border-strong);
+  background: var(--ov-tab-active);
+}
+.session-title {
+  font-weight: 600;
+  font-size: 12.5px;
+  word-break: break-word;
+}
+@media (min-width: 760px) {
+  .sessions-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .sessions-grid .item { margin-bottom: 0; }
+}
 </style>
 <body>
   <div class="header">
@@ -436,7 +534,14 @@ pre.viewer {
     </div>
   </div>
 
+  <div id="device-bar" class="device-bar hidden" role="tablist" aria-label="切换设备"></div>
+  <div id="selected-session-bar" class="selected-session-bar hidden">
+    <div id="selected-session-label" class="session-title"></div>
+    <button id="back-to-sessions-btn" type="button">返回对话列表</button>
+  </div>
+
   <div class="tabs">
+    <button id="tab-btn-sessions" class="tab hidden" data-tab="sessions" type="button">对话</button>
     <button class="tab active" data-tab="recall" type="button">本轮召回</button>
     <button class="tab" data-tab="explorer" type="button">记忆与写入</button>
     <button class="tab" data-tab="repo" type="button">存储库</button>
@@ -447,8 +552,29 @@ pre.viewer {
   <main id="panel-content" class="panel-content">
   <div id="toast" role="status"></div>
 
+  <!-- Tab 0: Sessions Catalog (Global / Cross-Device / Status Page) -->
+  <section id="tab-sessions" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h4 style="margin:0" id="sessions-card-title">设备对话列表</h4>
+        <span id="sessions-summary" class="subtitle"></span>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <input id="sessions-filter" type="search" placeholder="筛选对话标题、工作区或会话 ID…" style="flex:1;min-width:150px;">
+      </div>
+    </div>
+    <div id="sessions-list" class="subtitle">正在读取对话列表…</div>
+  </section>
+
   <!-- Tab 1: Last Recall Inspector -->
   <section id="tab-recall">
+    <div id="session-policy-card" class="policy-card hidden">
+      <div class="row" style="gap:12px;">
+        <label class="policy-toggle"><input id="policy-recall-toggle" type="checkbox" checked>本会话自动召回</label>
+        <label class="policy-toggle"><input id="policy-capture-toggle" type="checkbox" checked>本会话自动采集</label>
+      </div>
+      <span id="policy-hint" class="subtitle">默认跟随全局设置（仅对宿主已启用 OpenViking 的任务生效）</span>
+    </div>
     <div id="recall-summary" class="grid"></div>
     <details class="task-plugin-help">
       <summary>任务插件怎么选</summary>
@@ -561,7 +687,7 @@ pre.viewer {
     </div>
     <div class="card">
       <h4>待投递消息队列</h4>
-      <div id="pending-list" class="subtitle">队列为空（所有对话已投递至服务端）。</div>
+      <div id="pending-list" class="subtitle">正在读取待投递队列…</div>
     </div>
     <div class="card">
       <h4>最近跟踪会话（全引擎统一 cd- 口径）</h4>
@@ -575,6 +701,7 @@ pre.viewer {
       <div class="row" style="justify-content:space-between;">
         <h4 style="margin:0">系统诊断与身份</h4>
         <div class="row">
+          <button id="create-status-page-btn" type="button" hidden>创建手机/跨端状态台</button>
           <button id="prewarm-btn" type="button">刷新预热</button>
           <button id="copy-doctor-btn" type="button">复制诊断 JSON</button>
         </div>
@@ -639,6 +766,14 @@ pre.viewer {
     const THEME_CACHE_KEY = 'ov:theme-cache:v1';
     let state = null;
     let lastKnownHealth = null;
+    let selectedPeerId = '';
+    let selectedPeerName = '';
+    let selectedSessionId = '';
+    let selectedSessionTitle = '';
+    let selectedSessionWorkdir = '';
+    let activeTab = 'recall';
+    let initializedDefaultTab = false;
+    let knownPeers = [];
 
     const recallModes = {
       search: ['上下文检索', '用当前输入和可用会话上下文检索相关记忆。'],
@@ -749,24 +884,60 @@ pre.viewer {
       }
     }
 
+    function getBoundTaskSessionId() {
+      if (selectedPeerId) return '';
+      const src = app.getHostContext()?.cindy?.source;
+      if (src?.viewId === 'ov-status-page') return '';
+      return src?.sessionId || '';
+    }
+
+    function isDashboardMode() {
+      return Boolean(selectedPeerId) || !getBoundTaskSessionId();
+    }
+
+    function isRemoteMode() {
+      return Boolean(selectedPeerId);
+    }
+
     function getSessionId() {
-      return app.getHostContext()?.cindy?.source?.sessionId || '';
+      return getBoundTaskSessionId() || selectedSessionId || '';
     }
 
     function getWorkingDir() {
-      return app.getHostContext()?.cindy?.context?.workingDir || '';
+      if (getBoundTaskSessionId()) return app.getHostContext()?.cindy?.context?.workingDir || '';
+      return selectedSessionWorkdir || '';
+    }
+
+    function withTargetArgs(args = {}) {
+      return {
+        ...args,
+        ...(selectedPeerId ? { peerId: selectedPeerId } : {}),
+      };
     }
 
     function updateScopeLine(ctx) {
       const cindyCtx = ctx?.cindy ?? {};
-      const sid = cindyCtx.source?.sessionId;
-      const title = cindyCtx.context?.task?.title;
-      const wdir = cindyCtx.context?.workingDir;
+      const boundSid = getBoundTaskSessionId();
+      const sid = getSessionId();
+      const title = boundSid ? cindyCtx.context?.task?.title : selectedSessionTitle;
+      const wdir = getWorkingDir();
       const peer = state?.workspace?.peerId ? ` · peer: ${state.workspace.peerId}` : '';
+      const devPrefix = selectedPeerId ? `[远程设备：${selectedPeerName || selectedPeerId.slice(0, 8)}] ` : '';
       if (sid) {
-        $('#scope-info').textContent = `当前任务：${title || sid}${peer}${wdir ? ' · ' + wdir : ''}`;
+        $('#scope-info').textContent = `${devPrefix}当前对话：${title || sid}${peer}${wdir ? ' · ' + wdir : ''}`;
+      } else if (selectedPeerId) {
+        $('#scope-info').textContent = `${devPrefix}跨设备全局记忆工作台${peer}`;
       } else {
         $('#scope-info').textContent = `跨任务全局记忆工作台${peer}`;
+      }
+      const showSessionsTab = isDashboardMode();
+      $('#tab-btn-sessions').classList.toggle('hidden', !showSessionsTab);
+      const bar = $('#selected-session-bar');
+      if (showSessionsTab && selectedSessionId) {
+        bar.classList.remove('hidden');
+        $('#selected-session-label').textContent = `正在查看：${selectedSessionTitle || selectedSessionId}`;
+      } else {
+        bar.classList.add('hidden');
       }
     }
 
@@ -782,13 +953,33 @@ pre.viewer {
       return prefix + msg;
     }
 
-    async function callTool(name, args) {
-      const result = await app.callServerTool(
-        { name, arguments: args },
-        { timeout: 60000, maxTotalTimeout: 60000, signal: lifetime.signal },
-      );
+    const wakeHint = '当前插件引擎会话尚未唤醒，请先发送一条消息后再刷新。';
+
+    function engineUnavailable(error) {
+      return /\bacp-plugin:[^\r\n]*?\bis unavailable\b/i.test(String(error?.message ?? error ?? ''));
+    }
+
+    async function callTool(name, args, signal = lifetime.signal) {
+      let result;
+      try {
+        result = await app.callServerTool(
+          { name, arguments: args },
+          { timeout: 60000, maxTotalTimeout: 60000, signal },
+        );
+      } catch (err) {
+        if (engineUnavailable(err)) throw new Error(wakeHint);
+        throw err;
+      }
       if (result.isError) {
         const text = result.content?.find((b) => b.type === 'text')?.text || '操作失败';
+        let error = result.structuredContent;
+        try { error = JSON.parse(text); } catch {}
+        if (error?.errorCode === 'SETUP_REQUIRED') {
+          const setup = new Error('请在 OpenViking 插件设置中配置服务端地址或连接凭证，然后刷新。');
+          setup.code = error.errorCode;
+          throw setup;
+        }
+        if (engineUnavailable(error?.message) || engineUnavailable(text)) throw new Error(wakeHint);
         throw new Error(text);
       }
       if (result.structuredContent !== undefined) return result.structuredContent;
@@ -797,7 +988,12 @@ pre.viewer {
     }
 
     function repoAction(action, args = {}) {
-      return callTool('ui_memory_action', { action, ...args, sessionId: getSessionId(), workingDir: getWorkingDir() });
+      return callTool('ui_memory_action', withTargetArgs({
+        action,
+        ...args,
+        sessionId: getSessionId(),
+        workingDir: getWorkingDir(),
+      }));
     }
 
     let readerRequest = 0;
@@ -845,9 +1041,217 @@ pre.viewer {
       pill.append(dot, label);
     }
 
+    function renderDeviceBar() {
+      const bar = $('#device-bar');
+      const peers = Array.isArray(state?.deviceSync?.peers) ? state.deviceSync.peers : knownPeers;
+      if (Array.isArray(state?.deviceSync?.peers)) knownPeers = state.deviceSync.peers;
+      if (!selectedPeerId && peers.length === 0) {
+        bar.classList.add('hidden');
+        bar.innerHTML = '';
+        return;
+      }
+      bar.classList.remove('hidden');
+      bar.innerHTML = '';
+
+      const localBtn = document.createElement('button');
+      localBtn.type = 'button';
+      localBtn.role = 'tab';
+      localBtn.setAttribute('aria-selected', String(!selectedPeerId));
+      localBtn.className = 'device-pill' + (!selectedPeerId ? ' active' : '');
+      localBtn.textContent = '💻 本机';
+      localBtn.onclick = () => void selectPeer('', '');
+      bar.appendChild(localBtn);
+
+      let foundSelected = !selectedPeerId;
+      for (const p of peers) {
+        const isCurrent = selectedPeerId === p.deviceId;
+        if (isCurrent) foundSelected = true;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.role = 'tab';
+        btn.setAttribute('aria-selected', String(isCurrent));
+        btn.className = 'device-pill' + (isCurrent ? ' active' : '');
+        btn.textContent = `🖥️ ${p.deviceName}`;
+        btn.onclick = () => void selectPeer(p.deviceId, p.deviceName);
+        bar.appendChild(btn);
+      }
+      if (selectedPeerId && !foundSelected) {
+        const offBtn = document.createElement('button');
+        offBtn.type = 'button';
+        offBtn.role = 'tab';
+        offBtn.setAttribute('aria-selected', 'true');
+        offBtn.className = 'device-pill active';
+        offBtn.textContent = `🖥️ ${selectedPeerName || selectedPeerId.slice(0, 8)}（离线）`;
+        offBtn.onclick = () => void refreshState(true);
+        bar.appendChild(offBtn);
+      }
+    }
+
+    function renderSessionsList() {
+      const listEl = $('#sessions-list');
+      const items = Array.isArray(state?.sessionsCatalog) ? state.sessionsCatalog : [];
+      const keyword = ($('#sessions-filter')?.value || '').trim().toLowerCase();
+      const filtered = keyword
+        ? items.filter((s) => `${s.title || ''}\n${s.workdir || ''}\n${s.sessionId || ''}\n${s.engine || ''}`.toLowerCase().includes(keyword))
+        : items;
+
+      $('#sessions-card-title').textContent = selectedPeerId
+        ? `${selectedPeerName || '远程设备'} 对话列表`
+        : '本机对话列表';
+      $('#sessions-summary').textContent = `共 ${filtered.length} 个对话`;
+
+      listEl.innerHTML = '';
+      if (filtered.length === 0) {
+        listEl.className = 'subtitle';
+        listEl.textContent = items.length === 0
+          ? '暂无可展示的对话。新建或活跃对话后将在此列出。'
+          : '无匹配筛选条件的对话。';
+        return;
+      }
+      listEl.className = 'sessions-grid';
+      for (const s of filtered) {
+        const card = document.createElement('div');
+        card.className = 'item session-card' + (selectedSessionId === s.sessionId ? ' selected' : '');
+        card.tabIndex = 0;
+        card.setAttribute('role', 'button');
+
+        const top = document.createElement('div');
+        top.className = 'row';
+        top.style.justifyContent = 'space-between';
+        const titleEl = document.createElement('div');
+        titleEl.className = 'session-title';
+        const dirBase = s.workdir ? s.workdir.split(/[/\\]/).filter(Boolean).pop() : '';
+        titleEl.textContent = s.title || dirBase || s.ovSessionId || s.sessionId;
+        top.appendChild(titleEl);
+
+        const badges = document.createElement('div');
+        badges.className = 'row';
+        if (s.lastRecallCount > 0) {
+          const b = document.createElement('span');
+          b.className = 'badge ok';
+          b.textContent = `召回 ${s.lastRecallCount}`;
+          badges.appendChild(b);
+        }
+        if (s.queuedCount > 0) {
+          const b = document.createElement('span');
+          b.className = 'badge info';
+          b.textContent = `待传 ${s.queuedCount}`;
+          badges.appendChild(b);
+        }
+        if ((s.heldCount || 0) + (s.pausedCount || 0) > 0) {
+          const b = document.createElement('span');
+          b.className = 'badge warn';
+          b.textContent = `异常 ${(s.heldCount || 0) + (s.pausedCount || 0)}`;
+          badges.appendChild(b);
+        }
+        if (s.recallEnabled === false) {
+          const b = document.createElement('span');
+          b.className = 'badge warn';
+          b.textContent = '召回已关';
+          badges.appendChild(b);
+        }
+        if (s.captureEnabled === false) {
+          const b = document.createElement('span');
+          b.className = 'badge warn';
+          b.textContent = '采集已关';
+          badges.appendChild(b);
+        }
+        if (badges.childNodes.length > 0) top.appendChild(badges);
+
+        const meta = document.createElement('div');
+        meta.className = 'uri';
+        meta.style.marginTop = '4px';
+        const metaParts = [];
+        if (s.workdir) metaParts.push(s.workdir);
+        if (s.engine) metaParts.push(s.engine);
+        if (s.commitCount > 0) metaParts.push(`Commit ${s.commitCount} 次`);
+        if (s.lastActivityAt > 0) metaParts.push(new Date(s.lastActivityAt).toLocaleTimeString());
+        meta.textContent = metaParts.join(' · ') || s.sessionId;
+
+        card.append(top, meta);
+        const openSession = () => {
+          selectedSessionId = s.sessionId;
+          selectedSessionTitle = s.title || dirBase || s.sessionId;
+          selectedSessionWorkdir = s.workdir || '';
+          stateSignature = '';
+          updateScopeLine(app.getHostContext() ?? {});
+          switchTab('recall');
+          void refreshState(false, { fast: true, silent: true });
+        };
+        card.onclick = openSession;
+        card.onkeydown = (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openSession();
+          }
+        };
+        listEl.appendChild(card);
+      }
+    }
+
+    function renderSessionPolicyCard() {
+      const card = $('#session-policy-card');
+      const sid = getSessionId();
+      if (!sid) {
+        card.classList.add('hidden');
+        return;
+      }
+      card.classList.remove('hidden');
+      const policy = state?.sessionPolicy || { recallEnabled: null, captureEnabled: null };
+      const globalRecallOff = state?.config?.recallEnabled === false;
+      const globalCaptureOff = state?.config?.captureEnabled === false;
+      $('#policy-recall-toggle').checked = policy.recallEnabled !== false;
+      $('#policy-capture-toggle').checked = policy.captureEnabled !== false;
+      const notes = [];
+      if (globalRecallOff) notes.push('全局召回已关闭');
+      if (globalCaptureOff) notes.push('全局采集已关闭');
+      $('#policy-hint').textContent = notes.length
+        ? `${notes.join(' · ')}（会话开关仅对宿主已启用 OpenViking 的任务生效）`
+        : '独立持久化到该设备（仅对宿主已启用 OpenViking 的任务生效）';
+    }
+
+    async function selectPeer(peerId, peerName) {
+      if (peerId === selectedPeerId) return;
+      cancelWatchPanelState();
+      const prevPeerId = selectedPeerId;
+      if (prevPeerId) {
+        void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: prevPeerId, subscribe: false }).catch(() => {});
+      }
+      selectedPeerId = peerId || '';
+      selectedPeerName = peerName || '';
+      selectedSessionId = '';
+      selectedSessionTitle = '';
+      selectedSessionWorkdir = '';
+      stateSignature = '';
+      panelRevision = '';
+      repoLoadedOnce = false;
+      lastKnownHealth = null;
+      showToast('');
+      updateScopeLine(app.getHostContext() ?? {});
+      renderDeviceBar();
+      if (selectedPeerId) {
+        void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
+        switchTab('sessions');
+      } else if (isDashboardMode()) {
+        switchTab('sessions');
+      }
+      await refreshState(true, { fast: false, silent: false });
+    }
+
     function renderAll() {
       if (!state) return;
       updateScopeLine(app.getHostContext() ?? {});
+      renderDeviceBar();
+      renderSessionsList();
+      renderSessionPolicyCard();
+
+      const statusPageBtn = $('#create-status-page-btn');
+      if (state.capabilities?.createPage) {
+        statusPageBtn.hidden = false;
+        statusPageBtn.textContent = state.capabilities.statusPageTaskId ? '更新手机/跨端状态台' : '创建手机/跨端状态台';
+      } else {
+        statusPageBtn.hidden = true;
+      }
 
       const rawHealth = state.health || {};
       if (rawHealth.ok === true || rawHealth.ok === false) {
@@ -992,6 +1396,7 @@ pre.viewer {
       const threshold = state.config?.commitTokenThreshold || 20000;
       const estTok = curSess?.estPendingTokens || 0;
       const heldSessCount = state.capture?.sessionHeldMessages || 0;
+      const pausedCount = getSessionId() ? state.capture?.sessionPausedMessages : state.capture?.totalPausedMessages;
       const pct = Math.min(100, Math.round((estTok / threshold) * 100));
       $('#token-bar').style.width = pct + '%';
       $('#commit-now-btn').disabled = !getSessionId();
@@ -1006,6 +1411,7 @@ pre.viewer {
       } else {
         sessInfo.textContent = '当前为全局视图；从具体对话打开面板可针对该会话立即 Commit。';
       }
+      if (pausedCount) sessInfo.textContent += ` · 已暂停 ${pausedCount} 条`;
 
       const pendEl = $('#pending-list');
       pendEl.innerHTML = '';
@@ -1025,34 +1431,38 @@ pre.viewer {
           const meta = document.createElement('div');
           meta.className = 'row';
           const badge = document.createElement('span');
-          badge.className = m.heldAt ? 'badge fail' : (m.attempts > 0 ? 'badge warn' : 'badge info');
-          badge.textContent = m.heldAt ? '已隔离 (永久4xx)' : (m.attempts > 0 ? '待重试' : '待上传');
+          badge.className = m.pauseReason ? 'badge warn' : (m.heldAt ? 'badge fail' : (m.attempts > 0 ? 'badge warn' : 'badge info'));
+          badge.textContent = m.pauseReason ? '已暂停' : (m.heldAt ? '已隔离 (永久4xx)' : (m.attempts > 0 ? '待重试' : '待上传'));
           const head = document.createElement('span');
           head.className = 'uri';
-          const canRetry = Boolean(m.heldAt || m.attempts > 0);
-          head.textContent = canRetry
-            ? `${m.role} · 尝试 ${m.attempts} 次 · ${new Date(m.createdAt).toLocaleTimeString()}`
-            : `${m.role} · 等待自动上传 · ${new Date(m.createdAt).toLocaleTimeString()}`;
+          const canRetry = !m.pauseReason && Boolean(m.heldAt || m.attempts > 0);
+          const reason = {
+            unknown: '连接归属未知',
+            connection: '等待切回原连接',
+          }[m.pauseReason] || (canRetry ? `尝试 ${m.attempts} 次` : '等待自动上传');
+          head.textContent = `${m.role} · ${reason} · ${new Date(m.createdAt).toLocaleTimeString()}`;
           meta.append(badge, head);
 
           const btns = document.createElement('div');
           btns.className = 'row';
-          if (canRetry) {
+          if (canRetry || m.canAssign) {
             const retryBtn = document.createElement('button');
             retryBtn.type = 'button';
-            retryBtn.textContent = '重试';
+            retryBtn.textContent = m.canAssign ? '绑定当前连接' : '重试';
             retryBtn.onclick = async () => {
               retryBtn.disabled = true;
               try {
-                await callTool('ui_memory_action', {
-                  action: 'retry_pending',
+                const res = await callTool('ui_memory_action', withTargetArgs({
+                  action: m.canAssign ? 'assign_pending' : 'retry_pending',
                   msgKey: m.msgKey,
                   sessionId: getSessionId(),
                   workingDir: getWorkingDir(),
-                });
-                showToast('✓ 消息已重新上传。');
+                }));
+                showToast(m.canAssign
+                  ? (res?.uploaded ? '✓ 已绑定到当前连接并重新上传。' : '✓ 已绑定到当前连接，等待重新上传。')
+                  : '✓ 消息已重新上传。');
               } catch (err) {
-                showToast(err.message);
+                showToast(formatActionError(m.canAssign ? '绑定失败：' : '重试失败：', err, m.canAssign ? '已取消绑定。' : '已取消重试。'));
               } finally {
                 retryBtn.disabled = false;
                 await refreshState(false, { fast: true, silent: true });
@@ -1068,12 +1478,12 @@ pre.viewer {
           dropBtn.onclick = async () => {
             dropBtn.disabled = true;
             try {
-              await callTool('ui_memory_action', {
+              await callTool('ui_memory_action', withTargetArgs({
                 action: 'discard_pending',
                 msgKey: m.msgKey,
                 sessionId: getSessionId(),
                 workingDir: getWorkingDir(),
-              });
+              }));
               showToast('✓ 已移除该待投递消息。');
               await refreshState(false, { fast: true, silent: true });
             } catch (err) {
@@ -1172,26 +1582,38 @@ pre.viewer {
     let panelConnected = false;
     let panelRevision = '';
     let watchingPanel = false;
+    let watchController = null;
     let foregroundRefreshes = 0;
 
-    function getStateScope() {
-      return JSON.stringify([getSessionId(), getWorkingDir()]);
+    function cancelWatchPanelState() {
+      if (watchController) {
+        try { watchController.abort(); } catch {}
+        watchController = null;
+      }
     }
 
-    async function refreshState(refreshHealth = true, { fast = false, silent = false, waitAfter } = {}) {
+    function getStateScope() {
+      return JSON.stringify([selectedPeerId, getSessionId(), getWorkingDir()]);
+    }
+
+    async function refreshState(refreshHealth = true, { fast = false, silent = false, waitAfter, signal } = {}) {
       const request = ++stateRequest;
-      if (!waitAfter) foregroundRefreshes++;
+      if (!waitAfter) {
+        cancelWatchPanelState();
+        foregroundRefreshes++;
+      }
       if (!silent) $('#refresh-btn').disabled = true;
       const sid = getSessionId();
       const scope = getStateScope();
       try {
-        const next = await callTool('ui_get_state', {
+        const next = await callTool('ui_get_state', withTargetArgs({
           sessionId: sid,
           workingDir: getWorkingDir(),
+          includeTargets: isDashboardMode(),
           refreshHealth,
           fast,
           ...(waitAfter ? { waitAfter } : {}),
-        });
+        }), signal || lifetime.signal);
         if (lifetime.signal.aborted || request !== stateRequest || scope !== getStateScope()) return null;
         const { generatedAt, revision, unchanged, ...snapshot } = next;
         panelRevision = revision || '';
@@ -1200,13 +1622,23 @@ pre.viewer {
         state = next;
         if (signature !== stateSignature) {
           stateSignature = signature;
-          savePanelCaches(sid, state);
+          if (!selectedPeerId) savePanelCaches(sid, state);
           renderAll();
         }
         return { changed: true };
       } catch (err) {
         if (waitAfter) throw err;
-        if (!silent && !lifetime.signal.aborted) showToast('加载状态失败：' + err.message);
+        if (!lifetime.signal.aborted && request === stateRequest && scope === getStateScope()) {
+          if (err.code === 'SETUP_REQUIRED') {
+            $('#pending-list').textContent = '完成插件配置后可查看队列。';
+            showToast(err.message);
+          } else if (err.message === wakeHint) {
+            if (!state) $('#pending-list').textContent = wakeHint;
+            showToast(wakeHint);
+          } else if (!silent) {
+            showToast('加载状态失败：' + err.message);
+          }
+        }
         return null;
       } finally {
         if (!silent && !lifetime.signal.aborted) $('#refresh-btn').disabled = false;
@@ -1232,21 +1664,35 @@ pre.viewer {
     async function watchPanelState() {
       if (watchingPanel || !panelConnected) return;
       watchingPanel = true;
+      const controller = new AbortController();
+      watchController = controller;
+      const onLifetimeAbort = () => controller.abort();
+      lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true });
       try {
-        while (!lifetime.signal.aborted && !document.hidden && panelRevision && !foregroundRefreshes) {
+        while (!controller.signal.aborted && !lifetime.signal.aborted && !document.hidden && panelRevision && !foregroundRefreshes) {
           try {
-            const outcome = await refreshState(false, { fast: true, silent: true, waitAfter: panelRevision });
-            if (lifetime.signal.aborted || document.hidden || foregroundRefreshes) break;
+            const outcome = await refreshState(false, {
+              fast: true,
+              silent: true,
+              waitAfter: panelRevision,
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted || lifetime.signal.aborted || document.hidden || foregroundRefreshes) break;
             if (outcome && outcome.changed) {
               await sleepAbortable(1500);
             }
           } catch {
-            if (lifetime.signal.aborted) return;
+            if (controller.signal.aborted || lifetime.signal.aborted) break;
             await sleepAbortable(2500);
           }
         }
       } finally {
+        lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+        if (watchController === controller) watchController = null;
         watchingPanel = false;
+        if (!lifetime.signal.aborted && !document.hidden && panelRevision && !foregroundRefreshes && controller.signal.aborted) {
+          queueMicrotask(watchPanelState);
+        }
       }
     }
 
@@ -1263,7 +1709,7 @@ pre.viewer {
     }
 
     function canAppendReference() {
-      return Boolean(getSessionId() && app.getHostContext()?.cindy?.capabilities?.includes('draft'));
+      return Boolean(getBoundTaskSessionId() && app.getHostContext()?.cindy?.capabilities?.includes('draft'));
     }
 
     const draftReferences = new Set();
@@ -1355,9 +1801,9 @@ pre.viewer {
         const scope = getStateScope();
         button.disabled = true;
         try {
-          await callTool('ui_memory_action', {
+          await callTool('ui_memory_action', withTargetArgs({
             action: 'forget', uri, sessionId: getSessionId(), workingDir: getWorkingDir(),
-          });
+          }));
           if (scope !== getStateScope()) return;
           onDeleted();
         } catch (err) {
@@ -1369,10 +1815,11 @@ pre.viewer {
     }
 
     function switchTab(target, targetUri = '') {
+      activeTab = target;
       for (const b of document.querySelectorAll('.tab')) {
         b.classList.toggle('active', b.dataset.tab === target);
       }
-      for (const name of ['recall', 'explorer', 'repo', 'queue', 'doctor']) {
+      for (const name of ['sessions', 'recall', 'explorer', 'repo', 'queue', 'doctor']) {
         $('#tab-' + name).classList.toggle('hidden', name !== target);
       }
       $('#panel-content').scrollTop = 0;
@@ -1462,13 +1909,13 @@ pre.viewer {
       const request = ++explorerRequest;
       $('#exp-results').textContent = '读取目录中…';
       try {
-        const res = await callTool('ui_memory_action', {
+        const res = await callTool('ui_memory_action', withTargetArgs({
           action: 'list',
           ...(explicitUri ? { uri: explicitUri } : { category: $('#exp-cat').value }),
           limit: 60,
           sessionId: getSessionId(),
           workingDir: getWorkingDir(),
-        });
+        }));
         if (request === explorerRequest) renderExplorerResults(res);
       } catch (err) {
         if (request === explorerRequest) $('#exp-results').textContent = '读取目录失败：' + err.message;
@@ -1565,7 +2012,12 @@ pre.viewer {
         $('#repo-op-parent').value = /^viking:\/\/(?:~\/resources|user\/[^/]+\/resources|resources)(?:\/|$)/.test(current) ? current : '';
       }
       $('#repo-op-close').disabled = false;
-      $('#repo-op-file-row').hidden = !['add_resource', 'add_skill'].includes(operation);
+      const remoteFileBlocked = isRemoteMode() && ['add_resource', 'add_skill'].includes(operation);
+      $('#repo-op-file-row').hidden = !['add_resource', 'add_skill'].includes(operation) || remoteFileBlocked;
+      $('#repo-op-file').disabled = remoteFileBlocked;
+      if (remoteFileBlocked) {
+        $('#repo-op-hint').textContent = (config?.hint || '') + '（远程模式不支持读取目标设备本地文件，请使用 URL / 粘贴正文，或在目标设备本机导入本地文件。）';
+      }
       $('#repo-op-file').accept = operation === 'add_skill' ? '.md' : '.md,.txt,.csv,.json,.html,.htm,.xml,.yaml,.yml';
       $('#repo-op-recursive-row').hidden = operation !== 'reindex' || !isDir;
       $('#repo-op-content-row').hidden = !config?.content;
@@ -1833,13 +2285,13 @@ pre.viewer {
       $('#repo-list').className = 'subtitle';
       $('#repo-list').textContent = '正在加载目录…';
       try {
-        const res = await callTool('ui_memory_action', {
+        const res = await callTool('ui_memory_action', withTargetArgs({
           action: 'browse',
           uri: cleanTarget,
           limit: 100,
           sessionId: getSessionId(),
           workingDir: getWorkingDir(),
-        });
+        }));
         if (request !== repoRequest) return;
         const parsed = extractExplorerList(res);
         repoItems = parsed.items;
@@ -1919,14 +2371,14 @@ pre.viewer {
       const request = ++explorerRequest;
       $('#exp-results').textContent = '搜索中…';
       try {
-        const res = await callTool('ui_memory_action', {
+        const res = await callTool('ui_memory_action', withTargetArgs({
           action: 'search',
           query,
           category: $('#exp-cat').value,
           limit: 25,
           sessionId: getSessionId(),
           workingDir: getWorkingDir(),
-        });
+        }));
         if (request === explorerRequest) renderExplorerResults(res);
       } catch (err) {
         if (request === explorerRequest) $('#exp-results').textContent = '搜索失败：' + err.message;
@@ -1942,13 +2394,13 @@ pre.viewer {
       $('#mem-save-btn').disabled = true;
       showToast('写入记忆中…');
       try {
-        await callTool('ui_memory_action', {
+        await callTool('ui_memory_action', withTargetArgs({
           action: 'remember',
           content,
           ...(uri ? { uri } : {}),
           sessionId: getSessionId(),
           workingDir: getWorkingDir(),
-        });
+        }));
         $('#mem-content').value = '';
         showToast('✓ 已写入 OpenViking 记忆。');
       } catch (err) {
@@ -1962,11 +2414,11 @@ pre.viewer {
       $('#commit-now-btn').disabled = true;
       showToast('正在提交当前会话并等待 OpenViking 接收…');
       try {
-        const result = await callTool('ui_memory_action', {
+        const result = await callTool('ui_memory_action', withTargetArgs({
           action: 'commit',
           sessionId: getSessionId(),
           workingDir: getWorkingDir(),
-        });
+        }));
         if (result?.skipped) {
           showToast(result.held > 0 ? `没有可提交消息（另有 ${result.held} 条永久失败消息已隔离）。` : '没有待提交消息。');
         } else {
@@ -1984,17 +2436,73 @@ pre.viewer {
       $('#prewarm-btn').disabled = true;
       showToast('刷新 Profile & Skills 预热缓存…');
       try {
-        await callTool('ui_memory_action', {
+        await callTool('ui_memory_action', withTargetArgs({
           action: 'prewarm',
           sessionId: getSessionId(),
           workingDir: getWorkingDir(),
-        });
+        }));
         showToast('✓ 预热缓存已刷新。');
         await refreshState(false, { fast: true, silent: true });
       } catch (err) {
         showToast('预热失败：' + err.message);
       } finally {
         $('#prewarm-btn').disabled = false;
+      }
+    };
+
+    $('#sessions-filter').addEventListener('input', () => renderSessionsList());
+    $('#back-to-sessions-btn').onclick = () => {
+      selectedSessionId = '';
+      selectedSessionTitle = '';
+      selectedSessionWorkdir = '';
+      stateSignature = '';
+      updateScopeLine(app.getHostContext() ?? {});
+      switchTab('sessions');
+      void refreshState(false, { fast: true, silent: true });
+    };
+
+    async function saveSessionPolicyPatch(patch) {
+      const sid = getSessionId();
+      if (!sid) return;
+      const recallInput = $('#policy-recall-toggle');
+      const captureInput = $('#policy-capture-toggle');
+      recallInput.disabled = true;
+      captureInput.disabled = true;
+      try {
+        await callTool('ui_memory_action', withTargetArgs({
+          action: 'set_session_policy',
+          sessionId: sid,
+          workingDir: getWorkingDir(),
+          ...patch,
+        }));
+        showToast('✓ 已更新当前会话的 OpenViking 开关。');
+        await refreshState(false, { fast: true, silent: true });
+      } catch (err) {
+        showToast('更新会话开关失败：' + err.message);
+        renderSessionPolicyCard();
+      } finally {
+        recallInput.disabled = false;
+        captureInput.disabled = false;
+      }
+    }
+    $('#policy-recall-toggle').onchange = () => {
+      void saveSessionPolicyPatch({ recallEnabled: $('#policy-recall-toggle').checked ? null : false });
+    };
+    $('#policy-capture-toggle').onchange = () => {
+      void saveSessionPolicyPatch({ captureEnabled: $('#policy-capture-toggle').checked ? null : false });
+    };
+
+    $('#create-status-page-btn').onclick = async () => {
+      const btn = $('#create-status-page-btn');
+      btn.disabled = true;
+      try {
+        const res = await callTool('ui_memory_action', withTargetArgs({ action: 'create_status_page' }));
+        showToast(res?.taskId ? '✓ 已创建/更新跨端状态台任务（手机与同账号设备均可打开）。' : '✓ 跨端状态台任务已就绪。');
+        await refreshState(false, { fast: true, silent: true });
+      } catch (err) {
+        showToast('创建状态台失败：' + err.message);
+      } finally {
+        btn.disabled = false;
       }
     };
 
@@ -2045,6 +2553,9 @@ pre.viewer {
     };
     document.addEventListener('visibilitychange', () => void watchPanelState(), { signal: lifetime.signal });
     app.onteardown = async () => {
+      if (selectedPeerId) {
+        void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: false }).catch(() => {});
+      }
       lifetime.abort();
       return {};
     };
@@ -2068,6 +2579,10 @@ pre.viewer {
     try {
       await connectPromise;
       applyTheme(app.getHostContext() ?? {});
+      if (!initializedDefaultTab) {
+        initializedDefaultTab = true;
+        if (isDashboardMode()) switchTab('sessions');
+      }
       viewedScope = getStateScope();
       panelConnected = true;
       const sid = getSessionId();
@@ -2084,8 +2599,8 @@ pre.viewer {
         await refreshState(true, { fast: false, silent: true });
       }
       void watchPanelState();
-    } catch {
-      showToast('无法连接 Cindy 宿主，请重新打开面板。');
+    } catch (err) {
+      showToast(engineUnavailable(err) ? wakeHint : '无法连接 Cindy 宿主，请重新打开面板。');
     }
   </script>
 </body>

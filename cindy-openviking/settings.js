@@ -2,9 +2,11 @@
 
 (function () {
   const DEFAULT_ENDPOINT = 'https://api.vikingdb.cn-beijing.volces.com/openviking';
+  const CLOUD_HOST = new URL(DEFAULT_ENDPOINT).hostname;
   const CHANNEL_NAME = 'cindy-openviking';
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
   const pendingProbes = new Map();
+  const pendingPageCreates = new Map();
 
   const $ = (id) => document.getElementById(id);
 
@@ -78,11 +80,18 @@
           defBtn.type = 'button';
           defBtn.textContent = '设为默认';
           defBtn.onclick = async () => {
-            await fetch('/connections/ov_custom/default', {
-              method: 'POST',
-              body: JSON.stringify({ connectionId: conn.id }),
-            });
-            await loadConnections();
+            try {
+              const res = await fetch('/connections/ov_custom/default', {
+                method: 'POST',
+                body: JSON.stringify({ connectionId: conn.id }),
+              });
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              await loadConnections();
+              notifySettingsChanged();
+              setStatus('✓ 已将 ' + conn.host + ' 设为默认连接。', 'ok');
+            } catch (err) {
+              setStatus('设为默认连接失败：' + err.message, 'err');
+            }
           };
           actions.appendChild(defBtn);
         }
@@ -91,8 +100,15 @@
         delBtn.type = 'button';
         delBtn.textContent = '移除';
         delBtn.onclick = async () => {
-          await fetch('/connections/ov_custom/' + encodeURIComponent(conn.id), { method: 'DELETE' });
-          await loadConnections();
+            try {
+              await changeCredential(conn.host, async () => {
+                const res = await fetch('/connections/ov_custom/' + encodeURIComponent(conn.id), { method: 'DELETE' });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+              });
+              await loadConnections();
+            } catch (err) {
+              setStatus('移除连接失败：' + err.message, 'err');
+            }
         };
         actions.appendChild(delBtn);
 
@@ -126,15 +142,53 @@
     }
   }
 
-  async function saveKvPatch(patch) {
-    const prev = await fetch('/kv').then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+  async function saveKvPatch(patch, { notify = true } = {}) {
+    const read = await fetch('/kv');
+    if (!read.ok) throw new Error('读取设置失败（HTTP ' + read.status + '）');
+    const prev = await read.json();
     const next = Object.assign({}, prev && typeof prev === 'object' ? prev : {}, patch);
     const res = await fetch('/kv', {
       method: 'PUT',
       body: JSON.stringify(next),
     });
     if (!res.ok) throw new Error('保存设置失败（HTTP ' + res.status + '）');
-    notifySettingsChanged();
+    if (notify) notifySettingsChanged();
+  }
+
+  let credentialEditInFlight = false;
+  async function changeCredential(host, writeCredential) {
+    if (credentialEditInFlight) throw new Error('已有凭证变更正在进行，请稍后重试。');
+    credentialEditInFlight = true;
+    const normalizedHost = String(host || '').trim().toLowerCase();
+    try {
+      const initialRes = await fetch('/kv');
+      if (!initialRes.ok) throw new Error('无法读取凭证版本。');
+      const initialConfig = await initialRes.json();
+      const prevEntry = initialConfig?.credential_revisions?.[normalizedHost];
+      const nextId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16).padStart(8, '0')).join('');
+      const writeRevision = async (entry, notify) => {
+        const res = await fetch('/kv');
+        if (!res.ok) throw new Error('无法读取凭证版本。');
+        const config = await res.json();
+        const revisions = { ...(config?.credential_revisions || {}) };
+        if (entry) revisions[normalizedHost] = entry;
+        else delete revisions[normalizedHost];
+        await saveKvPatch({ credential_revisions: revisions }, { notify });
+      };
+      await writeRevision({ id: prevEntry?.id || '', pending: true, pendingAt: Date.now() }, false);
+      try {
+        await writeCredential();
+      } catch (err) {
+        const restored = prevEntry && typeof prevEntry === 'object'
+          ? { id: prevEntry.id || '', pending: false }
+          : null;
+        await writeRevision(restored, false).catch(() => {});
+        throw err;
+      }
+      await writeRevision({ id: nextId, pending: false }, true);
+    } finally {
+      credentialEditInFlight = false;
+    }
   }
 
   async function requestHealthProbe() {
@@ -167,6 +221,39 @@
   function requestEnvHint() {
     if (!bc) return;
     bc.postMessage({ type: 'env-hint-request', requestId: 'hint-' + Date.now() });
+    bc.postMessage({ type: 'status-page-info-request', requestId: 'page-info-' + Date.now() });
+  }
+
+  async function requestCreateStatusPage() {
+    if (!bc) {
+      setStatus('当前页面环境不支持 BroadcastChannel 通信，请从左侧 OpenViking 面板的 Doctor 页创建。', 'err');
+      return;
+    }
+    await ensureAwake();
+    const requestId = 'page-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+    const btn = $('create-status-page');
+    btn.disabled = true;
+    setStatus('正在创建跨端 OpenViking 状态台任务…');
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingPageCreates.delete(requestId);
+        btn.disabled = false;
+        setStatus('创建状态台超时，请确认插件已启用后重试。', 'err');
+        resolve();
+      }, 8000);
+      pendingPageCreates.set(requestId, (payload) => {
+        clearTimeout(timer);
+        btn.disabled = false;
+        if (payload.ok) {
+          btn.textContent = '更新手机/跨端状态台';
+          setStatus('✓ 已创建/更新跨端状态台任务（手机与同账号设备均可打开）。', 'ok');
+        } else {
+          setStatus('创建状态台失败：' + (payload.error || '请检查插件权限'), 'err');
+        }
+        resolve();
+      });
+      bc.postMessage({ type: 'create-status-page-request', requestId });
+    });
   }
 
   if (bc) {
@@ -177,6 +264,16 @@
         const done = pendingProbes.get(data.requestId);
         pendingProbes.delete(data.requestId);
         done(data);
+      } else if (data.type === 'create-status-page-result' && pendingPageCreates.has(data.requestId)) {
+        const done = pendingPageCreates.get(data.requestId);
+        pendingPageCreates.delete(data.requestId);
+        done(data);
+      } else if (data.type === 'status-page-info-result') {
+        const btn = $('create-status-page');
+        if (btn) {
+          btn.hidden = !data.supported;
+          if (data.taskId) btn.textContent = '更新手机/跨端状态台';
+        }
       } else if (data.type === 'env-hint-result') {
         const hint = data.hint || {};
         $('ovcli-path').textContent = hint.path || '~/.openviking/ovcli.conf';
@@ -288,25 +385,23 @@
       const urlObj = new URL(rawUrl);
 
       if (rawKey) {
-        if (urlObj.hostname.toLowerCase() === 'api.vikingdb.cn-beijing.volces.com') {
-          const secRes = await fetch('/secrets/ov_api_key', {
-            method: 'PUT',
-            body: JSON.stringify({ value: rawKey }),
+        if (urlObj.hostname === CLOUD_HOST) {
+          await changeCredential(CLOUD_HOST, async () => {
+            const secRes = await fetch('/secrets/ov_api_key', {
+              method: 'PUT',
+              body: JSON.stringify({ value: rawKey }),
+            });
+            if (!secRes.ok) throw new Error('写入默认 Vault 失败（HTTP ' + secRes.status + '）');
           });
-          if (!secRes.ok) throw new Error('写入默认 Vault 失败（HTTP ' + secRes.status + '）');
         } else if (urlObj.protocol === 'https:') {
-          const connRes = await fetch('/connections/ov_custom', {
-            method: 'POST',
-            body: JSON.stringify({
-              host: urlObj.hostname.toLowerCase(),
-              token: rawKey,
-              label: '导入自 ' + file.name,
-            }),
+          await changeCredential(urlObj.hostname, async () => {
+            const connRes = await fetch('/connections/ov_custom', {
+              method: 'POST',
+              body: JSON.stringify({ host: urlObj.hostname, token: rawKey, label: '导入自 ' + file.name }),
+            });
+            const connJson = await connRes.json();
+            if (!connJson?.ok) throw new Error('添加自定义连接失败：' + (connJson?.error || '未知错误'));
           });
-          const connJson = await connRes.json();
-          if (!connJson || !connJson.ok) {
-            throw new Error('添加自定义连接失败：' + (connJson && connJson.error ? connJson.error : '未知错误'));
-          }
         }
       }
 
@@ -337,14 +432,15 @@
     const btn = $('save-secret');
     btn.disabled = true;
     try {
-      const res = await fetch('/secrets/ov_api_key', {
-        method: 'PUT',
-        body: JSON.stringify({ value }),
+      await changeCredential(CLOUD_HOST, async () => {
+        const res = await fetch('/secrets/ov_api_key', {
+          method: 'PUT',
+          body: JSON.stringify({ value }),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
       });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
       $('secret-input').value = '';
       await loadSecrets();
-      notifySettingsChanged();
       setStatus('✓ 默认 OpenViking API Key 已存入 Vault。', 'ok');
     } catch (err) {
       setStatus('保存失败：' + err.message, 'err');
@@ -354,14 +450,16 @@
   };
 
   $('clear-secret').onclick = async () => {
-    const res = await fetch('/secrets/ov_api_key', { method: 'DELETE' });
-    if (res.ok || res.status === 204) {
+    try {
+      await changeCredential(CLOUD_HOST, async () => {
+        const res = await fetch('/secrets/ov_api_key', { method: 'DELETE' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+      });
       $('secret-input').value = '';
       await loadSecrets();
-      notifySettingsChanged();
       setStatus('已清除默认 Vault API Key。');
-    } else {
-      setStatus('清除失败（HTTP ' + res.status + '）', 'err');
+    } catch (err) {
+      setStatus('清除失败：' + err.message, 'err');
     }
   };
 
@@ -377,19 +475,18 @@
     btn.disabled = true;
     setStatus('正在提交连接并等待 Cindy 域名确认…');
     try {
-      const res = await fetch('/connections/ov_custom', {
-        method: 'POST',
-        body: JSON.stringify({ host, token, label }),
+      await changeCredential(host, async () => {
+        const res = await fetch('/connections/ov_custom', {
+          method: 'POST',
+          body: JSON.stringify({ host, token, label }),
+        });
+        const json = await res.json();
+        if (!json?.ok) throw new Error(json?.error || '添加连接被拒绝');
       });
-      const json = await res.json();
-      if (!json || !json.ok) {
-        throw new Error(json && json.error ? json.error : '添加连接被拒绝');
-      }
       $('conn-host').value = '';
       $('conn-label').value = '';
       $('conn-token').value = '';
       await loadConnections();
-      notifySettingsChanged();
       setStatus('✓ 已添加自定义 HTTPS 连接：' + host, 'ok');
     } catch (err) {
       setStatus('添加连接失败：' + err.message, 'err');
@@ -422,6 +519,11 @@
   $('test-health').onclick = () => {
     void requestHealthProbe();
   };
+  if ($('create-status-page')) {
+    $('create-status-page').onclick = () => {
+      void requestCreateStatusPage();
+    };
+  }
 
   const scrollArea = $('settings-content');
   let scrollHideTimer;

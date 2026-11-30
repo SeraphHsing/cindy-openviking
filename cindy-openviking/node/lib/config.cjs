@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 
 const DEFAULT_ENDPOINT = 'https://api.vikingdb.cn-beijing.volces.com/openviking';
 
@@ -59,9 +60,17 @@ function normalizeConfig(raw = {}) {
     account: trimString(src.account, ''),
     user: trimString(src.user, ''),
     sendIdentityHeaders: sendIdentityVal === true,
+    connectionIdentity: src.connectionIdentity === null ? null : trimString(src.connectionIdentity),
     bypassEngines: trimString(src.bypass_engines ?? src.bypassEngines, ''),
     bypassSessionPatterns: trimString(src.bypass_session_patterns ?? src.bypassSessionPatterns, ''),
   };
+}
+
+function connectionScope(cfg) {
+  if (!cfg || cfg.connectionIdentity === null) return '';
+  const identity = [normalizeEndpoint(cfg.endpoint), cfg.connectionIdentity || '',
+    cfg.sendIdentityHeaders === true, cfg.account || '', cfg.user || ''];
+  return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
 
 function resolveOvUrl(cfg, apiPath) {
@@ -136,6 +145,7 @@ module.exports = {
   DEFAULT_CONFIG,
   normalizeEndpoint,
   normalizeConfig,
+  connectionScope,
   resolveOvUrl,
   buildOvHeaders,
   parseListSetting,

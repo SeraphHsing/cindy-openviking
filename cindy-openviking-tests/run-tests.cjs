@@ -10,11 +10,11 @@ const vm = require('node:vm');
 
 const PLUGIN_DIR = path.resolve(__dirname, '..', 'cindy-openviking');
 
-const { normalizeConfig, resolveOvUrl, buildOvHeaders, detectOvCliConfHint } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'config.cjs'));
+const { connectionScope, normalizeConfig, resolveOvUrl, buildOvHeaders, detectOvCliConfHint } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'config.cjs'));
 const { sanitizePeerId, normalizeGitRemote, resolveWorkspacePeer } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'workspace.cjs'));
 const { PrewarmManager, RecallManager, estimateTokens, isBypassed } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'recall.cjs'));
 const { sanitizeCapturedText, shouldCaptureSanitizedText, CaptureManager } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'capture.cjs'));
-const { formatListToolsResult, validateToolArgs } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'mcp-proxy.cjs'));
+const { McpProxyClient, formatListToolsResult, validateToolArgs } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'mcp-proxy.cjs'));
 
 let passed = 0;
 async function test(name, fn) {
@@ -83,6 +83,7 @@ async function runMockOpenVikingServer() {
       return json(200, { status: 'ok', result: { skills: [{ name: 'cindy-plugin-creator', uri: 'viking://user/test-user/skills/cindy-plugin-creator', description: 'Build Cindy plugins' }] } });
     }
     if (req.url === '/api/v1/search/search') {
+      if (searchMode === 'denied') return json(403, { status: 'error' });
       if (searchMode === 'oversized') {
         const first = 'viking://~/memories/first.md';
         const second = 'viking://~/memories/second.md';
@@ -94,7 +95,7 @@ async function runMockOpenVikingServer() {
       if (searchMode === 'slow') {
         await new Promise((r) => setTimeout(r, 3000));
       }
-      if (searchMode === 'fail') {
+      if (searchMode === 'fail' || searchMode === 'offline') {
         return json(500, { status: 'error', error: { message: 'boom' } });
       }
       return json(200, {
@@ -110,6 +111,7 @@ async function runMockOpenVikingServer() {
       return json(404, { status: 'error', error: { message: 'legacy route missing' } });
     }
     if (req.url === '/api/v1/search/find') {
+      if (searchMode === 'offline') return json(503, { status: 'error' });
       return json(200, {
         status: 'ok',
         result: {
@@ -383,6 +385,93 @@ async function main() {
       assert.equal(estimateTokens('中文测试abcd') > 5, true);
     });
 
+    await test('recall isolates caches and omits cached context after permission errors', async () => {
+      const cfg = normalizeConfig({ endpoint: mock.baseUrl, account: 'first', send_identity_headers: true });
+      const other = { ...cfg, account: 'second' };
+      const prewarm = new PrewarmManager();
+      const recall = new RecallManager(prewarm);
+      await prewarm.refresh(cfg);
+      const params = { sessionId: 's-isolation', text: 'same cache query', budgetMs: 1500 };
+      assert.equal((await recall.recallForContext({ ...params, cfg })).action, 'context');
+      try {
+        mock.setSearchMode('offline');
+        const same = await recall.recallForContext({ ...params, cfg });
+        assert.equal(same.audit.source, 'cache-6h');
+        const switched = await recall.recallForContext({ ...params, cfg: other });
+        assert.equal(switched.action, 'allow');
+        assert.equal(switched.blocks.length, 0);
+        mock.setSearchMode('denied');
+        const denied = await recall.recallForContext({ ...params, cfg });
+        assert.equal(denied.action, 'allow');
+        assert.equal(denied.blocks.length, 0);
+        assert.equal(prewarm.getSnapshot(cfg), null);
+        mock.setSearchMode('offline');
+        assert.notEqual((await recall.recallForContext({ ...params, cfg })).audit.source, 'cache-6h');
+      } finally {
+        mock.setSearchMode('ok');
+      }
+    });
+
+    await test('capture preserves the original queue across switches and requires confirmation for legacy rows', async () => {
+      const first = normalizeConfig({ endpoint: mock.baseUrl, account: 'first', send_identity_headers: true });
+      const second = { ...first, endpoint: 'https://other.invalid', account: 'second' };
+      const rotated = { ...first, connectionIdentity: 'rotated' };
+      const manager = new CaptureManager();
+      const sessionId = 'capture-switch';
+      await manager.handleHostEvent(first, {
+        name: 'did-message-created',
+        data: { sessionId, messageId: 'scoped', role: 'user', content: 'First server queue message', createdAt: Date.now() - 60000 },
+      });
+      const saved = JSON.parse(JSON.stringify(manager.pending));
+      const restart = new CaptureManager();
+      restart.hydrate({
+        sessions: [manager.getSessionState(first, sessionId)],
+        pending: [...saved, { ...saved[0], scope: '', msgKey: 'legacy', contentClean: 'Legacy queue message' }],
+      });
+      const sent = mock.batchedMessages.length;
+      for (const other of [second, rotated]) {
+        assert.equal((await restart.sweepIdleAndRetry(other, { startup: true })).swept, 0);
+        assert.equal((await restart.retryPendingItem(other, saved[0].msgKey)).ok, false);
+        await restart.flushAndForceCommit(other, sessionId);
+        assert.equal(restart.getSessionStats(sessionId, other).sessionPausedMessages, 2);
+      }
+      assert.equal(mock.batchedMessages.length, sent);
+      assert.equal((await restart.assignPendingItem(first, saved[0].msgKey)).ok, false);
+      assert.equal((await restart.sweepIdleAndRetry(first)).swept, 1);
+      assert.equal(mock.batchedMessages.length, sent + 1);
+      assert.equal((await restart.retryPendingItem(first, 'legacy')).ok, false);
+      assert.equal((await restart.assignPendingItem(first, 'legacy')).ok, true);
+      assert.equal((await restart.retryPendingItem(first, 'legacy')).ok, true);
+      assert.equal(restart.pending.length, 0);
+    });
+
+    await test('MCP closes the old address and ignores a late old session response', async () => {
+      const first = normalizeConfig({ endpoint: 'https://first.invalid' });
+      const second = normalizeConfig({ endpoint: 'https://second.invalid' });
+      const live = globalThis.cindy.fetch;
+      const seen = [];
+      let reply;
+      globalThis.cindy.fetch = (request) => {
+        seen.push(request);
+        if (request.method === 'DELETE') return Promise.resolve({ ok: true, status: 204 });
+        return new Promise((resolve) => { reply = resolve; });
+      };
+      try {
+        const mcp = new McpProxyClient();
+        mcp.setConnection(first);
+        mcp.mcpSessionId = 'old-session';
+        const response = mcp.postJsonRpc(first, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+        mcp.setConnection(second);
+        assert.equal(seen[1].url, 'https://first.invalid/mcp');
+        assert.equal(seen[1].headers['mcp-session-id'], 'old-session');
+        reply({ ok: true, status: 202, headers: { 'mcp-session-id': 'old-late-id' } });
+        await assert.rejects(response, /连接已变更/);
+        assert.equal(mcp.mcpSessionId, '');
+      } finally {
+        globalThis.cindy.fetch = live;
+      }
+    });
+
     await test('capture sanitizer strips injected blocks & triggers backfill + commits', async () => {
       const cleaned = sanitizeCapturedText('<openviking-context>secret loop</openviking-context>\n<system-reminder>hi</system-reminder>\nReal technical discussion about 25GbE NAS.');
       assert.equal(cleaned, 'Real technical discussion about 25GbE NAS.');
@@ -426,7 +515,7 @@ async function main() {
       assert.equal(mock.commits.length, commitsBefore);
 
       // Idle TTL commit sweep commits stale active session
-      const st = cap.ensureSessionState('sessIdle');
+      const st = cap.ensureSessionState('sessIdle', {}, connectionScope(cfg));
       st.estPendingTokens = 150;
       st.lastActivityAt = Date.now() - 35 * 60 * 1000;
       assert.equal((await cap.sweepIdleAndRetry(cfg)).committed, 0);
@@ -501,7 +590,7 @@ async function main() {
         data: { sessionId: 'sessPoison', messageId: 'p-2', role: 'assistant', content: 'Valid sibling reply that should still upload and commit cleanly.' },
       });
       await cap.handleHostEvent(cfg, { name: 'did-turn-end', data: { sessionId: 'sessPoison' } });
-      const poisonStats = cap.getSessionStats('sessPoison');
+      const poisonStats = cap.getSessionStats('sessPoison', cfg);
       assert.equal(poisonStats.sessionHeldMessages, 1);
       assert.equal(poisonStats.sessionActivePendingMessages, 0);
       assert.equal(mock.commits.length, commitsBeforePoison + 1);
@@ -514,7 +603,7 @@ async function main() {
         data: { sessionId: 'sessPoison', messageId: 'p-3', role: 'user', content: 'Follow-up valid message after a quarantined 400 item.' },
       });
       await cap.handleHostEvent(highThresholdCfg, { name: 'did-turn-end', data: { sessionId: 'sessPoison' } });
-      const afterFollowup = cap.getSessionStats('sessPoison');
+      const afterFollowup = cap.getSessionStats('sessPoison', cfg);
       assert.ok(afterFollowup.currentSession.estPendingTokens > 0);
       const savedPoison = JSON.parse(JSON.stringify(cap.pending.filter((m) => m.sessionId === 'sessPoison')));
       assert.equal(savedPoison[0].lastStatus, 400);
@@ -719,6 +808,67 @@ async function main() {
 
       const uiList = await rpc('ov/ui-action', { action: 'list', category: 'memories' });
       assert.ok(Array.isArray(uiList.structuredContent.items) && uiList.structuredContent.items.length === 2);
+
+      const uiRemember = await rpc('ov/ui-action', { action: 'remember', content: 'UI remember regression test' });
+      assert.notEqual(uiRemember.isError, true);
+      assert.equal(uiRemember.structuredContent.mockTool, 'remember');
+
+      await rpc('ov/hydrate', {
+        sessions: [],
+        pending: [{
+          msgKey: 'legacy-ui-assign',
+          scope: '',
+          sessionId: 'abc',
+          messageId: 'legacy-m1',
+          role: 'user',
+          contentClean: 'Legacy message bound via UI action',
+          contentHash: 'hash-legacy-ui-assign',
+          peerId: '',
+          createdAt: Date.now() - 60000,
+          attempts: 0,
+          nextRetryAt: 0,
+        }],
+        audits: [],
+        startup: false,
+      });
+      const uiAssign = await rpc('ov/ui-action', { action: 'assign_pending', msgKey: 'legacy-ui-assign', sessionId: 'abc' });
+      assert.notEqual(uiAssign.isError, true);
+      assert.equal(uiAssign.structuredContent.ok, true);
+      assert.equal(uiAssign.structuredContent.uploaded, true);
+
+      // Per-session recall & capture independent policy toggles
+      const setOff = await rpc('ov/ui-action', {
+        action: 'set_session_policy',
+        sessionId: 'policy-sess',
+        recallEnabled: false,
+        captureEnabled: false,
+      });
+      assert.notEqual(setOff.isError, true);
+      assert.equal(setOff.structuredContent.policy.recallEnabled, false);
+      assert.equal(setOff.structuredContent.policy.captureEnabled, false);
+      const blockedRecall = await rpc('ov/recall-context', { sessionId: 'policy-sess', text: 'Should bypass recall completely' });
+      assert.equal(blockedRecall.action, 'allow');
+      assert.equal(blockedRecall.blocks.length, 0);
+      const blockedSearch = await rpc('ov/search-memory', { sessionId: 'policy-sess', query: 'Should bypass search' });
+      assert.equal(blockedSearch.action, 'allow');
+      assert.equal(blockedSearch.entries.length, 0);
+      await rpc('ov/host-event', {
+        name: 'did-message-created',
+        data: { sessionId: 'policy-sess', messageId: 'p-skip-1', role: 'user', content: 'Must not enqueue when capture disabled' },
+      });
+      const policyState = await rpc('ov/ui-state', { sessionId: 'policy-sess', fast: true });
+      assert.equal(policyState.structuredContent.sessionPolicy.recallEnabled, false);
+      assert.equal(policyState.structuredContent.sessionPolicy.captureEnabled, false);
+      assert.equal(policyState.structuredContent.pendingQueue.length, 0);
+      assert.ok(policyState.structuredContent.sessionsOverview.some((s) => s.sessionId === 'policy-sess' && s.captureEnabled === false));
+      const setDefault = await rpc('ov/ui-action', {
+        action: 'set_session_policy',
+        sessionId: 'policy-sess',
+        recallEnabled: null,
+        captureEnabled: null,
+      });
+      assert.equal(setDefault.structuredContent.policy.recallEnabled, null);
+      assert.equal(setDefault.structuredContent.policy.captureEnabled, null);
       assert.equal(uiList.structuredContent.items[0].isDir, true);
       assert.equal(uiList.structuredContent.items[0].uri, 'viking://~/memories/cases');
       assert.equal(uiList.structuredContent.items[1].uri, 'viking://user/test-user/memories/entities/openviking 记忆插件.md');
@@ -931,7 +1081,10 @@ async function main() {
         const prematureWake = await Promise.race([wait.then(() => true), new Promise((r) => setTimeout(() => r(false), 60))]);
         assert.equal(prematureWake, false);
         await rpc('ov/record-recall-audit', {
-          audit: { sessionId: 's-deb', ts: Date.now(), count: 1, items: [{ uri: 'viking://user/default/memories/a.md', score: 0.9 }] },
+          audit: {
+            scope: connectionScope(normalizeConfig({ endpoint: mock.baseUrl })),
+            sessionId: 's-deb', ts: Date.now(), count: 1, items: [{ uri: 'viking://user/default/memories/a.md', score: 0.9 }],
+          },
         });
         const woken = await wait;
         assert.notEqual(woken.structuredContent.revision, curUi.structuredContent.revision);
@@ -1022,9 +1175,11 @@ async function main() {
           confirmReply: { ok: true, confirmed: false },
           hostHandler: null,
           hostSettings: { endpoint: mock.baseUrl },
+          recallDelayMs: 2500,
         };
         const sandbox = {
           BroadcastChannel: undefined,
+          URL,
           fetch: async () => ({ ok: true, json: async () => harness.hostSettings }),
           cindy: {
             ping: async () => ({}),
@@ -1071,9 +1226,9 @@ async function main() {
             node: {
               request: async ({ method, params }) => {
                 rpcCalls.push({ method, params });
-                if (method === 'ov/recall-context') {
+                if (method === 'ov/recall-context' || method === 'ov/search-memory') {
                   // Simulate hung worker beyond 2s deadline
-                  await new Promise((r) => setTimeout(r, 2500));
+                  await new Promise((r) => setTimeout(r, harness.recallDelayMs));
                   return { ok: true, result: { action: 'context', blocks: [{ id: 'late', text: 'late' }] } };
                 }
                 if (method === 'ov/tool' || method === 'ov/ui-action') {
@@ -1158,10 +1313,12 @@ async function main() {
 
       // Sensitive call_tool & ui_memory_action operations require explicit cindy.confirm approval
       assert.equal(dbMigrations.length, 1);
-      assert.equal(dbMigrations[0].targetVersion, 3);
+      assert.equal(dbMigrations[0].targetVersion, 5);
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 3 && step.sql.some((s) => s.includes('ov_turn_footers'))));
+      assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 5 && step.sql.some((s) => s.includes('ov_session_policies'))));
 
-      const rpcCountBeforeConfirm = rpcCalls.length;
+      const toolRpcs = () => rpcCalls.filter((call) => ['ov/tool', 'ov/ui-action'].includes(call.method));
+      const rpcCountBeforeConfirm = toolRpcs().length;
       h1.confirmReply = { ok: true, confirmed: false };
       for (const [tcId, tool, args, expectDanger] of [
         ['tc-confirm-forget-empty', 'call_tool', { name: 'forget' }, true],
@@ -1184,7 +1341,7 @@ async function main() {
         await hostHandler({ type: 'tool-call', callId: tcId, tool, args });
         assert.equal(confirmPrompts.length, prevPrompts + 1, `${tcId} did not prompt cindy.confirm`);
         assert.equal(confirmPrompts.at(-1).danger, expectDanger, `${tcId} danger flag mismatch`);
-        assert.equal(rpcCalls.length, rpcCountBeforeConfirm, `${tcId} leaked RPC on cancel`);
+        assert.equal(toolRpcs().length, rpcCountBeforeConfirm, `${tcId} leaked RPC on cancel`);
         assert.equal(sent.findLast((x) => x.callId === tcId).result.isError, true);
       }
 
@@ -1199,7 +1356,7 @@ async function main() {
         await hostHandler({ type: 'tool-call', callId: tcId, tool, args });
       }
       assert.equal(confirmPrompts.length, promptsBeforeReads);
-      assert.equal(rpcCalls.length, rpcCountBeforeConfirm + 4);
+      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 4);
 
       h1.confirmReply = { ok: false, errorCode: 'UNAVAILABLE' };
       await hostHandler({
@@ -1208,7 +1365,7 @@ async function main() {
         tool: 'call_tool',
         args: { name: 'privacy_resolve', args: { reference: '{{ov_privacy:api:key}}' } },
       });
-      assert.equal(rpcCalls.length, rpcCountBeforeConfirm + 4);
+      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 4);
       assert.equal(sent.findLast((x) => x.callId === 'tc-confirm-unavail').result.isError, true);
 
       h1.confirmReply = { ok: true, confirmed: true };
@@ -1224,8 +1381,8 @@ async function main() {
         tool: 'ui_memory_action',
         args: { action: 'forget', uri: virtualPath },
       });
-      assert.equal(rpcCalls.length, rpcCountBeforeConfirm + 6);
-      assert.equal(rpcCalls.at(-2).params.args.name, 'set_acl');
+      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 6);
+      assert.equal(toolRpcs().at(-2).params.args.name, 'set_acl');
       assert.equal(rpcCalls.at(-1).method, 'ov/ui-action');
       assert.equal(rpcCalls.at(-1).params.action, 'forget');
 
@@ -1253,6 +1410,27 @@ async function main() {
       const v2 = sent.find((x) => x.hookId === 'h-ctx-1');
       assert.equal(v2.action, 'allow');
       assert.ok(elapsed < 440, `verdict took ${elapsed}ms, expected < 440ms`);
+
+      const hookCalls = () => rpcCalls.filter((c) => ['ov/recall-context', 'ov/search-memory'].includes(c.method)).length;
+      h1.hostSettings = { ...h1.hostSettings, recall_enabled: false };
+      const beforeDisabled = hookCalls();
+      for (const name of ['will-compose-context', 'will-search-memory']) {
+        const hookId = 'off-' + name;
+        await hostHandler({ type: 'event', name, hookId, data: { sessionId: 'off', text: 'sample', query: 'sample' } });
+        assert.equal(sent.find((x) => x.hookId === hookId).action, 'allow');
+      }
+      assert.equal(hookCalls(), beforeDisabled);
+
+      h1.hostSettings = { ...h1.hostSettings, recall_enabled: true };
+      h1.recallDelayMs = 60;
+      const inFlight = hostHandler({ type: 'event', name: 'will-compose-context', hookId: 'late-toggle', data: { text: 'sample' } });
+      await new Promise(setImmediate);
+      assert.equal(hookCalls(), beforeDisabled + 1);
+      h1.hostSettings = { ...h1.hostSettings, recall_enabled: false };
+      await inFlight;
+      assert.equal(sent.find((x) => x.hookId === 'late-toggle').action, 'allow');
+      h1.hostSettings = { ...h1.hostSettings, recall_enabled: true };
+      h1.recallDelayMs = 2500;
 
       await hostHandler({
         type: 'ui-consumers',
@@ -1393,6 +1571,329 @@ async function main() {
         'Restarted plugin must republish hydrated historical turn-ov footer',
       );
       assert.ok(footerStore.has(JSON.stringify(['s-boot', 'reply-boot'])), 'Boot footer buffered before dbReady must persist');
+
+      // 6. syncConfigToWorker skips redundant ov/init when unchanged & resyncs after node-status crash
+      const initCountBefore = rpcCalls.filter((c) => c.method === 'ov/init').length;
+      await hostHandler({ type: 'tool-call', callId: 'tc-cache-1', tool: 'ov_search', args: { query: 'q1' } });
+      await hostHandler({ type: 'tool-call', callId: 'tc-cache-2', tool: 'ov_search', args: { query: 'q2' } });
+      assert.equal(rpcCalls.filter((c) => c.method === 'ov/init').length, initCountBefore);
+      await hostHandler({ type: 'event', name: 'node-status', state: 'crashed' });
+      await hostHandler({ type: 'tool-call', callId: 'tc-cache-3', tool: 'ov_search', args: { query: 'q3' } });
+      assert.equal(rpcCalls.filter((c) => c.method === 'ov/init').length, initCountBefore + 1);
+    });
+
+    await test('settings.js rolls back credential revision on cancel/failure and notifies once on success', async () => {
+      const settingsCode = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.js'), 'utf8');
+      const elements = new Map();
+      const makeEl = () => ({
+        value: '',
+        checked: false,
+        disabled: false,
+        textContent: '',
+        innerHTML: '',
+        className: '',
+        style: {},
+        scrollHeight: 100,
+        clientHeight: 100,
+        classList: { add() {}, remove() {} },
+        appendChild() {},
+        addEventListener() {},
+        getBoundingClientRect: () => ({ right: 300 }),
+      });
+      const kvStore = {
+        endpoint: 'https://ov.example.com',
+        credential_revisions: { 'ov.example.com': { id: 'keep-me', pending: false } },
+      };
+      const broadcasts = [];
+      let failAddConn = true;
+      const sandbox = {
+        URL,
+        crypto: require('node:crypto').webcrypto,
+        document: {
+          getElementById: (id) => {
+            if (!elements.has(id)) elements.set(id, makeEl());
+            return elements.get(id);
+          },
+          createElement: () => makeEl(),
+        },
+        BroadcastChannel: class {
+          postMessage(msg) { broadcasts.push(msg); }
+        },
+        requestAnimationFrame: () => {},
+        setTimeout,
+        clearTimeout,
+        fetch: async (url, init = {}) => {
+          if (url === '/kv' && (!init.method || init.method === 'GET')) {
+            return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(kvStore)) };
+          }
+          if (url === '/kv' && init.method === 'PUT') {
+            Object.assign(kvStore, JSON.parse(init.body));
+            return { ok: true, status: 204 };
+          }
+          if (url === '/connections/ov_custom' && init.method === 'POST') {
+            return { ok: true, status: 200, json: async () => (failAddConn ? { ok: false, error: 'CONFIRM_DENIED' } : { ok: true }) };
+          }
+          if (url === '/secrets' || url === '/connections') {
+            return { ok: true, status: 200, json: async () => [] };
+          }
+          return { ok: true, status: 204, json: async () => ({}) };
+        },
+      };
+      vm.runInNewContext(settingsCode, sandbox, { filename: 'settings.js' });
+      await new Promise((r) => setTimeout(r, 20));
+      broadcasts.length = 0;
+
+      const el = (id) => sandbox.document.getElementById(id);
+      el('conn-host').value = 'ov.example.com';
+      el('conn-token').value = 'secret-token-1234';
+      await el('add-conn').onclick();
+      assert.deepEqual(kvStore.credential_revisions['ov.example.com'], { id: 'keep-me', pending: false });
+      assert.equal(broadcasts.filter((m) => m.type === 'settings-changed').length, 0);
+
+      failAddConn = false;
+      el('conn-host').value = 'ov.example.com';
+      el('conn-token').value = 'secret-token-5678';
+      await el('add-conn').onclick();
+      assert.equal(kvStore.credential_revisions['ov.example.com'].pending, false);
+      assert.notEqual(kvStore.credential_revisions['ov.example.com'].id, 'keep-me');
+      assert.equal(broadcasts.filter((m) => m.type === 'settings-changed').length, 1);
+    });
+
+    await test('main.js deviceSync cross-device proxy, push wakeup, targets catalog, remote confirm, 48KiB truncation, and status page', async () => {
+      const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
+      function createPeerNode({ deviceId, deviceName, targets = [], peerList = [], workerState = {}, largeReadText = '' }) {
+        const sent = [];
+        const confirms = [];
+        const pageUpdates = [];
+        const syncReplies = [];
+        const kv = { endpoint: mock.baseUrl };
+        const state = { hostHandler: null, peers: peerList, sendSyncToPeer: null };
+        const sandbox = {
+          URL,
+          TextEncoder,
+          BroadcastChannel: undefined,
+          fetch: async (url, init = {}) => {
+            if (url === '/kv' && init.method === 'PUT') {
+              Object.assign(kv, JSON.parse(init.body));
+              return { ok: true, status: 204, json: async () => ({}) };
+            }
+            if (url === '/kv') return { ok: true, status: 200, json: async () => ({ ...kv }) };
+            return { ok: true, status: 200, json: async () => [] };
+          },
+          cindy: {
+            ping: async () => ({}),
+            confirm: async (req) => {
+              confirms.push(req);
+              return { ok: true, confirmed: true };
+            },
+            targets: {
+              list: async () => ({ targets }),
+            },
+            tasks: {
+              capabilities: async () => ({ operations: ['createPage', 'updatePage'] }),
+              createPage: async ({ title, viewId }) => ({ taskId: 'page-task-1', title, status: 'active', viewId }),
+              updatePage: async (patch) => {
+                pageUpdates.push(patch);
+                return { taskId: patch.taskId, status: 'active' };
+              },
+            },
+            deviceSync: async (req) => {
+              if (req.op === 'status') {
+                return { ok: true, version: 1, online: true, peers: state.peers, maxBytes: 65536 };
+              }
+              if (req.op === 'reply') {
+                syncReplies.push(req);
+                return { ok: true };
+              }
+              if (req.op === 'request') {
+                if (!state.sendSyncToPeer) return { ok: false, errorCode: 'SYNC_OFFLINE' };
+                return await state.sendSyncToPeer(req.peer, deviceId, req.data);
+              }
+              return { ok: false };
+            },
+            node: {
+              request: async ({ method, params }) => {
+                if (method === 'ov/init') return { ok: true, result: { ok: true, revision: 1 } };
+                if (method === 'ov/ui-state') {
+                  const sc = {
+                    health: { ok: true, latencyMs: 42 },
+                    revision: 'rev-1',
+                    sessionsOverview: workerState.sessionsOverview || [],
+                    pendingQueue: [],
+                    findings: [],
+                    ...workerState,
+                  };
+                  return { ok: true, result: { content: [{ type: 'text', text: JSON.stringify(sc) }], structuredContent: sc } };
+                }
+                if (method === 'ov/ui-action') {
+                  if (params.action === 'read') {
+                    return {
+                      ok: true,
+                      result: {
+                        content: [{ type: 'text', text: largeReadText }],
+                        structuredContent: { text: largeReadText },
+                      },
+                    };
+                  }
+                  return {
+                    ok: true,
+                    result: { content: [{ type: 'text', text: 'ok:' + params.action }], structuredContent: { ok: true, action: params.action } },
+                  };
+                }
+                return { ok: true, result: { ok: true } };
+              },
+            },
+            send: async (msg) => { sent.push(msg); },
+            onHostMessage: (fn) => { state.hostHandler = fn; },
+          },
+          setTimeout,
+          clearTimeout,
+          setInterval,
+          clearInterval,
+          Promise,
+          Map,
+          Set,
+          Date,
+          JSON,
+          Number,
+          String,
+          Array,
+          Object,
+          Math,
+          Boolean,
+          Error,
+        };
+        vm.runInNewContext(mainCode, sandbox, { filename: `${deviceId}-main.js` });
+        return { state, sent, confirms, pageUpdates, syncReplies, kv };
+      }
+
+      const hugeText = 'A'.repeat(60 * 1024);
+      const remoteNode = createPeerNode({
+        deviceId: 'dev-remote',
+        deviceName: 'Remote-Workstation',
+        targets: [{ kind: 'task', id: 'sess-r1', label: 'Fix OpenViking Sync', detail: '/srv/project' }],
+        peerList: [{ deviceId: 'dev-local', deviceName: 'Local-Laptop' }],
+        workerState: {
+          sessionsOverview: [{
+            sessionId: 'sess-r1', ovSessionId: 'cd-sess-r1', engine: 'codex',
+            workdir: '/srv/project', lastActivityAt: Date.now(), lastRecallCount: 3, queuedCount: 1,
+          }],
+        },
+        largeReadText: hugeText,
+      });
+      const localNode = createPeerNode({
+        deviceId: 'dev-local',
+        deviceName: 'Local-Laptop',
+        targets: [{ kind: 'task', id: 'sess-l1', label: 'Local Session', detail: '/local' }],
+        peerList: [{ deviceId: 'dev-remote', deviceName: 'Remote-Workstation' }],
+      });
+
+      const wire = (from, toMap) => {
+        from.state.sendSyncToPeer = async (targetPeerId, fromPeerId, data) => {
+          const target = toMap[targetPeerId];
+          if (!target) return { ok: false, errorCode: 'SYNC_OFFLINE' };
+          const reqId = 'ds-' + Math.random().toString(16).slice(2);
+          await target.state.hostHandler({ type: 'device-sync-request', requestId: reqId, peer: fromPeerId, data });
+          const rep = target.syncReplies.find((r) => r.requestId === reqId);
+          return rep ? { ok: true, data: rep.data } : { ok: false, errorCode: 'SYNC_RESULT_UNKNOWN' };
+        };
+      };
+      wire(localNode, { 'dev-remote': remoteNode });
+      wire(remoteNode, { 'dev-local': localNode });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // 1. Remote ui_get_state returns merged real targets + sessionsOverview
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-state-1',
+        tool: 'ui_get_state',
+        args: { peerId: 'dev-remote', includeTargets: true, fast: true },
+      });
+      const remoteStateMsg = localNode.sent.find((m) => m.callId === 'remote-state-1');
+      assert.equal(remoteStateMsg.result.isError, undefined);
+      assert.equal(remoteStateMsg.result.structuredContent.targetPeer.deviceName, 'Remote-Workstation');
+      assert.equal(remoteStateMsg.result.structuredContent.sessionsCatalog[0].title, 'Fix OpenViking Sync');
+      assert.equal(remoteStateMsg.result.structuredContent.sessionsCatalog[0].lastRecallCount, 3);
+
+      // 2. Remote sensitive action prompts confirm on INITIATING device with remote device name, NOT remote
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-forget-1',
+        tool: 'ui_memory_action',
+        args: { peerId: 'dev-remote', action: 'forget', uri: 'viking://user/default/memories/a.md' },
+      });
+      assert.equal(localNode.confirms.length, 1);
+      assert.match(localNode.confirms[0].body, /Remote-Workstation/);
+      assert.equal(remoteNode.confirms.length, 0);
+      assert.equal(localNode.sent.find((m) => m.callId === 'remote-forget-1').result.structuredContent.ok, true);
+
+      // 3. Remote >48 KiB read payload is safely truncated
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-read-big',
+        tool: 'ui_memory_action',
+        args: { peerId: 'dev-remote', action: 'read', uri: 'viking://user/default/resources/huge.md' },
+      });
+      const bigRes = localNode.sent.find((m) => m.callId === 'remote-read-big').result;
+      assert.equal(bigRes.structuredContent.remoteTruncated, true);
+      assert.match(bigRes.structuredContent.text, /48 KiB/);
+
+      // 4. Remote subscribe + remote tool activity pushes state-changed and wakes local waitAfter (< 1.5s)
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-sub-1',
+        tool: 'ui_memory_action',
+        args: { peerId: 'dev-remote', action: 'remote_subscribe', subscribe: true },
+      });
+      const revBeforePush = remoteStateMsg.result.structuredContent.revision;
+      const waitStart = Date.now();
+      const waitPromise = localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-wait-1',
+        tool: 'ui_get_state',
+        args: { peerId: 'dev-remote', fast: true, waitAfter: revBeforePush },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await remoteNode.state.hostHandler({
+        type: 'node-notification',
+        method: 'ov/remote-event',
+        params: { kind: 'tool', tool: 'ov_remember', sessionId: 'sess-r1' },
+      });
+      await waitPromise;
+      const wakeElapsed = Date.now() - waitStart;
+      assert.ok(wakeElapsed < 2000, `remote push wakeup took ${wakeElapsed}ms`);
+      const wokenMsg = localNode.sent.find((m) => m.callId === 'remote-wait-1');
+      assert.notEqual(wokenMsg.result.structuredContent.unchanged, true);
+      assert.notEqual(wokenMsg.result.structuredContent.revision, revBeforePush);
+
+      // 5. Optional create_status_page + coarse preview deduplication (no latency jitter bumps)
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'create-page-1',
+        tool: 'ui_memory_action',
+        args: { action: 'create_status_page' },
+      });
+      assert.equal(localNode.sent.find((m) => m.callId === 'create-page-1').result.structuredContent.taskId, 'page-task-1');
+      assert.equal(localNode.pageUpdates.length, 1);
+      assert.equal(localNode.pageUpdates[0].preview, '🟢 已连接 · 运行正常');
+      assert.equal(localNode.pageUpdates[0].unread, undefined);
+      // Latency jitter with same coarse status MUST NOT trigger another updatePage (prevents task list jumping)
+      await localNode.state.hostHandler({
+        type: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: true, latencyMs: 91, pendingMessages: 0, activePendingMessages: 0, heldMessages: 0, pausedMessages: 0 },
+      });
+      assert.equal(localNode.pageUpdates.length, 1);
+      // Coarse status transition (connected -> disconnected) triggers updatePage with phase:'error' and no unread
+      await localNode.state.hostHandler({
+        type: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: false, latencyMs: null, pendingMessages: 0, activePendingMessages: 0, heldMessages: 0, pausedMessages: 0 },
+      });
+      assert.equal(localNode.pageUpdates.length, 2);
+      assert.equal(localNode.pageUpdates[1].preview, '🔴 OpenViking 未连接');
+      assert.equal(localNode.pageUpdates[1].phase, 'error');
+      assert.equal(localNode.pageUpdates[1].unread, undefined);
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

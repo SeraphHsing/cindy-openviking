@@ -19,8 +19,11 @@
   "sessionContext": true,
   "confirm": true,
   "library": true,
+  "deviceSync": true,
   "agent": {
-    "hostTools": ["history"]
+    "hostTools": ["history"],
+    "tasks": true,
+    "targets": true
   },
   "node": {
     "entry": "node/worker.cjs",
@@ -188,12 +191,14 @@
     {
       "name": "ui_get_state",
       "approval": "auto",
-      "description": "供交互面板获取连接状态、最近召回审计、会话队列及 Doctor 报告。",
+      "description": "供交互面板获取连接状态、最近召回审计、会话队列、会话列表及 Doctor 报告，支持跨设备查看。",
       "parameters": {
         "type": "object",
         "properties": {
           "sessionId": { "type": "string" },
           "workingDir": { "type": "string" },
+          "peerId": { "type": "string", "maxLength": 128 },
+          "includeTargets": { "type": "boolean" },
           "refreshHealth": { "type": "boolean" },
           "fast": { "type": "boolean" },
           "waitAfter": { "type": "string", "maxLength": 100 }
@@ -203,16 +208,17 @@
     },
     {
       "name": "ui_memory_action",
-      "description": "供交互面板浏览、预览和维护 OpenViking 存储库，或者手动提交当前会话。",
+      "description": "供交互面板浏览、预览和维护 OpenViking 存储库，管理会话旁路开关、跨端状态台及手动提交会话。",
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "discard_pending"]
+            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "assign_pending", "discard_pending", "set_session_policy", "create_status_page", "remote_subscribe"]
           },
           "sessionId": { "type": "string" },
           "workingDir": { "type": "string" },
+          "peerId": { "type": "string", "maxLength": 128 },
           "msgKey": { "type": "string", "maxLength": 256 },
           "query": { "type": "string" },
           "category": { "type": "string" },
@@ -223,6 +229,9 @@
           "mode": { "type": "string" },
           "revision": { "type": "string", "maxLength": 64 },
           "recursive": { "type": "boolean" },
+          "recallEnabled": { "type": ["boolean", "null"] },
+          "captureEnabled": { "type": ["boolean", "null"] },
+          "subscribe": { "type": "boolean" },
           "taskId": { "type": "string", "maxLength": 128 },
           "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
         },
@@ -324,6 +333,12 @@
           "title": "OpenViking 全局记忆",
           "resourceUri": "ui://cindy-openviking/panel",
           "scope": "global"
+        },
+        {
+          "id": "ov-status-page",
+          "title": "OpenViking 状态台",
+          "resourceUri": "ui://cindy-openviking/panel",
+          "scope": "task"
         },
         {
           "id": "ov-popover",

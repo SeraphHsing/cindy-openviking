@@ -1,6 +1,6 @@
 'use strict';
 
-const { resolveOvUrl, buildOvHeaders, normalizeEndpoint } = require('./config.cjs');
+const { resolveOvUrl, buildOvHeaders, normalizeEndpoint, connectionScope } = require('./config.cjs');
 const { cindyRawFetch, parseMaybeJson, getHeaderCaseInsensitive, getSessionContext, notifyRemoteActivity } = require('./ov-http.cjs');
 
 const TOOLS_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -400,27 +400,58 @@ function extractMcpResponses(headers, bodyText) {
 
 class McpProxyClient {
   constructor() {
-    this.endpointKey = '';
+    this.config = null;
+    this.scope = '';
+    this.generation = 0;
+    this.initializing = null;
     this.mcpSessionId = '';
     this.nextRpcId = 1;
     this.liveTools = [];
     this.liveToolsFetchedAt = 0;
   }
 
-  invalidateIfEndpointChanged(cfg) {
-    const key = normalizeEndpoint(cfg && cfg.endpoint);
-    if (this.endpointKey && this.endpointKey !== key) {
-      void this.closeSession(cfg);
-      this.mcpSessionId = '';
-      this.liveTools = [];
-      this.liveToolsFetchedAt = 0;
+  setConnection(cfg) {
+    const scope = connectionScope(cfg);
+    if (this.config && this.scope === scope) return;
+    const previous = this.config;
+    const previousSession = this.mcpSessionId;
+    this.config = cfg;
+    this.scope = scope;
+    this.generation++;
+    this.initializing = null;
+    this.mcpSessionId = '';
+    this.liveTools = [];
+    this.liveToolsFetchedAt = 0;
+    // A credential may have changed on the same host. Leave that session to expire.
+    if (previousSession && previous && cfg.connectionIdentity !== null &&
+        previous.endpoint !== cfg.endpoint) {
+      try {
+        if (new URL(previous.endpoint).hostname !== new URL(cfg.endpoint).hostname ||
+            (previous.connectionIdentity === cfg.connectionIdentity &&
+              previous.account === cfg.account && previous.user === cfg.user &&
+              previous.sendIdentityHeaders === cfg.sendIdentityHeaders)) {
+          void this.closeSession(previous, previousSession);
+        }
+      } catch {
+        // Invalid addresses cannot own a usable session.
+      }
     }
-    this.endpointKey = key;
+  }
+
+  assertConnection(cfg, generation = this.generation) {
+    if (!this.config) this.setConnection(cfg);
+    else if (generation !== this.generation || this.scope !== connectionScope(cfg)) {
+      throw new Error('OpenViking 连接已变更。');
+    }
+    if (!this.scope) throw new Error('无法确认当前 OpenViking 连接，请检查凭证设置。');
   }
 
   async postJsonRpc(cfg, payload, { actorPeerId = '', timeoutMs = 15000 } = {}) {
+    this.assertConnection(cfg);
+    const generation = this.generation;
     const startedAt = Date.now();
     const endpoint = normalizeEndpoint(cfg?.endpoint || '');
+    const scope = this.scope;
     const url = resolveOvUrl(cfg, '/mcp');
     const headers = buildOvHeaders(cfg, {
       actorPeerId,
@@ -440,40 +471,49 @@ class McpProxyClient {
       });
     } catch (err) {
       const now = Date.now();
-      notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: false, status: Number(err?.status) || 0, latencyMs: now - startedAt, at: now, transportError: true });
+      notifyRemoteActivity({ endpoint, scope, apiPath: '/mcp', ok: false, status: Number(err?.status) || 0, latencyMs: now - startedAt, at: now, transportError: true });
       throw err;
     }
     const now = Date.now();
     const latencyMs = now - startedAt;
+    this.assertConnection(cfg, generation);
     if (!res || res.ok === false) {
       const status = (res && res.status) || 0;
-      notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: false, status, latencyMs, at: now, transportError: true });
+      notifyRemoteActivity({ endpoint, scope, apiPath: '/mcp', ok: false, status, latencyMs, at: now, transportError: true });
       const err = new Error((res && res.message) || 'MCP request failed');
       err.status = status;
       throw err;
     }
-    const sid = getHeaderCaseInsensitive(res.headers, 'mcp-session-id');
-    if (sid) this.mcpSessionId = sid;
-
     if (res.status < 200 || res.status >= 300) {
-      notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: false, status: res.status, latencyMs, at: now });
+      notifyRemoteActivity({ endpoint, scope, apiPath: '/mcp', ok: false, status: res.status, latencyMs, at: now });
       const err = new Error(`MCP HTTP ${res.status}: ${String(res.body || '').slice(0, 300)}`);
       err.status = res.status;
       throw err;
     }
+    const sid = getHeaderCaseInsensitive(res.headers, 'mcp-session-id');
+    if (sid) this.mcpSessionId = sid;
     if (res.status === 202 || !String(res.body || '').trim()) {
-      notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: true, status: res.status, latencyMs, at: now });
+      notifyRemoteActivity({ endpoint, scope, apiPath: '/mcp', ok: true, status: res.status, latencyMs, at: now });
       return [];
     }
     const parsed = extractMcpResponses(res.headers, res.body);
-    notifyRemoteActivity({ endpoint, apiPath: '/mcp', ok: true, status: res.status, latencyMs, at: now });
+    notifyRemoteActivity({ endpoint, scope, apiPath: '/mcp', ok: true, status: res.status, latencyMs, at: now });
     return parsed;
   }
 
   async ensureSession(cfg, actorPeerId = '', timeoutMs = 10000) {
-    this.invalidateIfEndpointChanged(cfg);
+    this.assertConnection(cfg);
+    if (this.initializing) return this.initializing;
     if (this.mcpSessionId) return;
+    const job = this.openSession(cfg, actorPeerId, timeoutMs).finally(() => {
+      if (this.initializing === job) this.initializing = null;
+    });
+    this.initializing = job;
+    return job;
+  }
 
+  async openSession(cfg, actorPeerId, timeoutMs) {
+    const generation = this.generation;
     const initId = this.nextRpcId++;
     const msgs = await this.postJsonRpc(
       cfg,
@@ -494,6 +534,7 @@ class McpProxyClient {
       throw new Error(initResp.error.message || 'MCP initialize error');
     }
 
+    this.assertConnection(cfg, generation);
     try {
       await this.postJsonRpc(
         cfg,
@@ -505,10 +546,7 @@ class McpProxyClient {
     }
   }
 
-  async closeSession(cfg) {
-    if (!this.mcpSessionId) return;
-    const sid = this.mcpSessionId;
-    this.mcpSessionId = '';
+  async closeSession(cfg, sid) {
     try {
       const url = resolveOvUrl(cfg, '/mcp');
       const headers = buildOvHeaders(cfg, { contentType: '' });
@@ -520,9 +558,12 @@ class McpProxyClient {
   }
 
   async callRpcWithRetry(cfg, method, params, { actorPeerId = '', timeoutMs = 20000 } = {}) {
+    this.assertConnection(cfg);
+    const generation = this.generation;
     const canReplay = method === 'tools/list' || (method === 'tools/call' && READ_ONLY_TOOLS.has(params?.name));
     for (let attempt = 0; attempt < 2; attempt++) {
       await this.ensureSession(cfg, actorPeerId, Math.min(timeoutMs, 10000));
+      this.assertConnection(cfg, generation);
       const rpcId = this.nextRpcId++;
       const sessionId = this.mcpSessionId;
       try {
@@ -541,6 +582,7 @@ class McpProxyClient {
         }
         return matched.result;
       } catch (err) {
+        this.assertConnection(cfg, generation);
         const sessionLost = (err.status === 404 && Boolean(sessionId)) || SESSION_ERROR.test(String(err.message || ''));
         if (sessionLost && this.mcpSessionId === sessionId) this.mcpSessionId = '';
         if (sessionLost && canReplay && attempt === 0) continue;
@@ -550,12 +592,14 @@ class McpProxyClient {
   }
 
   async listLiveTools(cfg, { force = false, actorPeerId = '' } = {}) {
-    this.invalidateIfEndpointChanged(cfg);
+    this.assertConnection(cfg);
+    const generation = this.generation;
     if (!force && this.liveTools.length > 0 && Date.now() - this.liveToolsFetchedAt < TOOLS_CACHE_TTL_MS) {
       return { source: 'cache', tools: this.liveTools };
     }
     try {
       const result = await this.callRpcWithRetry(cfg, 'tools/list', {}, { actorPeerId, timeoutMs: 10000 });
+      this.assertConnection(cfg, generation);
       const list = result && Array.isArray(result.tools) ? result.tools : [];
       if (list.length > 0) {
         this.liveTools = list;

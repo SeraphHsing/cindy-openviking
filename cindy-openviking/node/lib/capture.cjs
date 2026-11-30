@@ -8,6 +8,7 @@ const {
   commitSession,
 } = require('./ov-http.cjs');
 const { estimateTokens, isBypassed } = require('./recall.cjs');
+const { connectionScope } = require('./config.cjs');
 
 const BATCH_LIMIT = 100;
 const MAX_SEEN_KEYS = 4000;
@@ -142,8 +143,9 @@ function formatHttpError(res) {
 }
 
 class CaptureManager {
-  constructor({ onPersist } = {}) {
+  constructor({ onPersist, isCurrent = () => true } = {}) {
     this.onPersist = typeof onPersist === 'function' ? onPersist : () => {};
+    this.isCurrent = isCurrent;
     this.sessions = new Map();
     this.pending = []; // array of queued messages across sessions
     this.seenKeys = new Set();
@@ -152,17 +154,17 @@ class CaptureManager {
   }
 
   hydrate({ sessions = [], pending = [] } = {}) {
-    this.sessions.clear();
-    this.pending = [];
-    this.seenKeys.clear();
     for (const s of sessions) {
       if (s && s.sessionId) {
-        this.sessions.set(s.sessionId, s);
+        const key = this.sessionKey(s.sessionId, s.scope);
+        if (!this.sessions.has(key)) this.sessions.set(key, s);
       }
     }
+    const queuedKeys = new Set(this.pending.map((item) => item.msgKey));
+    const restored = [];
     for (const m of pending) {
-      if (m && m.msgKey && m.sessionId) {
-        this.pending.push({
+      if (m && m.msgKey && m.sessionId && !queuedKeys.has(m.msgKey) && !this.seenKeys.has(m.msgKey)) {
+        restored.push({
           ...m,
           lastStatus: Number(m.lastStatus) || 0,
           lastError: String(m.lastError || ''),
@@ -172,6 +174,7 @@ class CaptureManager {
         this.trackSeen(m.msgKey);
       }
     }
+    this.pending = restored.concat(this.pending);
   }
 
   trackSeen(key) {
@@ -188,12 +191,22 @@ class CaptureManager {
     return s.startsWith('cd-') ? s : `cd-${s}`;
   }
 
-  ensureSessionState(sessionId, meta = {}) {
+  sessionKey(sessionId, scope = '') {
+    return JSON.stringify([scope, sessionId]);
+  }
+
+  getSessionState(cfg, sessionId) {
+    return this.sessions.get(this.sessionKey(sessionId, connectionScope(cfg)));
+  }
+
+  ensureSessionState(sessionId, meta = {}, scope = '') {
     if (!sessionId) return null;
-    let st = this.sessions.get(sessionId);
+    const key = this.sessionKey(sessionId, scope);
+    let st = this.sessions.get(key);
     if (!st) {
       st = {
         sessionId,
+        scope,
         ovSessionId: this.ovSessionId(sessionId),
         engine: meta.engine || '',
         workdir: meta.workdir || '',
@@ -208,7 +221,7 @@ class CaptureManager {
         state: 'active',
         lastError: '',
       };
-      this.sessions.set(sessionId, st);
+      this.sessions.set(key, st);
     } else {
       if (meta.engine) st.engine = meta.engine;
       if (meta.workdir) st.workdir = meta.workdir;
@@ -217,30 +230,34 @@ class CaptureManager {
     return st;
   }
 
-  getSessionStats(sessionId = '') {
+  getSessionStats(sessionId = '', cfg) {
     const sid = sessionId || '';
-    const st = sid ? this.sessions.get(sid) : null;
-    const totalHeld = this.pending.filter((m) => m.heldAt > 0).length;
-    const totalActive = this.pending.length - totalHeld;
+    const scope = connectionScope(cfg);
+    const st = sid && scope ? this.getSessionState(cfg, sid) : null;
+    const eligible = (item) => scope && item.scope === scope;
+    const held = (item) => eligible(item) && item.heldAt > 0;
+    const active = (item) => eligible(item) && !(item.heldAt > 0);
     const sessionItems = sid ? this.pending.filter((m) => m.sessionId === sid) : this.pending;
-    const sessionHeld = sessionItems.filter((m) => m.heldAt > 0).length;
-    const sessionActive = sessionItems.length - sessionHeld;
     return {
-      totalSessions: this.sessions.size,
+      totalSessions: Array.from(this.sessions.values()).filter(eligible).length,
       totalPendingMessages: this.pending.length,
-      totalActivePendingMessages: totalActive,
-      totalHeldMessages: totalHeld,
+      totalActivePendingMessages: this.pending.filter(active).length,
+      totalHeldMessages: this.pending.filter(held).length,
+      totalPausedMessages: this.pending.filter((item) => !eligible(item)).length,
       sessionPendingMessages: sessionItems.length,
-      sessionActivePendingMessages: sessionActive,
-      sessionHeldMessages: sessionHeld,
+      sessionActivePendingMessages: sessionItems.filter(active).length,
+      sessionHeldMessages: sessionItems.filter(held).length,
+      sessionPausedMessages: sessionItems.filter((item) => !eligible(item)).length,
       currentSession: st || null,
     };
   }
 
-  listSessionsSummary(limit = 20) {
-    const arr = Array.from(this.sessions.values()).sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+  listSessionsSummary(limit = 20, cfg) {
+    const scope = connectionScope(cfg);
+    const arr = Array.from(this.sessions.values()).filter((s) => scope && s.scope === scope)
+      .sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
     return arr.slice(0, limit).map((s) => {
-      const items = this.pending.filter((m) => m.sessionId === s.sessionId);
+      const items = this.pending.filter((m) => m.sessionId === s.sessionId && m.scope === scope);
       const heldCount = items.filter((m) => m.heldAt > 0).length;
       return {
         ...s,
@@ -265,6 +282,8 @@ class CaptureManager {
   }
 
   enqueueRawMessage(cfg, sessionState, rawMsg) {
+    if (!this.isCurrent(cfg)) return false;
+    const scope = sessionState.scope;
     const sessionId = sessionState.sessionId;
     const role = normalizeRole(rawMsg.role);
     if (!role) return false;
@@ -276,12 +295,13 @@ class CaptureManager {
 
     const contentHash = sha256(`${role}\n${checked.text}`);
     const messageId = String(rawMsg.messageId || rawMsg.id || '');
-    const msgKey = messageId ? `${sessionId}:${messageId}:${contentHash.slice(0, 12)}` : `${sessionId}:${contentHash}`;
+    const msgKey = sha256(JSON.stringify([scope, sessionId, messageId, contentHash]));
 
     if (this.seenKeys.has(msgKey)) return false;
 
     const item = {
       msgKey,
+      scope,
       sessionId,
       messageId,
       role,
@@ -314,6 +334,10 @@ class CaptureManager {
 
   async backfillGap(cfg, sessionState) {
     if (typeof globalThis.cindy?.host?.call !== 'function') return 0;
+    // History cursors span the whole Cindy session, including turns captured by another connection.
+    const differentScope = (item) => item.sessionId === sessionState.sessionId && item.scope !== sessionState.scope;
+    if (!sessionState.scope || this.pending.some(differentScope) ||
+        Array.from(this.sessions.values()).some(differentScope)) return 0;
     try {
       const args = {
         session_ids: [sessionState.sessionId],
@@ -351,8 +375,9 @@ class CaptureManager {
     }
   }
 
-  async handleHostEvent(cfg, event, peerResolver) {
+  async handleHostEvent(cfg, event, peerResolver, options = {}) {
     if (!cfg || !cfg.enabled || !cfg.captureEnabled) return;
+    const scope = connectionScope(cfg);
     const { name, dropped, data = {} } = event || {};
     const sessionId = String(data.sessionId || '').trim();
     if (!sessionId) return;
@@ -362,8 +387,16 @@ class CaptureManager {
       engine: data.engine || data.agent || '',
       workdir: data.workdir || '',
       peerId: peer.peerId || '',
-    });
+    }, scope);
     if (!st) return;
+
+    if (options.captureBypassed === true) {
+      if (name === 'did-message-created' || name === 'did-session-created' || name === 'did-session-switched') {
+        st.lastActivityAt = Date.now();
+        this.onPersist({ upsertSessions: [st] });
+      }
+      return;
+    }
 
     if (isBypassed(cfg, { sessionId, engine: st.engine, workdir: st.workdir })) {
       return;
@@ -406,7 +439,7 @@ class CaptureManager {
         await this.backfillGap(cfg, st);
         await this.flushAndForceCommit(cfg, sessionId, { reason: 'task-archived', markArchived: true });
       } else if (['completed', 'error', 'cancelled', 'interrupted'].includes(status) &&
-        this.pending.some((item) => item.sessionId === sessionId && !(item.heldAt > 0))) {
+        this.pending.some((item) => item.sessionId === sessionId && item.scope === scope && !(item.heldAt > 0))) {
         await this.flushAndMaybeCommit(cfg, sessionId);
       } else {
         this.onPersist({ upsertSessions: [st] });
@@ -424,13 +457,15 @@ class CaptureManager {
   }
 
   async flushSessionLocked(cfg, sessionId, { retryNow = false, targetMsgKey = '' } = {}) {
-    const st = this.sessions.get(sessionId);
+    const scope = connectionScope(cfg);
+    if (!scope || !this.isCurrent(cfg)) return { deliveryError: '连接配置已变更或无法确认，已暂停上传。' };
+    const st = this.getSessionState(cfg, sessionId);
     if (!st) return { sent: 0, tokensAdded: 0, heldAdded: 0 };
 
     const now = Date.now();
     const ready = [];
     for (const item of this.pending) {
-      if (item.sessionId !== sessionId) continue;
+      if (item.sessionId !== sessionId || item.scope !== scope) continue;
       if (targetMsgKey) {
         if (item.msgKey === targetMsgKey) ready.push(item);
         continue;
@@ -448,6 +483,10 @@ class CaptureManager {
     const deliveredKeys = [];
 
     for (let i = 0; i < ready.length; i += BATCH_LIMIT) {
+      if (!this.isCurrent(cfg)) {
+        deliveryError = '连接配置已变更，已暂停上传。';
+        break;
+      }
       const slice = ready.slice(i, i + BATCH_LIMIT);
       const wireMsgs = slice.map((m) => this.buildWirePayload(m));
       let res = await sendSessionMessagesBatch(cfg, st.ovSessionId, wireMsgs, st.peerId, 15000);
@@ -456,6 +495,11 @@ class CaptureManager {
         // Fallback serial delivery when server lacks batch route or a batch contains a rejected 4xx item
         let serialOk = true;
         for (let j = 0; j < slice.length; j++) {
+          if (!this.isCurrent(cfg)) {
+            deliveryError = '连接配置已变更，已暂停上传。';
+            serialOk = false;
+            break;
+          }
           const singleRes = await sendSessionMessage(cfg, st.ovSessionId, wireMsgs[j], st.peerId, 10000);
           if (singleRes.ok) {
             totalSent++;
@@ -548,6 +592,10 @@ class CaptureManager {
     return await this.withSessionLock(target.sessionId, async () => {
       const item = this.pending.find((m) => m.msgKey === key);
       if (!item) return { ok: false, error: '队列中未找到该消息。' };
+      const scope = connectionScope(cfg);
+      if (!scope || item.scope !== scope || !this.isCurrent(cfg)) {
+        return { ok: false, error: '消息已暂停。请切回原连接，或为归属未知的消息确认连接。' };
+      }
       item.heldAt = 0;
       item.holdReason = '';
       item.nextRetryAt = 0;
@@ -565,6 +613,21 @@ class CaptureManager {
     });
   }
 
+  async assignPendingItem(cfg, msgKey) {
+    const target = this.pending.find((item) => item.msgKey === msgKey);
+    if (!target) return { ok: false, error: '队列中未找到该消息。' };
+    return this.withSessionLock(target.sessionId, async () => {
+      const scope = connectionScope(cfg);
+      if (!scope || !this.isCurrent(cfg) || target.scope || !this.pending.includes(target)) {
+        return { ok: false, error: '当前连接不可用，或消息已经绑定连接。' };
+      }
+      target.scope = scope;
+      const state = this.ensureSessionState(target.sessionId, { peerId: target.peerId }, scope);
+      this.onPersist({ upsertSessions: [state], upsertPending: [target] });
+      return { ok: true };
+    });
+  }
+
   async discardPendingItem(msgKey) {
     const key = String(msgKey || '').trim();
     const target = this.pending.find((m) => m.msgKey === key);
@@ -573,8 +636,8 @@ class CaptureManager {
       const idx = this.pending.findIndex((m) => m.msgKey === key);
       if (idx === -1) return { ok: false, error: '队列中未找到该消息。' };
       const [removed] = this.pending.splice(idx, 1);
-      const st = this.sessions.get(removed.sessionId);
-      if (st && !this.pending.some((m) => m.sessionId === removed.sessionId)) {
+      const st = this.sessions.get(this.sessionKey(removed.sessionId, removed.scope));
+      if (st && !this.pending.some((m) => m.sessionId === removed.sessionId && m.scope === removed.scope)) {
         st.lastError = '';
       }
       this.onPersist({
@@ -586,7 +649,9 @@ class CaptureManager {
   }
 
   async commitLocked(cfg, sessionId, { keepRecentCount = 0, reason = 'manual', markArchived = false } = {}) {
-    const st = this.ensureSessionState(sessionId);
+    const scope = connectionScope(cfg);
+    if (!scope || !this.isCurrent(cfg)) return { ok: false, error: '连接配置已变更或无法确认，已暂停提交。' };
+    const st = this.ensureSessionState(sessionId, {}, scope);
     if (!st) return { ok: false, error: 'Missing sessionId' };
 
     if (markArchived) {
@@ -595,7 +660,7 @@ class CaptureManager {
     }
     const retryNow = reason === 'manual' || reason === 'manual-tool' || reason === 'manual-ui';
     const { deliveryError } = await this.flushSessionLocked(cfg, sessionId, { retryNow });
-    const sessionItems = this.pending.filter((item) => item.sessionId === sessionId);
+    const sessionItems = this.pending.filter((item) => item.sessionId === sessionId && item.scope === scope);
     const activePending = sessionItems.filter((item) => !(item.heldAt > 0)).length;
     const held = sessionItems.length - activePending;
     if (activePending) {
@@ -614,6 +679,7 @@ class CaptureManager {
       };
     }
 
+    if (!this.isCurrent(cfg)) return { ok: false, error: '连接配置已变更，已暂停提交。' };
     const res = await commitSession(cfg, st.ovSessionId, keepRecentCount, st.peerId, 30000);
     if (res.ok) {
       const skipped = res.result?.status === 'skipped' || res.result?.archived === false;
@@ -621,8 +687,8 @@ class CaptureManager {
         st.estPendingTokens = 0;
         st.serverPendingTokens = 0;
       } else {
-        const meta = await getSession(cfg, st.ovSessionId, false, 4000);
-        if (meta.ok && typeof meta.result?.pending_tokens === 'number') {
+        const meta = this.isCurrent(cfg) ? await getSession(cfg, st.ovSessionId, false, 4000) : null;
+        if (meta?.ok && typeof meta.result?.pending_tokens === 'number') {
           st.estPendingTokens = meta.result.pending_tokens;
           st.serverPendingTokens = meta.result.pending_tokens;
         }
@@ -647,9 +713,11 @@ class CaptureManager {
   async flushAndMaybeCommit(cfg, sessionId) {
     return await this.withSessionLock(sessionId, async () => {
       const { deliveryError } = await this.flushSessionLocked(cfg, sessionId);
-      const st = this.sessions.get(sessionId);
+      const scope = connectionScope(cfg);
+      const st = this.getSessionState(cfg, sessionId);
       if (!st) return { flushed: true, committed: false };
-      if (deliveryError || !(st.estPendingTokens || 0) || this.pending.some((item) => item.sessionId === sessionId && !(item.heldAt > 0))) {
+      if (deliveryError || !this.isCurrent(cfg) || !(st.estPendingTokens || 0) ||
+          this.pending.some((item) => item.sessionId === sessionId && item.scope === scope && !(item.heldAt > 0))) {
         return { flushed: true, committed: false };
       }
 
@@ -673,7 +741,8 @@ class CaptureManager {
   }
 
   async sweepIdleAndRetry(cfg, { startup = false } = {}) {
-    if (!cfg || !cfg.enabled || !cfg.captureEnabled || this.flushInFlight) return { swept: 0, committed: 0 };
+    const scope = connectionScope(cfg);
+    if (!scope || !cfg.enabled || !cfg.captureEnabled || !this.isCurrent(cfg) || this.flushInFlight) return { swept: 0, committed: 0 };
     this.flushInFlight = true;
     const now = Date.now();
     const idleMs = Math.max(5, Number(cfg.idleCommitMinutes) || 30) * 60 * 1000;
@@ -684,25 +753,25 @@ class CaptureManager {
       const staleUnattemptedMs = 30 * 1000;
       const sessionIds = new Set([
         ...this.pending
-          .filter((m) => !(m.heldAt > 0) && (
+          .filter((m) => m.scope === scope && !(m.heldAt > 0) && (
             startup ||
             (m.attempts > 0 && !(m.nextRetryAt > now)) ||
             (!m.attempts && now - (m.createdAt || 0) >= staleUnattemptedMs)
           ))
           .map((m) => m.sessionId),
         ...Array.from(this.sessions.values())
-          .filter((s) => (s.estPendingTokens || 0) > 0 &&
+          .filter((s) => s.scope === scope && (s.estPendingTokens || 0) > 0 &&
             (s.state === 'archived' || (startup && s.state === 'active' && now - (s.lastActivityAt || 0) >= idleMs)))
           .map((s) => s.sessionId),
       ]);
 
       for (const sid of sessionIds) {
         await this.withSessionLock(sid, async () => {
-          const st = this.sessions.get(sid);
-          if (!st || isBypassed(cfg, { sessionId: sid, engine: st.engine, workdir: st.workdir })) return;
+          const st = this.getSessionState(cfg, sid);
+          if (!st || !this.isCurrent(cfg) || isBypassed(cfg, { sessionId: sid, engine: st.engine, workdir: st.workdir })) return;
           swept++;
           const { deliveryError } = await this.flushSessionLocked(cfg, sid);
-          const remainingForSid = this.pending.some((m) => m.sessionId === sid && !(m.heldAt > 0));
+          const remainingForSid = this.pending.some((m) => m.sessionId === sid && m.scope === scope && !(m.heldAt > 0));
           const archived = st.state === 'archived';
           const startupIdle = startup && st.state === 'active' && now - (st.lastActivityAt || 0) >= idleMs;
           if (!deliveryError && !remainingForSid && (st.estPendingTokens || 0) > 0 && (archived || startupIdle)) {

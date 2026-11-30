@@ -1,6 +1,6 @@
 'use strict';
 
-const { detectOvCliConfHint } = require('./config.cjs');
+const { connectionScope, detectOvCliConfHint } = require('./config.cjs');
 const { getSystemStatus, getSession } = require('./ov-http.cjs');
 
 const WORKSPACE_PEER_HINT = '{"version": 1, "peer": {"id": "my-project"}}';
@@ -43,7 +43,7 @@ async function buildDoctorReport({
 
   const prewarm = prewarmManager ? prewarmManager.getSnapshot(cfg, peerInfo?.peerId || '') : null;
   const lastRecall = recallManager ? recallManager.getAudit(sessionId) : null;
-  const captureStats = captureManager ? captureManager.getSessionStats(sessionId) : null;
+  const captureStats = captureManager ? captureManager.getSessionStats(sessionId, cfg) : null;
   const ovcliHint = detectOvCliConfHint();
 
   const findings = [];
@@ -52,6 +52,14 @@ async function buildDoctorReport({
     findings.push({ level: 'warn', area: 'plugin', message: '插件总开关当前已关闭（enabled=false）。' });
   } else {
     findings.push({ level: 'ok', area: 'plugin', message: '插件总开关已启用（常驻 resident 模式）。' });
+  }
+
+  if (cfg.enabled && !connectionScope(cfg)) {
+    findings.push({
+      level: 'warn',
+      area: 'auth',
+      message: '当前连接尚未确认凭证或地址格式不受支持（请在设置页保存默认 Vault API Key、添加对应自定义 HTTPS 连接，或使用本地 http://127.0.0.1 / localhost），自动召回、对话采集与 MCP 工具已暂停。',
+    });
   }
 
   if (health.ok === true) {
@@ -136,6 +144,13 @@ async function buildDoctorReport({
       level: 'warn',
       area: 'capture',
       message: `有 ${captureStats.totalHeldMessages} 条消息被服务端永久拒绝 (4xx) 并已隔离保留，未阻塞后续对话提交；可在「队列」标签页查看原因并手动重试或删除。`,
+    });
+  }
+  if (captureStats?.totalPausedMessages > 0) {
+    findings.push({
+      level: 'warn',
+      area: 'capture',
+      message: `有 ${captureStats.totalPausedMessages} 条消息因连接不同或归属未知而暂停。请到「队列」查看。`,
     });
   }
 

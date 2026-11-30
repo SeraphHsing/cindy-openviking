@@ -262,12 +262,33 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
       return app.getHostContext()?.cindy?.context?.workingDir || '';
     }
 
+    const wakeHint = '当前插件引擎会话尚未唤醒，请先发送一条消息后再刷新。';
+
+    function engineUnavailable(error) {
+      return /\bacp-plugin:[^\r\n]*?\bis unavailable\b/i.test(String(error?.message ?? error ?? ''));
+    }
+
     async function callTool(name, args) {
-      const res = await app.callServerTool(
-        { name, arguments: args },
-        { timeout: 30000, maxTotalTimeout: 30000, signal: lifetime.signal },
-      );
-      if (res.isError) throw new Error(res.content?.find((b) => b.type === 'text')?.text || '失败');
+      let res;
+      try {
+        res = await app.callServerTool(
+          { name, arguments: args },
+          { timeout: 30000, maxTotalTimeout: 30000, signal: lifetime.signal },
+        );
+      } catch (err) {
+        if (engineUnavailable(err)) throw new Error(wakeHint);
+        throw err;
+      }
+      if (res.isError) {
+        const text = res.content?.find((b) => b.type === 'text')?.text || '操作失败';
+        let error = res.structuredContent;
+        try { error = JSON.parse(text); } catch {}
+        if (error?.errorCode === 'SETUP_REQUIRED') {
+          throw new Error('请先在 OpenViking 插件设置中配置连接。');
+        }
+        if (engineUnavailable(error?.message) || engineUnavailable(text)) throw new Error(wakeHint);
+        throw new Error(text);
+      }
       return res.structuredContent || {};
     }
 
@@ -385,12 +406,9 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
     $('#open-panel').onclick = async () => {
       try {
         const sid = getSessionId();
-        await app.callServerTool({
-          name: 'cindy.ui.open',
-          arguments: { viewId: sid ? 'ov-panel' : 'ov-global' },
-        });
-      } catch {
-        $('#msg').textContent = '请通过顶部「插件视图与命令」或左侧「OpenViking」打开。';
+        await callTool('cindy.ui.open', { viewId: sid ? 'ov-panel' : 'ov-global' });
+      } catch (err) {
+        $('#msg').textContent = err.message === wakeHint ? wakeHint : '请通过顶部「插件视图与命令」或左侧「OpenViking」打开。';
       }
     };
 
@@ -438,8 +456,8 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
       await connectPromise;
       applyTheme(app.getHostContext() ?? {});
       await load();
-    } catch {
-      $('#msg').textContent = '未连接 Cindy 宿主。';
+    } catch (err) {
+      $('#msg').textContent = engineUnavailable(err) ? wakeHint : '未连接 Cindy 宿主。';
     }
   </script>
 </body>

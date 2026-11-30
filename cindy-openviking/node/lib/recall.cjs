@@ -1,6 +1,6 @@
 'use strict';
 
-const { parseListSetting } = require('./config.cjs');
+const { connectionScope, parseListSetting } = require('./config.cjs');
 const {
   getSystemStatus,
   listFs,
@@ -16,6 +16,10 @@ const RECALL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const RECALL_CACHE_MAX_ENTRIES = 64;
 const CINDY_MAX_CONTEXT_CHARS = 28000; // safe margin below Cindy's 32768 JSON wrapper cap
 const CINDY_MAX_MEMORY_CHARS = 30000;
+
+function authRejected(response) {
+  return response?.status === 401 || response?.status === 403;
+}
 
 function estimateTokens(text) {
   if (!text) return 0;
@@ -189,7 +193,14 @@ class PrewarmManager {
   }
 
   cacheKey(cfg, peerId) {
-    return `${cfg.endpoint}::${cfg.account || ''}::${cfg.user || ''}::${peerId || ''}`;
+    return `${connectionScope(cfg)}:${peerId}`;
+  }
+
+  invalidateScope(scope) {
+    this.userSpaceByEndpoint.delete(scope);
+    for (const map of [this.cache, this.inflight]) {
+      for (const key of map.keys()) if (key.startsWith(scope + ':')) map.delete(key);
+    }
   }
 
   getSnapshot(cfg, peerId = '') {
@@ -208,7 +219,7 @@ class PrewarmManager {
   }
 
   async resolveUserSpace(cfg, peerId = '') {
-    const epKey = `${cfg.endpoint}::${cfg.account || ''}::${cfg.user || ''}`;
+    const epKey = connectionScope(cfg);
     if (this.userSpaceByEndpoint.has(epKey)) return this.userSpaceByEndpoint.get(epKey);
 
     let fallback = cfg.user || 'default';
@@ -258,6 +269,11 @@ class PrewarmManager {
           listFs(cfg, prefsUri, 3000).catch(() => ({ ok: false })),
           listSkills(cfg, 3000).catch(() => ({ ok: false })),
         ]);
+        if (this.inflight.get(key) !== job) return null;
+        if ([profileRes, prefsRes, skillsRes].some(authRejected)) {
+          this.invalidateScope(connectionScope(cfg));
+          return null;
+        }
 
         const parts = [];
         if (profileRes.ok && typeof profileRes.result === 'string' && profileRes.result.trim()) {
@@ -307,6 +323,7 @@ class PrewarmManager {
         this.cache.set(key, entry);
         return entry;
       } catch (err) {
+        if (this.inflight.get(key) !== job) return null;
         const prev = this.cache.get(key) || {
           fetchedAt: Date.now() - PREWARM_TTL_MS + 60000,
           space: 'default',
@@ -319,7 +336,7 @@ class PrewarmManager {
         this.cache.set(key, prev);
         return prev;
       } finally {
-        this.inflight.delete(key);
+        if (this.inflight.get(key) === job) this.inflight.delete(key);
       }
     })();
 
@@ -405,7 +422,15 @@ class RecallManager {
 
   buildSearchCacheKey(cfg, ovSessionId, peerId, query) {
     const q = String(query || '').trim().toLowerCase().slice(0, 200);
-    return `${cfg.endpoint}::${peerId || ''}::${ovSessionId || ''}::${q}`;
+    return `${connectionScope(cfg)}:${JSON.stringify([peerId, ovSessionId, q])}`;
+  }
+
+  invalidateOnAuthError(cfg, reply) {
+    if (!authRejected(reply)) return false;
+    const scope = connectionScope(cfg);
+    for (const key of this.resultCache.keys()) if (key.startsWith(scope + ':')) this.resultCache.delete(key);
+    this.prewarm.invalidateScope(scope);
+    return true;
   }
 
   formatContextBlock(renderedText, items = [], maxChars = 12000) {
@@ -438,7 +463,7 @@ class RecallManager {
    */
   async recallForContext({ cfg, sessionId = '', ovSessionId = '', text = '', peerId = '', engine = '', workdir = '', budgetMs = 1500, recordAudit = true } = {}) {
     const startedAt = Date.now();
-    if (!cfg || !cfg.enabled || !cfg.recallEnabled) {
+    if (!cfg?.enabled || !cfg.recallEnabled || !connectionScope(cfg)) {
       return { action: 'allow', blocks: [], audit: null };
     }
     if (isBypassed(cfg, { sessionId, engine, workdir })) {
@@ -476,6 +501,7 @@ class RecallManager {
       };
 
       const res = await searchContext(cfg, searchBody, peerId, Math.max(350, reqTimeout));
+      if (this.invalidateOnAuthError(cfg, res)) return { action: 'allow', blocks: [], audit: null };
       if (res.ok && res.result) {
         source = 'search';
         const r = res.result;
@@ -499,6 +525,7 @@ class RecallManager {
             peerId,
             Math.max(350, leftMs),
           );
+          if (this.invalidateOnAuthError(cfg, recRes)) return { action: 'allow', blocks: [], audit: null };
           if (recRes.ok && recRes.result) {
             source = 'recall';
             fallbackUsed = 'recall';
@@ -516,6 +543,7 @@ class RecallManager {
               peerId,
               Math.max(350, finalLeft),
             );
+            if (this.invalidateOnAuthError(cfg, findRes)) return { action: 'allow', blocks: [], audit: null };
             if (findRes.ok && findRes.result) {
               source = 'find';
               fallbackUsed = 'find';
@@ -626,7 +654,7 @@ class RecallManager {
    * 1.5s bounded search handler for Cindy `will-search-memory`.
    */
   async searchMemoryForHook({ cfg, sessionId = '', query = '', type = '', limit = 10, peerId = '', engine = '', workdir = '', budgetMs = 1150 } = {}) {
-    if (!cfg || !cfg.enabled || !cfg.recallEnabled) {
+    if (!cfg?.enabled || !cfg.recallEnabled || !connectionScope(cfg)) {
       return { action: 'allow', entries: [] };
     }
     if (isBypassed(cfg, { sessionId, engine, workdir })) {
@@ -650,7 +678,7 @@ class RecallManager {
       timeoutMs,
     );
 
-    if (!res.ok || !res.result) {
+    if (this.invalidateOnAuthError(cfg, res) || !res.ok || !res.result) {
       return { action: 'allow', entries: [] };
     }
 
