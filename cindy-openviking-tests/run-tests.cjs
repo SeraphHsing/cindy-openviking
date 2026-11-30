@@ -869,6 +869,25 @@ async function main() {
       });
       assert.equal(setDefault.structuredContent.policy.recallEnabled, null);
       assert.equal(setDefault.structuredContent.policy.captureEnabled, null);
+
+      // Sync & persist session title/metadata on tracked sessions
+      const syncMetaRes = await rpc('ov/sync-session-metadata', {
+        entries: [{ sessionId: 'abc', title: 'Archived Title From History', workdir: '/srv/archived', engine: 'acp' }],
+      });
+      assert.equal(syncMetaRes.ok, true);
+      assert.equal(syncMetaRes.updated, 1);
+      const afterMetaState = await rpc('ov/ui-state', { sessionId: 'abc', fast: true });
+      assert.equal(afterMetaState.structuredContent.sessionsOverview.find((s) => s.sessionId === 'abc').title, 'Archived Title From History');
+      assert.equal(afterMetaState.structuredContent.recentSessions.find((s) => s.sessionId === 'abc').title, 'Archived Title From History');
+
+      // Active hint tracking + local-only panel waiter wakeup (must not broadcast ov/panel-changed)
+      const activeHintRes = await rpc('ov/active-hint', {});
+      assert.equal(activeHintRes.ok, true);
+      assert.equal(activeHintRes.activeHint.sessionId, 'policy-sess');
+      const panelChangedBeforeWake = notifications.filter((n) => n.method === 'ov/panel-changed').length;
+      const wakeRes = await rpc('ov/wake-panel-waiters', {});
+      assert.equal(wakeRes.ok, true);
+      assert.equal(notifications.filter((n) => n.method === 'ov/panel-changed').length, panelChangedBeforeWake);
       assert.equal(uiList.structuredContent.items[0].isDir, true);
       assert.equal(uiList.structuredContent.items[0].uri, 'viking://~/memories/cases');
       assert.equal(uiList.structuredContent.items[1].uri, 'viking://user/test-user/memories/entities/openviking 记忆插件.md');
@@ -1130,7 +1149,9 @@ async function main() {
         const port = new URL(mock.baseUrl).port;
         await rpc('ov/set-config', { config: { endpoint: `http://localhost:${port}`, recall_timeout_ms: 1500 } });
         child.send({ type: 'run-health-timer' });
-        await new Promise((r) => setTimeout(r, 80));
+        for (let i = 0; i < 25 && countHealth() < h4 + 1; i++) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
         assert.equal(countHealth(), h4 + 1);
 
         // Item 2a safeguard: pending buffered persist flushes cleanly when stdin closes
@@ -1313,9 +1334,10 @@ async function main() {
 
       // Sensitive call_tool & ui_memory_action operations require explicit cindy.confirm approval
       assert.equal(dbMigrations.length, 1);
-      assert.equal(dbMigrations[0].targetVersion, 5);
+      assert.equal(dbMigrations[0].targetVersion, 6);
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 3 && step.sql.some((s) => s.includes('ov_turn_footers'))));
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 5 && step.sql.some((s) => s.includes('ov_session_policies'))));
+      assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 6 && step.sql.some((s) => s.includes('ADD COLUMN title'))));
 
       const toolRpcs = () => rpcCalls.filter((call) => ['ov/tool', 'ov/ui-action'].includes(call.method));
       const rpcCountBeforeConfirm = toolRpcs().length;
@@ -1661,11 +1683,14 @@ async function main() {
 
     await test('main.js deviceSync cross-device proxy, push wakeup, targets catalog, remote confirm, 48KiB truncation, and status page', async () => {
       const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
-      function createPeerNode({ deviceId, deviceName, targets = [], peerList = [], workerState = {}, largeReadText = '' }) {
+      function createPeerNode({ deviceId, deviceName, targets = [], historySessions = [], peerList = [], workerState = {}, largeReadText = '' }) {
         const sent = [];
         const confirms = [];
         const pageUpdates = [];
         const syncReplies = [];
+        const syncedMetadata = [];
+        const contributions = [];
+        const wakeCalls = [];
         const kv = { endpoint: mock.baseUrl };
         const state = { hostHandler: null, peers: peerList, sendSyncToPeer: null };
         const sandbox = {
@@ -1682,9 +1707,25 @@ async function main() {
           },
           cindy: {
             ping: async () => ({}),
+            ui: {
+              updateContribution: async (id, build, target) => {
+                contributions.push({ id, value: build(), target });
+                return { ok: true, observed: true };
+              },
+            },
             confirm: async (req) => {
               confirms.push(req);
               return { ok: true, confirmed: true };
+            },
+            host: {
+              call: async (server, tool) => {
+                if (server === 'cindy_helper' && tool === 'list_sessions') {
+                  return {
+                    content: [{ type: 'text', text: JSON.stringify({ ok: true, sessions: historySessions, hasMore: false, nextCursor: null }) }],
+                  };
+                }
+                return { isError: true, content: [{ type: 'text', text: 'unsupported' }] };
+              },
             },
             targets: {
               list: async () => ({ targets }),
@@ -1714,10 +1755,23 @@ async function main() {
             node: {
               request: async ({ method, params }) => {
                 if (method === 'ov/init') return { ok: true, result: { ok: true, revision: 1 } };
+                if (method === 'ov/active-hint') {
+                  return { ok: true, result: { ok: true, activeHint: workerState.activeHint || null } };
+                }
+                if (method === 'ov/wake-panel-waiters') {
+                  wakeCalls.push(Date.now());
+                  return { ok: true, result: { ok: true } };
+                }
+                if (method === 'ov/sync-session-metadata') {
+                  syncedMetadata.push(...(params.entries || []));
+                  return { ok: true, result: { ok: true, updated: (params.entries || []).length } };
+                }
                 if (method === 'ov/ui-state') {
                   const sc = {
                     health: { ok: true, latencyMs: 42 },
                     revision: 'rev-1',
+                    workdirIsLocalEcho: params.workdirIsLocal,
+                    workingDirEcho: params.workingDir,
                     sessionsOverview: workerState.sessionsOverview || [],
                     pendingQueue: [],
                     findings: [],
@@ -1764,20 +1818,35 @@ async function main() {
           Error,
         };
         vm.runInNewContext(mainCode, sandbox, { filename: `${deviceId}-main.js` });
-        return { state, sent, confirms, pageUpdates, syncReplies, kv };
+        return { state, sent, confirms, pageUpdates, syncReplies, syncedMetadata, contributions, wakeCalls, kv };
       }
 
       const hugeText = 'A'.repeat(60 * 1024);
+      const nowMs = Date.now();
       const remoteNode = createPeerNode({
         deviceId: 'dev-remote',
         deviceName: 'Remote-Workstation',
         targets: [{ kind: 'task', id: 'sess-r1', label: 'Fix OpenViking Sync', detail: '/srv/project' }],
+        historySessions: [
+          { id: 'sess-r1', title: 'Fix OpenViking Sync', workingDir: '/srv/project', agentKind: 'codex', status: 'active' },
+          { id: 'sess-archived-uuid', title: '排查历史归档对话标题', workingDir: '/srv/dialogues/2026-12-01/sess-archived-uuid', agentKind: 'acp', status: 'archived' },
+        ],
         peerList: [{ deviceId: 'dev-local', deviceName: 'Local-Laptop' }],
         workerState: {
-          sessionsOverview: [{
-            sessionId: 'sess-r1', ovSessionId: 'cd-sess-r1', engine: 'codex',
-            workdir: '/srv/project', lastActivityAt: Date.now(), lastRecallCount: 3, queuedCount: 1,
-          }],
+          activeHint: { sessionId: 'sess-r1', at: nowMs, kind: 'recall', running: true, workdir: '/srv/project', title: 'Fix OpenViking Sync' },
+          sessionsOverview: [
+            {
+              sessionId: 'sess-r1', ovSessionId: 'cd-sess-r1', engine: 'codex',
+              workdir: '/srv/project', lastActivityAt: Date.now(), lastRecallCount: 3, queuedCount: 1,
+            },
+            {
+              sessionId: 'sess-archived-uuid', ovSessionId: 'cd-sess-archived-uuid', engine: '',
+              workdir: '', lastActivityAt: Date.now() - 60000, lastRecallCount: 0, queuedCount: 0, state: 'archived',
+            },
+          ],
+          recentSessions: [
+            { sessionId: 'sess-archived-uuid', ovSessionId: 'cd-sess-archived-uuid', state: 'archived', commitCount: 1 },
+          ],
         },
         largeReadText: hugeText,
       });
@@ -1802,18 +1871,44 @@ async function main() {
       wire(remoteNode, { 'dev-local': localNode });
       await new Promise((r) => setTimeout(r, 30));
 
-      // 1. Remote ui_get_state returns merged real targets + sessionsOverview
+      // 1. Remote ui_get_state returns merged real targets + sessionsOverview and verifies remote-local workdir
       await localNode.state.hostHandler({
         type: 'tool-call',
         callId: 'remote-state-1',
         tool: 'ui_get_state',
-        args: { peerId: 'dev-remote', includeTargets: true, fast: true },
+        args: { peerId: 'dev-remote', sessionId: 'sess-r1', workingDir: '/srv/project', includeTargets: true, fast: true },
       });
       const remoteStateMsg = localNode.sent.find((m) => m.callId === 'remote-state-1');
       assert.equal(remoteStateMsg.result.isError, undefined);
       assert.equal(remoteStateMsg.result.structuredContent.targetPeer.deviceName, 'Remote-Workstation');
+      assert.equal(remoteStateMsg.result.structuredContent.workdirIsLocalEcho, true);
+      assert.equal(remoteStateMsg.result.structuredContent.workingDirEcho, '/srv/project');
       assert.equal(remoteStateMsg.result.structuredContent.sessionsCatalog[0].title, 'Fix OpenViking Sync');
       assert.equal(remoteStateMsg.result.structuredContent.sessionsCatalog[0].lastRecallCount, 3);
+      const archivedCatalogEntry = remoteStateMsg.result.structuredContent.sessionsCatalog.find((s) => s.sessionId === 'sess-archived-uuid');
+      assert.equal(archivedCatalogEntry.title, '排查历史归档对话标题');
+      assert.equal(archivedCatalogEntry.engine, 'acp');
+      assert.equal(archivedCatalogEntry.state, 'archived');
+      assert.equal(remoteStateMsg.result.structuredContent.recentSessions[0].title, '排查历史归档对话标题');
+      assert.ok(remoteNode.syncedMetadata.some((m) => m.sessionId === 'sess-archived-uuid' && m.title === '排查历史归档对话标题'));
+
+      // Archived session workdir is also verified via history fallback
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-state-archived',
+        tool: 'ui_get_state',
+        args: { peerId: 'dev-remote', sessionId: 'sess-archived-uuid', workingDir: '/srv/dialogues/2026-12-01/sess-archived-uuid', fast: true },
+      });
+      assert.equal(localNode.sent.find((m) => m.callId === 'remote-state-archived').result.structuredContent.workdirIsLocalEcho, true);
+
+      // Untrusted arbitrary path not matching target's local task stays workdirIsLocal: false
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-state-untrusted',
+        tool: 'ui_get_state',
+        args: { peerId: 'dev-remote', sessionId: 'sess-r1', workingDir: '/etc/shadow', fast: true },
+      });
+      assert.equal(localNode.sent.find((m) => m.callId === 'remote-state-untrusted').result.structuredContent.workdirIsLocalEcho, false);
 
       // 2. Remote sensitive action prompts confirm on INITIATING device with remote device name, NOT remote
       await localNode.state.hostHandler({
@@ -1894,6 +1989,57 @@ async function main() {
       assert.equal(localNode.pageUpdates[1].preview, '🔴 OpenViking 未连接');
       assert.equal(localNode.pageUpdates[1].phase, 'error');
       assert.equal(localNode.pageUpdates[1].unread, undefined);
+
+      // 6. Cross-device discover_active picks active remote conversation & interactive push wakes local watchers
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'discover-1',
+        tool: 'ui_memory_action',
+        args: { action: 'discover_active', subscribe: true },
+      });
+      const discRes = localNode.sent.find((m) => m.callId === 'discover-1').result.structuredContent;
+      assert.equal(discRes.ok, true);
+      assert.equal(discRes.best.peerId, 'dev-remote');
+      assert.equal(discRes.best.sessionId, 'sess-r1');
+      assert.equal(discRes.best.title, 'Fix OpenViking Sync');
+
+      const wakesBefore = localNode.wakeCalls.length;
+      await remoteNode.state.hostHandler({
+        type: 'node-notification',
+        method: 'ov/remote-event',
+        params: { kind: 'recall', sessionId: 'sess-r1', interactive: true, interactiveAt: Date.now() + 1000, running: true },
+      });
+      await new Promise((r) => setTimeout(r, 950));
+      assert.ok(localNode.wakeCalls.length > wakesBefore, 'interactive remote push should wake local panel waiters');
+
+      // 7. Remote turn.footer live push + historical lookup on ui-consumers
+      await remoteNode.state.hostHandler({
+        type: 'node-notification',
+        method: 'ov/turn-footer',
+        params: { sessionId: 'sess-r1', clientId: 'msg-live-1', title: 'OpenViking · 注入 5 条 · 明确引用 1 条' },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const pushedFooter = localNode.contributions.find((c) => c.id === 'turn-ov' && c.target?.clientId === 'msg-live-1');
+      assert.ok(pushedFooter);
+      assert.equal(pushedFooter.value.visible, true);
+      assert.equal(pushedFooter.value.title, 'OpenViking · 注入 5 条 · 明确引用 1 条');
+
+      // Simulate an older remote footer already stored on remoteNode (never pushed to localNode)
+      remoteNode.state.peers = [];
+      await remoteNode.state.hostHandler({
+        type: 'node-notification',
+        method: 'ov/turn-footer',
+        params: { sessionId: 'sess-r1', clientId: 'msg-old-1', title: 'OpenViking · 注入 3 条' },
+      });
+      remoteNode.state.peers = [{ deviceId: 'dev-local', deviceName: 'Local-Laptop' }];
+      await localNode.state.hostHandler({
+        type: 'ui-consumers',
+        consumers: [{ id: 'turn-ov', sessionId: 'sess-r1', clientId: 'msg-old-1' }],
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const lookedUpFooter = localNode.contributions.find((c) => c.id === 'turn-ov' && c.target?.clientId === 'msg-old-1' && c.value.visible);
+      assert.ok(lookedUpFooter, 'ui-consumers missing footer should be pulled from remote peer');
+      assert.equal(lookedUpFooter.value.title, 'OpenViking · 注入 3 条');
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

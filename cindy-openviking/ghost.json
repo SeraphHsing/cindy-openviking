@@ -201,6 +201,7 @@
           "includeTargets": { "type": "boolean" },
           "refreshHealth": { "type": "boolean" },
           "fast": { "type": "boolean" },
+          "followActive": { "type": "boolean" },
           "waitAfter": { "type": "string", "maxLength": 100 }
         },
         "additionalProperties": false
@@ -214,7 +215,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "assign_pending", "discard_pending", "set_session_policy", "create_status_page", "remote_subscribe"]
+            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "assign_pending", "discard_pending", "set_session_policy", "create_status_page", "remote_subscribe", "discover_active"]
           },
           "sessionId": { "type": "string" },
           "workingDir": { "type": "string" },

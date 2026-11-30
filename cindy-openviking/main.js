@@ -10,6 +10,8 @@ const REMOTE_TEXT_LIMIT_BYTES = 48 * 1024;
 const DEVICE_SYNC_MAX_BYTES = 58 * 1024;
 const REMOTE_SUBSCRIBE_TTL_MS = 65000;
 const REMOTE_PUSH_DEBOUNCE_MS = 800;
+const AUTO_FOLLOW_WINDOW_MS = 5 * 60 * 1000;
+const REMOTE_FOOTER_LOOKUP_TTL_MS = 30000;
 const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
 
 let configCache = {};
@@ -29,6 +31,7 @@ let statusSummary = {
 let statusBadgeTitle = 'OV ⚪';
 let lastPublishedBadgeTitle = '';
 let dbReady = false;
+let footerHydrated = false;
 let persistChain = Promise.resolve();
 let lastProbeAt = 0;
 let probeInFlight = null;
@@ -43,10 +46,14 @@ let lastPublishedPagePreview = '';
 let lastPublishedPagePhase = '';
 let cachedTasksCaps = null;
 let cachedTargets = { at: 0, items: [] };
+let cachedHistorySessions = { at: 0, byId: new Map(), checkedIds: new Set() };
 let deviceSyncActiveCount = 0;
 const deviceSyncWaitQueue = [];
 const remoteSubscribers = new Map();
 const remoteWatchState = new Map();
+const remoteActiveHints = new Map();
+const remoteFooterLookupCache = new Map();
+let lastLocalInteractiveHint = null;
 let localEventSeq = 0;
 const turnFooterKey = ({ sessionId, clientId }) => JSON.stringify([sessionId, clientId]);
 const disclosureText = 'If this response actually relies on OpenViking memory or uses OpenViking tools, end with one short disclosure of what you read or used and what you wrote. In Chinese use “OpenViking：读取了什么 / 写入了什么”. Receiving unused recalled context alone does not require disclosure.';
@@ -321,23 +328,95 @@ async function listLocalTaskTargets(force = false) {
   }
 }
 
-function mergeSessionsCatalog(payload, localTargets = []) {
+function hasHistoryCallApi() {
+  return typeof cindy.host?.call === 'function';
+}
+
+async function listLocalHistorySessions(neededSessionIds = [], force = false) {
+  if (!hasHistoryCallApi()) return cachedHistorySessions.byId;
+  const now = Date.now();
+  const cleanNeeded = Array.from(new Set((neededSessionIds || []).map((id) => String(id || '').trim()).filter(Boolean)));
+  const hasUncheckedNeeded = cleanNeeded.some((id) => !cachedHistorySessions.byId.has(id) && !cachedHistorySessions.checkedIds.has(id));
+  const cacheAge = now - cachedHistorySessions.at;
+  if (!force && cachedHistorySessions.at > 0 && ((cacheAge < 15000 && !hasUncheckedNeeded) || cacheAge < 3000)) {
+    return cachedHistorySessions.byId;
+  }
+
+  const byId = new Map();
+  const unresolved = new Set(cleanNeeded);
+  const maxPages = unresolved.size > 0 ? 3 : 1;
+  let cursor;
+  let fetchedAnyPage = false;
+  try {
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      const args = {
+        device: 'local',
+        time_field: 'activity',
+        include_deleted: true,
+        limit: 200,
+        order: 'desc',
+        ...(cursor ? { cursor } : {}),
+      };
+      const res = await cindy.host.call('cindy_helper', 'list_sessions', args);
+      if (!res || res.isError) break;
+      let parsed = null;
+      if (res.structuredContent && typeof res.structuredContent === 'object') {
+        parsed = res.structuredContent;
+      } else if (Array.isArray(res.content)) {
+        const textBlock = res.content.find((item) => item && item.type === 'text' && typeof item.text === 'string')?.text;
+        if (textBlock) {
+          try { parsed = JSON.parse(textBlock); } catch { parsed = null; }
+        }
+      }
+      if (!parsed || !Array.isArray(parsed.sessions)) break;
+      fetchedAnyPage = true;
+      for (const item of parsed.sessions) {
+        if (!item || !item.id) continue;
+        const sid = String(item.id).trim();
+        if (!sid || sid === statusPageTaskId) continue;
+        byId.set(sid, {
+          sessionId: sid,
+          title: String(item.title || '').trim(),
+          workdir: String(item.workingDir || '').trim(),
+          engine: String(item.agentKind || '').trim(),
+          status: String(item.status || '').trim(),
+          source: String(item.source || '').trim(),
+          hidden: Boolean(item.hiddenAt),
+          lastActivityAt: item.lastActivityAt ? Date.parse(item.lastActivityAt) || 0 : 0,
+        });
+        unresolved.delete(sid);
+      }
+      if (!parsed.hasMore || !parsed.nextCursor || unresolved.size === 0) break;
+      cursor = String(parsed.nextCursor);
+    }
+    if (fetchedAnyPage) {
+      const checkedIds = new Set(cleanNeeded);
+      cachedHistorySessions = { at: now, byId, checkedIds };
+    }
+  } catch {
+    // keep previous cache on transient error
+  }
+  return cachedHistorySessions.byId;
+}
+
+function mergeSessionsCatalog(payload, localTargets = [], historyById = new Map()) {
   const overview = Array.isArray(payload?.sessionsOverview) ? payload.sessionsOverview : [];
   const byId = new Map();
   let targetOrder = 0;
 
   for (const t of localTargets) {
     if (!t?.sessionId || t.sessionId === statusPageTaskId) continue;
+    const hist = historyById instanceof Map ? historyById.get(t.sessionId) : null;
     byId.set(t.sessionId, {
       sessionId: t.sessionId,
-      title: t.title || '',
+      title: t.title || hist?.title || '',
       detail: t.detail || '',
-      workdir: t.detail || '',
-      engine: '',
-      state: 'active',
+      workdir: t.detail || hist?.workdir || '',
+      engine: hist?.engine || '',
+      state: hist?.status || 'active',
       estPendingTokens: 0,
       commitCount: 0,
-      lastActivityAt: 0,
+      lastActivityAt: hist?.lastActivityAt || 0,
       queuedCount: 0,
       heldCount: 0,
       pausedCount: 0,
@@ -345,6 +424,7 @@ function mergeSessionsCatalog(payload, localTargets = []) {
       lastRecallAt: 0,
       lastRecallMode: '',
       lastRecallError: '',
+      lastRecallQuery: '',
       recallEnabled: null,
       captureEnabled: null,
       hasTarget: true,
@@ -354,22 +434,30 @@ function mergeSessionsCatalog(payload, localTargets = []) {
 
   for (const s of overview) {
     if (!s?.sessionId || s.sessionId === statusPageTaskId) continue;
+    const hist = historyById instanceof Map ? historyById.get(s.sessionId) : null;
     const prev = byId.get(s.sessionId);
     if (prev) {
       byId.set(s.sessionId, {
         ...prev,
         ...s,
-        title: prev.title,
+        title: prev.title || hist?.title || s.title || '',
         detail: prev.detail,
-        workdir: s.workdir || prev.workdir,
+        engine: s.engine || hist?.engine || prev.engine || '',
+        workdir: s.workdir || prev.workdir || hist?.workdir || '',
+        state: hist?.status && hist.status !== 'active' ? hist.status : (s.state || prev.state || 'active'),
+        lastActivityAt: Math.max(Number(s.lastActivityAt) || 0, Number(prev.lastActivityAt) || 0),
         hasTarget: true,
         targetOrder: prev.targetOrder,
       });
     } else {
       byId.set(s.sessionId, {
         ...s,
-        title: '',
-        detail: '',
+        title: hist?.title || s.title || '',
+        detail: hist?.workdir || '',
+        engine: s.engine || hist?.engine || '',
+        workdir: s.workdir || hist?.workdir || '',
+        state: hist?.status && hist.status !== 'active' ? hist.status : (s.state || 'active'),
+        lastActivityAt: Math.max(Number(s.lastActivityAt) || 0, Number(hist?.lastActivityAt) || 0),
         hasTarget: false,
         targetOrder: 100000,
       });
@@ -430,13 +518,193 @@ function pruneExpiredSubscribers() {
   }
 }
 
+function isIgnoredAutoFollowSession(sid, hist = null) {
+  if (!sid || sid === statusPageTaskId) return true;
+  if (hist?.hidden) return true;
+  if (hist?.source === 'scheduler' || hist?.source === 'plugin-page') return true;
+  return false;
+}
+
+function enrichActiveHint(rawHint, targets = [], historyById = new Map()) {
+  const sid = String(rawHint?.sessionId || '').trim();
+  if (!sid) return null;
+  const hist = historyById instanceof Map ? historyById.get(sid) : null;
+  if (isIgnoredAutoFollowSession(sid, hist)) return null;
+  const target = Array.isArray(targets) ? targets.find((t) => t && t.sessionId === sid) : null;
+  return {
+    sessionId: sid,
+    title: String(target?.title || hist?.title || rawHint.title || '').trim(),
+    workdir: String(rawHint.workdir || target?.detail || hist?.workdir || '').trim(),
+    at: Number(rawHint.at) || 0,
+    kind: String(rawHint.kind || 'activity'),
+    running: Boolean(rawHint.running),
+  };
+}
+
+async function getLocalActiveHint() {
+  try {
+    const res = await cindy.node.request({ method: 'ov/active-hint', params: {}, timeoutMs: 2500 });
+    const raw = res?.ok ? res.result?.activeHint : lastLocalInteractiveHint;
+    if (!raw?.sessionId) return null;
+    const [targets, historyById] = await Promise.all([
+      listLocalTaskTargets(false),
+      listLocalHistorySessions([raw.sessionId], false),
+    ]);
+    const enriched = enrichActiveHint(raw, targets, historyById);
+    if (enriched) lastLocalInteractiveHint = enriched;
+    return enriched;
+  } catch {
+    return lastLocalInteractiveHint;
+  }
+}
+
+function pickBestActiveCandidate(localHint, peers = [], windowMs = AUTO_FOLLOW_WINDOW_MS) {
+  const now = Date.now();
+  const onlineIds = new Set((peers || []).map((p) => p.deviceId));
+  const peerNameById = new Map((peers || []).map((p) => [p.deviceId, p.deviceName]));
+  const candidates = [];
+  if (localHint?.sessionId && (localHint.running || (localHint.at > 0 && now - localHint.at <= windowMs))) {
+    candidates.push({
+      peerId: '',
+      peerName: '本机',
+      ...localHint,
+    });
+  }
+  for (const [peerId, hint] of remoteActiveHints.entries()) {
+    if (!onlineIds.has(peerId)) continue;
+    if (!hint?.sessionId) continue;
+    if (hint.running || (hint.at > 0 && now - hint.at <= windowMs)) {
+      candidates.push({
+        ...hint,
+        peerId,
+        peerName: peerNameById.get(peerId) || hint.peerName || peerId.slice(0, 8),
+      });
+    }
+  }
+  candidates.sort((a, b) => {
+    if (Boolean(a.running) !== Boolean(b.running)) return a.running ? -1 : 1;
+    return (Number(b.at) || 0) - (Number(a.at) || 0);
+  });
+  return { best: candidates[0] || null, candidates };
+}
+
+async function discoverActiveTarget({ subscribePeers = true } = {}) {
+  const [localHint, syncStatus] = await Promise.all([
+    getLocalActiveHint(),
+    getDeviceSyncStatus(),
+  ]);
+  const peers = Array.isArray(syncStatus.peers) ? syncStatus.peers : [];
+  if (syncStatus.supported && peers.length > 0) {
+    await Promise.all(peers.map(async (peer) => {
+      try {
+        const reply = await raceWithBudget(
+          sendDeviceSyncRequest(peer.deviceId, { op: 'active-hint', subscribe: Boolean(subscribePeers) }),
+          2500,
+          { ok: false },
+        );
+        const hint = reply?.ok && reply.data?.ok ? reply.data.activeHint : null;
+        if (hint && hint.sessionId) {
+          remoteActiveHints.set(peer.deviceId, {
+            peerId: peer.deviceId,
+            peerName: peer.deviceName,
+            sessionId: String(hint.sessionId).trim(),
+            title: String(hint.title || '').trim(),
+            workdir: String(hint.workdir || '').trim(),
+            at: Number(hint.at) || 0,
+            kind: String(hint.kind || 'activity'),
+            running: Boolean(hint.running),
+          });
+        }
+      } catch {
+        // ignore unreachable peer
+      }
+    }));
+  }
+  const { best, candidates } = pickBestActiveCandidate(localHint, peers, AUTO_FOLLOW_WINDOW_MS);
+  return { ok: true, best, candidates, peers };
+}
+
+async function broadcastTurnFooterToPeers(record) {
+  if (!hasDeviceSync() || !record?.sessionId || !record?.clientId || !record?.title) return;
+  const syncStatus = await getDeviceSyncStatus();
+  if (!syncStatus.supported || syncStatus.peers.length === 0) return;
+  const targets = syncStatus.peers.slice(0, 3);
+  await Promise.all(targets.map((peer) => (
+    sendDeviceSyncRequest(peer.deviceId, {
+      op: 'turn-footer-push',
+      sessionId: record.sessionId,
+      clientId: record.clientId,
+      title: record.title,
+    }).catch(() => {})
+  )));
+}
+
+async function syncMissingRemoteTurnFooters(consumers = []) {
+  if (!hasDeviceSync() || !Array.isArray(consumers) || consumers.length === 0) return;
+  const now = Date.now();
+  const missing = [];
+  for (const target of consumers) {
+    if (!target?.sessionId || !target?.clientId) continue;
+    const key = turnFooterKey(target);
+    if (turnFooters.has(key)) continue;
+    const lastChecked = remoteFooterLookupCache.get(key) || 0;
+    if (now - lastChecked < REMOTE_FOOTER_LOOKUP_TTL_MS) continue;
+    remoteFooterLookupCache.set(key, now);
+    missing.push({ sessionId: target.sessionId, clientId: target.clientId });
+    if (missing.length >= 50) break;
+  }
+  while (remoteFooterLookupCache.size > 600) {
+    remoteFooterLookupCache.delete(remoteFooterLookupCache.keys().next().value);
+  }
+  if (missing.length === 0) return;
+
+  const syncStatus = await getDeviceSyncStatus();
+  if (!syncStatus.supported || syncStatus.peers.length === 0) return;
+  const remaining = new Map(missing.map((t) => [turnFooterKey(t), t]));
+  for (const peer of syncStatus.peers.slice(0, 3)) {
+    if (remaining.size === 0) break;
+    const reply = await raceWithBudget(
+      sendDeviceSyncRequest(peer.deviceId, {
+        op: 'lookup-turn-footers',
+        targets: Array.from(remaining.values()),
+      }),
+      3000,
+      { ok: false },
+    );
+    const footers = reply?.ok && reply.data?.ok && Array.isArray(reply.data.footers) ? reply.data.footers : [];
+    for (const f of footers) {
+      const sid = String(f?.sessionId || '').trim();
+      const cid = String(f?.clientId || '').trim();
+      const title = String(f?.title || '').trim().slice(0, 240);
+      if (!sid || !cid || !title) continue;
+      const key = turnFooterKey({ sessionId: sid, clientId: cid });
+      setTurnFooterEntry(key, title);
+      remaining.delete(key);
+      void publishTurnFooter({ sessionId: sid, clientId: cid });
+    }
+  }
+}
+
 function scheduleRemotePush(meta = {}) {
   if (!hasDeviceSync() || remoteSubscribers.size === 0) return;
   pruneExpiredSubscribers();
   localEventSeq++;
   const seq = localEventSeq;
   for (const [peerId, sub] of remoteSubscribers.entries()) {
-    sub.pendingMeta = { ...meta, seq };
+    const prev = sub.pendingMeta;
+    const keepPrevInteractive = Boolean(prev?.interactive && !meta.interactive);
+    sub.pendingMeta = keepPrevInteractive
+      ? {
+        ...meta,
+        seq,
+        interactive: true,
+        interactiveAt: prev.interactiveAt,
+        sessionId: prev.sessionId,
+        running: prev.running,
+        title: prev.title,
+        workdir: prev.workdir,
+      }
+      : { ...meta, seq };
     if (sub.inFlight) {
       sub.dirty = true;
       continue;
@@ -462,12 +730,23 @@ async function flushRemotePush(peerId) {
   }
   sub.inFlight = true;
   sub.dirty = false;
+  const meta = sub.pendingMeta || {};
+  sub.pendingMeta = null;
+  const sid = String(meta.sessionId || '').trim();
+  const hist = sid ? cachedHistorySessions.byId.get(sid) : null;
+  const target = sid ? cachedTargets.items.find((t) => t && t.sessionId === sid) : null;
+  const interactive = Boolean(meta.interactive && sid && !isIgnoredAutoFollowSession(sid, hist));
   const payload = {
     op: 'state-changed',
-    revision: sub.pendingMeta?.seq || localEventSeq,
+    revision: meta.seq || localEventSeq,
     at: Date.now(),
-    kind: sub.pendingMeta?.kind || 'state',
-    sessionId: sub.pendingMeta?.sessionId || '',
+    kind: meta.kind || 'state',
+    sessionId: sid,
+    interactive,
+    interactiveAt: interactive ? (Number(meta.interactiveAt) || Date.now()) : 0,
+    running: interactive ? Boolean(meta.running) : false,
+    title: interactive ? String(target?.title || hist?.title || meta.title || '').trim() : '',
+    workdir: interactive ? String(meta.workdir || target?.detail || hist?.workdir || '').trim() : '',
     summary: {
       connected: statusSummary.connected,
       pendingMessages: statusSummary.pendingMessages,
@@ -691,7 +970,10 @@ async function readCaptureRows(sql, maxRows = Infinity) {
 }
 
 async function initLibraryAndHydrate() {
-  if (typeof cindy.library !== 'function') return;
+  if (typeof cindy.library !== 'function') {
+    footerHydrated = true;
+    return;
+  }
   try {
     const opened = await cindy.library({ op: 'open' });
     if (!opened || !opened.ok || opened.state === 'unavailable') return;
@@ -702,11 +984,11 @@ async function initLibraryAndHydrate() {
     const uvRes = await cindy.library({ op: 'db.userVersion', dbPath: DB_PATH }).catch(() => null);
     const currentVersion = uvRes && uvRes.ok ? Number(uvRes.userVersion || 0) : 0;
 
-    if (currentVersion < 5) {
+    if (currentVersion < 6) {
       const migrated = await cindy.library({
         op: 'db.migrate',
         dbPath: DB_PATH,
-        targetVersion: 5,
+        targetVersion: 6,
         steps: [
           {
             toVersion: 1,
@@ -789,6 +1071,12 @@ async function initLibraryAndHydrate() {
               )`,
             ],
           },
+          {
+            toVersion: 6,
+            sql: [
+              "ALTER TABLE ov_sessions_scoped ADD COLUMN title TEXT DEFAULT ''",
+            ],
+          },
         ],
       });
       if (!migrated || !migrated.ok) return;
@@ -823,15 +1111,18 @@ async function initLibraryAndHydrate() {
       enqueuePersist({ upsertTurnFooters: bufferedFooters });
     }
 
+    footerHydrated = true;
     if (footerConsumers.length > 0) {
       await readKvConfig();
       for (const target of footerConsumers) void publishTurnFooter(target);
+      void syncMissingRemoteTurnFooters(footerConsumers);
     }
 
     const sessions = sessionRows.map((r) => ({
       sessionId: r.session_id,
       scope: r.scope,
       ovSessionId: r.ov_session_id,
+      title: r.title || '',
       engine: r.engine || '',
       workdir: r.workdir || '',
       peerId: r.peer_id || '',
@@ -889,6 +1180,8 @@ async function initLibraryAndHydrate() {
     });
   } catch {
     // keep running cleanly in memory if library is temporarily unavailable
+  } finally {
+    footerHydrated = true;
   }
 }
 
@@ -905,8 +1198,8 @@ function enqueuePersist(payload) {
           sql: `INSERT OR REPLACE INTO ov_sessions_scoped (
             scope, session_id, ov_session_id, engine, workdir, peer_id, history_cursor, last_message_id,
             est_pending_tokens, server_pending_tokens, commit_count, last_activity_at, last_commit_at,
-            state, last_error, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            state, last_error, updated_at, title
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           params: [
             s.scope || '',
             s.sessionId,
@@ -924,6 +1217,7 @@ function enqueuePersist(payload) {
             s.state || 'active',
             s.lastError || '',
             now,
+            s.title || '',
           ],
         });
       }
@@ -1511,6 +1805,34 @@ function buildSensitiveConfirmRequest(tool, cleanArgs, msg, config, targetDevice
   };
 }
 
+async function resolveLocalSessionWorkdir(sessionId, requestedDir = '', { explicitNonLocal = false } = {}) {
+  const sid = String(sessionId || '').trim();
+  const rawDir = String(requestedDir || '').trim();
+  if (explicitNonLocal) {
+    return { workingDir: rawDir, workdirIsLocal: false };
+  }
+  const verifiedDir = sid ? sessionWorkdirs.get(sid) : '';
+  if (verifiedDir && (!rawDir || rawDir === verifiedDir)) {
+    return { workingDir: verifiedDir, workdirIsLocal: true };
+  }
+  if (sid && hasTargetsApi()) {
+    const targets = await listLocalTaskTargets(false);
+    const matched = targets.find((t) => t.sessionId === sid);
+    const targetDir = matched?.detail || '';
+    if (targetDir && (!rawDir || rawDir === targetDir)) {
+      return { workingDir: targetDir, workdirIsLocal: true };
+    }
+  }
+  if (sid && hasHistoryCallApi()) {
+    const historyById = await listLocalHistorySessions([sid], false);
+    const histDir = historyById.get(sid)?.workdir || '';
+    if (histDir && (!rawDir || rawDir === histDir)) {
+      return { workingDir: histDir, workdirIsLocal: true };
+    }
+  }
+  return { workingDir: rawDir || verifiedDir || '', workdirIsLocal: Boolean(verifiedDir) && rawDir === verifiedDir };
+}
+
 async function runLocalUiGetState(params, snapshot) {
   const res = await cindy.node.request({
     method: 'ov/ui-state',
@@ -1526,12 +1848,75 @@ async function runLocalUiGetState(params, snapshot) {
   const result = res.result;
   const sc = result?.structuredContent;
   if (sc && !sc.unchanged) {
-    const [targets, syncStatus, tasksCaps] = await Promise.all([
-      params.includeTargets !== false ? listLocalTaskTargets(Boolean(params.refreshHealth)) : Promise.resolve([]),
+    const neededSessionIds = [];
+    if (params.sessionId) neededSessionIds.push(params.sessionId);
+    for (const s of sc.sessionsOverview || []) {
+      if (s?.sessionId) neededSessionIds.push(s.sessionId);
+    }
+    for (const s of sc.recentSessions || []) {
+      if (s?.sessionId) neededSessionIds.push(s.sessionId);
+    }
+    const [targets, historyById, syncStatus, tasksCaps] = await Promise.all([
+      listLocalTaskTargets(Boolean(params.refreshHealth)),
+      listLocalHistorySessions(neededSessionIds, Boolean(params.refreshHealth)),
       getDeviceSyncStatus(),
       getTasksCapabilities(),
     ]);
-    sc.sessionsCatalog = mergeSessionsCatalog(sc, targets);
+    sc.sessionsCatalog = mergeSessionsCatalog(sc, targets, historyById);
+
+    const metaById = new Map();
+    for (const t of targets) {
+      if (t?.sessionId) metaById.set(t.sessionId, { title: t.title || '', workdir: t.detail || '', engine: '' });
+    }
+    for (const [sid, hist] of historyById.entries()) {
+      const prev = metaById.get(sid);
+      metaById.set(sid, {
+        title: prev?.title || hist.title || '',
+        workdir: prev?.workdir || hist.workdir || '',
+        engine: prev?.engine || hist.engine || '',
+      });
+    }
+
+    if (Array.isArray(sc.recentSessions)) {
+      sc.recentSessions = sc.recentSessions.map((s) => {
+        const meta = metaById.get(s.sessionId);
+        if (!meta) return s;
+        return {
+          ...s,
+          title: meta.title || s.title || '',
+          workdir: s.workdir || meta.workdir || '',
+          engine: s.engine || meta.engine || '',
+        };
+      });
+    }
+
+    const metadataUpdates = [];
+    for (const s of sc.sessionsOverview || []) {
+      const meta = metaById.get(s?.sessionId);
+      if (!meta) continue;
+      const needsTitle = Boolean(meta.title && meta.title !== s.title);
+      const needsWorkdir = Boolean(meta.workdir && !s.workdir);
+      const needsEngine = Boolean(meta.engine && !s.engine);
+      if (needsTitle || needsWorkdir || needsEngine) {
+        metadataUpdates.push({
+          sessionId: s.sessionId,
+          title: meta.title || '',
+          workdir: meta.workdir || '',
+          engine: meta.engine || '',
+        });
+      }
+    }
+    if (metadataUpdates.length > 0) {
+      void cindy.node.request({
+        method: 'ov/sync-session-metadata',
+        params: { entries: metadataUpdates, configRevision: snapshot.revision },
+        timeoutMs: 3000,
+      }).catch(() => {});
+    }
+
+    sc.activeHint = enrichActiveHint(sc.activeHint, targets, historyById);
+    if (sc.activeHint) lastLocalInteractiveHint = sc.activeHint;
+    sc.latestCrossDeviceActive = pickBestActiveCandidate(sc.activeHint, syncStatus.peers, AUTO_FOLLOW_WINDOW_MS).best;
     sc.deviceSync = { supported: syncStatus.supported, online: syncStatus.online, peers: syncStatus.peers };
     sc.capabilities = {
       deviceSync: syncStatus.supported,
@@ -1541,6 +1926,13 @@ async function runLocalUiGetState(params, snapshot) {
     };
     sc.targetPeer = null;
     result.content = [{ type: 'text', text: JSON.stringify(sc) }];
+  } else if (sc?.unchanged && params.followActive && hasDeviceSync()) {
+    void getDeviceSyncStatus().then((syncStatus) => {
+      if (!syncStatus.supported) return;
+      for (const peer of syncStatus.peers.slice(0, 4)) {
+        void sendDeviceSyncRequest(peer.deviceId, { op: 'subscribe' });
+      }
+    }).catch(() => {});
   }
   return result;
 }
@@ -1557,7 +1949,11 @@ async function handleRemoteUiGetState(cleanArgs) {
     if (cleanArgs.waitAfter === expected) {
       const woken = await waitForRemotePeerChange(peerId, 25000);
       if (!woken) {
-        if (peerInfo) {
+        if (cleanArgs.followActive) {
+          for (const peer of syncStatus.peers.slice(0, 4)) {
+            void sendDeviceSyncRequest(peer.deviceId, { op: 'subscribe' });
+          }
+        } else if (peerInfo) {
           void sendDeviceSyncRequest(peerId, { op: 'subscribe' });
         }
         const payload = { revision: `remote:${peerId}:${watchEntry.revision}`, unchanged: true };
@@ -1607,8 +2003,21 @@ async function handleRemoteUiGetState(cleanArgs) {
   }
   const sc = remoteResult.structuredContent;
   if (sc && typeof sc === 'object') {
+    if (sc.activeHint?.sessionId) {
+      remoteActiveHints.set(peerId, {
+        peerId,
+        peerName,
+        sessionId: String(sc.activeHint.sessionId).trim(),
+        title: String(sc.activeHint.title || '').trim(),
+        workdir: String(sc.activeHint.workdir || '').trim(),
+        at: Number(sc.activeHint.at) || 0,
+        kind: String(sc.activeHint.kind || 'activity'),
+        running: Boolean(sc.activeHint.running),
+      });
+    }
     sc.revision = `remote:${peerId}:${watchEntry.revision}`;
     sc.targetPeer = { deviceId: peerId, deviceName: peerName };
+    sc.latestCrossDeviceActive = pickBestActiveCandidate(lastLocalInteractiveHint, syncStatus.peers, AUTO_FOLLOW_WINDOW_MS).best;
     sc.deviceSync = { supported: syncStatus.supported, online: syncStatus.online, peers: syncStatus.peers };
     remoteResult.content = [{ type: 'text', text: JSON.stringify(sc) }];
   }
@@ -1628,22 +2037,25 @@ async function handleDeviceSyncRequest(msg) {
     }
   };
 
+  const registerSubscriber = (peer) => {
+    if (!peer) return;
+    const existing = remoteSubscribers.get(peer);
+    if (existing) {
+      existing.expiresAt = Date.now() + REMOTE_SUBSCRIBE_TTL_MS;
+    } else {
+      remoteSubscribers.set(peer, {
+        expiresAt: Date.now() + REMOTE_SUBSCRIBE_TTL_MS,
+        timer: null,
+        inFlight: false,
+        dirty: false,
+        pendingMeta: null,
+      });
+    }
+  };
+
   try {
     if (data.op === 'subscribe') {
-      if (fromPeer) {
-        const existing = remoteSubscribers.get(fromPeer);
-        if (existing) {
-          existing.expiresAt = Date.now() + REMOTE_SUBSCRIBE_TTL_MS;
-        } else {
-          remoteSubscribers.set(fromPeer, {
-            expiresAt: Date.now() + REMOTE_SUBSCRIBE_TTL_MS,
-            timer: null,
-            inFlight: false,
-            dirty: false,
-            pendingMeta: null,
-          });
-        }
-      }
+      registerSubscriber(fromPeer);
       await sendReply({ ok: true, revision: localEventSeq });
       return;
     }
@@ -1656,8 +2068,62 @@ async function handleDeviceSyncRequest(msg) {
       return;
     }
 
+    if (data.op === 'active-hint') {
+      if (data.subscribe) registerSubscriber(fromPeer);
+      const activeHint = await getLocalActiveHint();
+      await sendReply({ ok: true, activeHint });
+      return;
+    }
+
+    if (data.op === 'turn-footer-push') {
+      const sid = String(data.sessionId || '').trim().slice(0, 128);
+      const cid = String(data.clientId || '').trim().slice(0, 128);
+      const title = String(data.title || '').trim().slice(0, 240);
+      if (sid && cid && title) {
+        const key = turnFooterKey({ sessionId: sid, clientId: cid });
+        setTurnFooterEntry(key, title);
+        void publishTurnFooter({ sessionId: sid, clientId: cid });
+      }
+      await sendReply({ ok: true });
+      return;
+    }
+
+    if (data.op === 'lookup-turn-footers') {
+      const targets = Array.isArray(data.targets) ? data.targets.slice(0, 50) : [];
+      const footers = [];
+      for (const t of targets) {
+        const sid = String(t?.sessionId || '').trim();
+        const cid = String(t?.clientId || '').trim();
+        if (!sid || !cid) continue;
+        const title = turnFooters.get(turnFooterKey({ sessionId: sid, clientId: cid }));
+        if (title) footers.push({ sessionId: sid, clientId: cid, title });
+      }
+      await sendReply({ ok: true, footers });
+      return;
+    }
+
     if (data.op === 'state-changed') {
-      if (fromPeer) bumpRemoteWatchRevision(fromPeer);
+      if (fromPeer) {
+        if (data.interactive && data.sessionId) {
+          const prev = remoteActiveHints.get(fromPeer);
+          remoteActiveHints.set(fromPeer, {
+            peerId: fromPeer,
+            peerName: prev?.peerName || fromPeer.slice(0, 8),
+            sessionId: String(data.sessionId).trim(),
+            title: String(data.title || prev?.title || '').trim(),
+            workdir: String(data.workdir || prev?.workdir || '').trim(),
+            at: Number(data.interactiveAt || data.at) || Date.now(),
+            kind: String(data.kind || 'activity'),
+            running: Boolean(data.running),
+          });
+          for (const watchedPeer of remoteWatchState.keys()) {
+            bumpRemoteWatchRevision(watchedPeer);
+          }
+          void cindy.node.request({ method: 'ov/wake-panel-waiters', params: {}, timeoutMs: 2000 }).catch(() => {});
+        } else {
+          bumpRemoteWatchRevision(fromPeer);
+        }
+      }
       await sendReply({ ok: true });
       return;
     }
@@ -1669,9 +2135,12 @@ async function handleDeviceSyncRequest(msg) {
         return;
       }
       const p = data.params && typeof data.params === 'object' ? data.params : {};
+      const sessionId = String(p.sessionId || '').trim();
+      const dirInfo = await resolveLocalSessionWorkdir(sessionId, p.workingDir || '');
       const result = await runLocalUiGetState({
-        sessionId: String(p.sessionId || ''),
-        workingDir: String(p.workingDir || ''),
+        sessionId,
+        workingDir: dirInfo.workingDir,
+        workdirIsLocal: dirInfo.workdirIsLocal,
         refreshHealth: Boolean(p.refreshHealth),
         fast: Boolean(p.fast),
         includeTargets: p.includeTargets !== false,
@@ -1706,9 +2175,17 @@ async function handleDeviceSyncRequest(msg) {
         await sendReply({ ok: false, error: '远端设备暂时无法读取 OpenViking 配置。' });
         return;
       }
+      const sessionId = String(p.sessionId || '').trim();
+      const dirInfo = await resolveLocalSessionWorkdir(sessionId, p.workingDir || '');
       const res = await cindy.node.request({
         method: 'ov/ui-action',
-        params: { ...p, configRevision: snapshot.revision },
+        params: {
+          ...p,
+          sessionId,
+          workingDir: dirInfo.workingDir,
+          workdirIsLocal: dirInfo.workdirIsLocal,
+          configRevision: snapshot.revision,
+        },
         timeoutMs: 35000,
       });
       if (!res || !res.ok) {
@@ -1739,6 +2216,20 @@ async function handleToolCall(msg) {
     const targetPeerId = (msg.tool === 'ui_get_state' || msg.tool === 'ui_memory_action')
       ? String(cleanArgs.peerId || '').trim()
       : '';
+
+    if (msg.tool === 'ui_memory_action' && cleanArgs.action === 'discover_active') {
+      const discovered = await discoverActiveTarget({ subscribePeers: cleanArgs.subscribe !== false });
+      await cindy.send({
+        type: 'tool-result',
+        callId: msg.callId,
+        ok: true,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(discovered) }],
+          structuredContent: discovered,
+        },
+      });
+      return;
+    }
 
     if (msg.tool === 'ui_memory_action' && cleanArgs.action === 'remote_subscribe') {
       if (!targetPeerId) {
@@ -1880,13 +2371,15 @@ async function handleToolCall(msg) {
       const sessionId = cleanArgs.sessionId !== undefined
         ? String(cleanArgs.sessionId || '')
         : String(sessionContext?.session_id || '');
-      const verifiedDir = sessionWorkdirs.get(sessionId);
-      const workingDir = cleanArgs.workingDir || (sessionId === sessionContext?.session_id ? sessionContext?.workdir : '') || verifiedDir || '';
+      const sameHostSession = Boolean(sessionId && sessionId === sessionContext?.session_id);
+      const explicitNonLocal = sameHostSession && sessionContext?.workdir_is_local === false;
+      const requestedDir = cleanArgs.workingDir || (sameHostSession ? sessionContext?.workdir : '') || '';
+      const dirInfo = await resolveLocalSessionWorkdir(sessionId, requestedDir, { explicitNonLocal });
       params = {
         ...cleanArgs,
         sessionId,
-        workingDir,
-        workdirIsLocal: Boolean(verifiedDir) && workingDir === verifiedDir,
+        workingDir: dirInfo.workingDir,
+        workdirIsLocal: dirInfo.workdirIsLocal,
       };
     }
 
@@ -1953,6 +2446,7 @@ cindy.onHostMessage(async (msg) => {
     footerConsumers = (Array.isArray(msg.consumers) ? msg.consumers : []).filter((target) => target.id === 'turn-ov');
     if (footerConsumers.length) await readKvConfig();
     for (const target of footerConsumers) void publishTurnFooter(target);
+    if (footerConsumers.length && footerHydrated) void syncMissingRemoteTurnFooters(footerConsumers);
     void updateStatusbar(true);
     void scheduleHealthProbe(false);
     return;
@@ -1972,6 +2466,7 @@ cindy.onHostMessage(async (msg) => {
         if (dbReady) enqueuePersist({ upsertTurnFooters: [record] });
         else pendingFooterWrites.set(footerKey, record);
         void publishTurnFooter({ sessionId, clientId });
+        void broadcastTurnFooterToPeers(record);
       }
     } else if (notifMethod === 'ov/persist' && notifParams) {
       enqueuePersist(notifParams);
@@ -1988,7 +2483,32 @@ cindy.onHostMessage(async (msg) => {
       if (notifParams.summary) applyStatusSummary(notifParams.summary);
       scheduleRemotePush({ kind: 'panel-changed', revision: notifParams.revision });
     } else if (notifMethod === 'ov/remote-event' && notifParams) {
-      scheduleRemotePush({ kind: notifParams.kind || 'tool', sessionId: notifParams.sessionId || '' });
+      if (notifParams.interactive && notifParams.sessionId) {
+        const sid = String(notifParams.sessionId).trim();
+        const hist = cachedHistorySessions.byId.get(sid);
+        if (!isIgnoredAutoFollowSession(sid, hist)) {
+          lastLocalInteractiveHint = {
+            sessionId: sid,
+            title: String(notifParams.title || hist?.title || '').trim(),
+            workdir: String(notifParams.workdir || hist?.workdir || '').trim(),
+            at: Number(notifParams.interactiveAt) || Date.now(),
+            kind: String(notifParams.kind || 'activity'),
+            running: Boolean(notifParams.running),
+          };
+          for (const watchedPeer of remoteWatchState.keys()) {
+            bumpRemoteWatchRevision(watchedPeer);
+          }
+        }
+      }
+      scheduleRemotePush({
+        kind: notifParams.kind || 'tool',
+        sessionId: notifParams.sessionId || '',
+        interactive: Boolean(notifParams.interactive),
+        interactiveAt: Number(notifParams.interactiveAt) || 0,
+        running: Boolean(notifParams.running),
+        title: String(notifParams.title || ''),
+        workdir: String(notifParams.workdir || ''),
+      });
     } else if (notifMethod === 'ov/status-summary' && notifParams) {
       if (notifParams.connected === true || notifParams.connected === false) {
         lastProbeAt = Date.now();

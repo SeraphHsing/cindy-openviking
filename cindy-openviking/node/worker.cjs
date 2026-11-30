@@ -282,6 +282,72 @@ let panelVersion = 0;
 const panelWaiters = new Set();
 const panelRevision = () => panelEpoch + ':' + panelVersion;
 let lastToolbarSummaryKey = '';
+let lastInteractiveActivity = {
+  sessionId: '',
+  at: 0,
+  kind: '',
+  running: false,
+  workdir: '',
+  title: '',
+};
+
+function wakeLocalPanelWaitersOnly() {
+  panelVersion++;
+  for (const finish of panelWaiters) finish();
+}
+
+function recordInteractiveActivity(sessionId, kind, { running = null, workdir = '', title = '', notifyRemote = true } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return;
+  const now = Date.now();
+  const prevSame = lastInteractiveActivity.sessionId === sid;
+  const nextRunning = typeof running === 'boolean' ? running : (prevSame ? lastInteractiveActivity.running : false);
+  const st = captureManager.getSessionState(currentConfig, sid);
+  lastInteractiveActivity = {
+    sessionId: sid,
+    at: now,
+    kind: String(kind || 'activity'),
+    running: nextRunning,
+    workdir: String(workdir || st?.workdir || (prevSame ? lastInteractiveActivity.workdir : '') || '').trim(),
+    title: String(title || st?.title || (prevSame ? lastInteractiveActivity.title : '') || '').trim(),
+  };
+  if (notifyRemote) {
+    notifyHost('ov/remote-event', {
+      kind: lastInteractiveActivity.kind,
+      sessionId: sid,
+      interactive: true,
+      interactiveAt: now,
+      running: nextRunning,
+      workdir: lastInteractiveActivity.workdir,
+      title: lastInteractiveActivity.title,
+      revision: panelRevision(),
+    });
+  }
+}
+
+function getActiveHint(cfg = currentConfig) {
+  if (lastInteractiveActivity.sessionId && lastInteractiveActivity.at > 0) {
+    const st = captureManager.getSessionState(cfg, lastInteractiveActivity.sessionId);
+    return {
+      sessionId: lastInteractiveActivity.sessionId,
+      at: lastInteractiveActivity.at,
+      kind: lastInteractiveActivity.kind,
+      running: Boolean(lastInteractiveActivity.running),
+      workdir: st?.workdir || lastInteractiveActivity.workdir || '',
+      title: st?.title || lastInteractiveActivity.title || '',
+    };
+  }
+  const latest = buildSessionsOverview(cfg).find((s) => s.state !== 'archived' && s.state !== 'deleted' && (s.lastActivityAt || 0) > 0);
+  if (!latest) return null;
+  return {
+    sessionId: latest.sessionId,
+    at: Number(latest.lastActivityAt) || 0,
+    kind: 'recent',
+    running: false,
+    workdir: latest.workdir || '',
+    title: latest.title || '',
+  };
+}
 
 function waitForPanelChange() {
   return new Promise((resolve) => {
@@ -832,6 +898,7 @@ function buildSessionsOverview(cfg) {
       row = {
         sessionId: sid,
         ovSessionId: ovSessionIdFromCindy(sid),
+        title: '',
         engine: '',
         workdir: '',
         peerId: '',
@@ -846,6 +913,7 @@ function buildSessionsOverview(cfg) {
         lastRecallAt: 0,
         lastRecallMode: '',
         lastRecallError: '',
+        lastRecallQuery: '',
         recallEnabled: policy.recallEnabled,
         captureEnabled: policy.captureEnabled,
       };
@@ -856,6 +924,7 @@ function buildSessionsOverview(cfg) {
 
   for (const s of captureManager.listSessionsSummary(60, cfg)) {
     const row = ensure(s.sessionId);
+    row.title = s.title || row.title;
     row.engine = s.engine || row.engine;
     row.workdir = s.workdir || row.workdir;
     row.peerId = s.peerId || row.peerId;
@@ -883,6 +952,7 @@ function buildSessionsOverview(cfg) {
     row.lastRecallAt = Number(audit.ts) || 0;
     row.lastRecallMode = audit.fallbackUsed || audit.source || '';
     row.lastRecallError = audit.error || '';
+    row.lastRecallQuery = String(audit.queryPreview || '').slice(0, 80);
     row.lastActivityAt = Math.max(row.lastActivityAt, row.lastRecallAt);
   }
 
@@ -897,6 +967,22 @@ function buildSessionsOverview(cfg) {
     .slice(0, 60);
 }
 
+function resolveSessionActorPeer(cfg, sessionId, rawWorkingDir, explicitLocal) {
+  const sid = String(sessionId || '').trim();
+  const trackedSession = sid ? captureManager.getSessionState(cfg, sid) : null;
+  let workingDir = String(rawWorkingDir || '').trim();
+  let workdirIsLocal = explicitLocal === true;
+  if (!workdirIsLocal && trackedSession?.workdir && trackedSession.peerId && (!workingDir || workingDir === trackedSession.workdir)) {
+    workingDir = trackedSession.workdir;
+    workdirIsLocal = true;
+  }
+  let actorPeer = resolveWorkspacePeer(workingDir, workdirIsLocal);
+  if (!actorPeer.peerId && trackedSession?.peerId && (!workingDir || workingDir === trackedSession.workdir)) {
+    actorPeer = { peerId: trackedSession.peerId, source: 'session-cache', root: trackedSession.workdir || '' };
+  }
+  return actorPeer;
+}
+
 async function handleUiGetState(params) {
   if (params.fast && params.waitAfter === panelRevision()) {
     await waitForPanelChange();
@@ -907,12 +993,11 @@ async function handleUiGetState(params) {
   }
   const revision = panelRevision();
   const sessionId = String(params.sessionId || '').trim();
-  const workingDir = String(params.workingDir || '').trim();
-  const actorPeer = resolveWorkspacePeer(workingDir, params.workdirIsLocal === true);
-  const ovSid = ovSessionIdFromCindy(sessionId);
-  const fast = Boolean(params.fast);
   const cfg = currentConfig;
   const scope = connectionScope(cfg);
+  const actorPeer = resolveSessionActorPeer(cfg, sessionId, params.workingDir, params.workdirIsLocal);
+  const ovSid = ovSessionIdFromCindy(sessionId);
+  const fast = Boolean(params.fast);
 
   const report = await buildDoctorReport({
     cfg,
@@ -941,6 +1026,7 @@ async function handleUiGetState(params) {
   const payload = {
     ...report,
     revision,
+    activeHint: getActiveHint(cfg),
     sessionPolicy: sessionId ? getSessionPolicy(sessionId) : null,
     sessionsOverview: buildSessionsOverview(cfg),
     recentSessions: captureManager.listSessionsSummary(15, cfg),
@@ -1126,8 +1212,7 @@ function parseMcpFindText(rawText) {
 async function handleUiMemoryAction(params, cfg) {
   const action = String(params.action || '').toLowerCase();
   const sessionId = String(params.sessionId || '').trim();
-  const workingDir = String(params.workingDir || '').trim();
-  const actorPeer = resolveWorkspacePeer(workingDir, params.workdirIsLocal === true);
+  const actorPeer = resolveSessionActorPeer(cfg, sessionId, params.workingDir, params.workdirIsLocal);
   const limit = Number.isFinite(Number(params.limit)) ? Math.max(1, Math.min(100, Number(params.limit))) : 25;
 
   try {
@@ -1383,6 +1468,9 @@ async function handleRequest(request) {
       const cfg = currentConfig;
       const sessionId = String(params.sessionId || '').trim();
       turnToolUsage.delete(sessionId);
+      if (sessionId) {
+        recordInteractiveActivity(sessionId, 'recall', { running: true, workdir: params.workdir || '' });
+      }
       if (sessionId && getSessionPolicy(sessionId).recallEnabled === false) {
         return { action: 'allow', blocks: [], audit: null };
       }
@@ -1468,6 +1556,22 @@ async function handleRequest(request) {
         ? finalizeReplyEvidence(data)
         : null;
       const sessionPolicy = data.sessionId ? getSessionPolicy(data.sessionId) : null;
+      if (data.sessionId) {
+        if (params.name === 'did-message-created' && String(data.role || '').toLowerCase() === 'user') {
+          recordInteractiveActivity(data.sessionId, 'user-message', { running: true, workdir: data.workdir || '', title: data.title || '' });
+        } else if (params.name === 'did-session-switched') {
+          recordInteractiveActivity(data.sessionId, 'session-switch', { running: false, workdir: data.workdir || '', title: data.title || '' });
+        } else if (params.name === 'did-turn-end') {
+          recordInteractiveActivity(data.sessionId, 'turn-end', { running: false, workdir: data.workdir || '', title: data.title || '' });
+        } else if (params.name === 'did-task-state-changed') {
+          const stName = String(data.state || data.status || '').toLowerCase();
+          if (stName === 'running' || stName === 'working' || stName === 'streaming') {
+            recordInteractiveActivity(data.sessionId, 'task-running', { running: true, workdir: data.workdir || '', title: data.title || '' });
+          } else if (lastInteractiveActivity.sessionId === data.sessionId && ['completed', 'done', 'idle', 'error', 'failed', 'cancelled', 'canceled', 'aborted', 'archived'].includes(stName)) {
+            lastInteractiveActivity = { ...lastInteractiveActivity, running: false };
+          }
+        }
+      }
       if ((params.name === 'did-session-created' || params.name === 'did-session-switched') &&
           currentConfig.enabled && currentConfig.recallEnabled && connectionScope(currentConfig) &&
           sessionPolicy?.recallEnabled !== false) {
@@ -1497,18 +1601,40 @@ async function handleRequest(request) {
       const result = await handleModelToolCall(params, cfg);
       if (cfg === currentConfig) {
         recordToolUsage(params, result);
+        const toolSid = String(params.sessionContext?.session_id || params.args?.sessionId || '').trim();
+        if (toolSid) {
+          recordInteractiveActivity(toolSid, 'tool', { running: true, workdir: params.sessionContext?.workdir || '', notifyRemote: false });
+        }
         if (!result?.isError) {
           notifyHost('ov/remote-event', {
             kind: 'tool',
             tool: params.tool || '',
             op: params.tool === 'call_tool' ? String(params.args?.name || '') : '',
-            sessionId: String(params.sessionContext?.session_id || params.args?.sessionId || '').trim(),
+            sessionId: toolSid,
+            interactive: Boolean(toolSid),
+            interactiveAt: toolSid ? Date.now() : 0,
+            running: Boolean(toolSid),
             revision: panelRevision(),
           });
         }
       }
       return result;
     });
+  }
+
+  if (method === 'ov/sync-session-metadata') {
+    const updated = captureManager.setSessionMetadata(currentConfig, params.entries || []);
+    if (updated > 0) flushPersistNotification();
+    return { ok: true, updated };
+  }
+
+  if (method === 'ov/active-hint') {
+    return { ok: true, activeHint: getActiveHint(currentConfig) };
+  }
+
+  if (method === 'ov/wake-panel-waiters') {
+    wakeLocalPanelWaitersOnly();
+    return { ok: true, revision: panelRevision() };
   }
 
   if (method === 'ov/ui-state') {

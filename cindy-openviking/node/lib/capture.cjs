@@ -157,7 +157,7 @@ class CaptureManager {
     for (const s of sessions) {
       if (s && s.sessionId) {
         const key = this.sessionKey(s.sessionId, s.scope);
-        if (!this.sessions.has(key)) this.sessions.set(key, s);
+        if (!this.sessions.has(key)) this.sessions.set(key, { ...s, title: String(s.title || '').trim() });
       }
     }
     const queuedKeys = new Set(this.pending.map((item) => item.msgKey));
@@ -203,11 +203,13 @@ class CaptureManager {
     if (!sessionId) return null;
     const key = this.sessionKey(sessionId, scope);
     let st = this.sessions.get(key);
+    const cleanTitle = typeof meta.title === 'string' ? meta.title.trim() : '';
     if (!st) {
       st = {
         sessionId,
         scope,
         ovSessionId: this.ovSessionId(sessionId),
+        title: cleanTitle,
         engine: meta.engine || '',
         workdir: meta.workdir || '',
         peerId: meta.peerId || '',
@@ -223,11 +225,45 @@ class CaptureManager {
       };
       this.sessions.set(key, st);
     } else {
+      if (cleanTitle) st.title = cleanTitle;
       if (meta.engine) st.engine = meta.engine;
       if (meta.workdir) st.workdir = meta.workdir;
       if (typeof meta.peerId === 'string') st.peerId = meta.peerId;
     }
     return st;
+  }
+
+  setSessionMetadata(cfg, entries = []) {
+    const scope = connectionScope(cfg);
+    if (!scope || !Array.isArray(entries) || entries.length === 0) return 0;
+    const dirty = [];
+    for (const entry of entries) {
+      const sid = String(entry?.sessionId || '').trim();
+      if (!sid) continue;
+      const st = this.getSessionState(cfg, sid);
+      if (!st) continue;
+      let changed = false;
+      const cleanTitle = typeof entry.title === 'string' ? entry.title.trim() : '';
+      if (cleanTitle && st.title !== cleanTitle) {
+        st.title = cleanTitle;
+        changed = true;
+      }
+      const cleanWorkdir = typeof entry.workdir === 'string' ? entry.workdir.trim() : '';
+      if (cleanWorkdir && !st.workdir) {
+        st.workdir = cleanWorkdir;
+        changed = true;
+      }
+      const cleanEngine = typeof entry.engine === 'string' ? entry.engine.trim() : '';
+      if (cleanEngine && !st.engine) {
+        st.engine = cleanEngine;
+        changed = true;
+      }
+      if (changed) dirty.push(st);
+    }
+    if (dirty.length > 0) {
+      this.onPersist({ upsertSessions: dirty });
+    }
+    return dirty.length;
   }
 
   getSessionStats(sessionId = '', cfg) {
@@ -384,6 +420,7 @@ class CaptureManager {
 
     const peer = typeof peerResolver === 'function' ? peerResolver(data.workdir || '') : { peerId: '' };
     const st = this.ensureSessionState(sessionId, {
+      title: data.title || '',
       engine: data.engine || data.agent || '',
       workdir: data.workdir || '',
       peerId: peer.peerId || '',

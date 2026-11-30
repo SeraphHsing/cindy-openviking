@@ -107,14 +107,35 @@ body {
 }
 .header {
   display: flex;
+  flex-direction: column;
   flex-shrink: 0;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
+  gap: 4px;
+  margin-bottom: 10px;
 }
-.title { margin: 0; font-size: 16px; font-weight: 650; color: var(--ov-fg); }
+.header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--ov-fg);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .subtitle { font-size: 12px; color: var(--ov-muted); overflow-wrap: anywhere; }
 .pill {
   display: inline-flex;
@@ -124,6 +145,8 @@ body {
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--ov-btn-bg);
   border: 1px solid var(--ov-border);
   color: var(--ov-fg);
@@ -157,7 +180,7 @@ body {
   justify-content: center;
   padding: 12px;
 }
-.modal-backdrop.hidden { display: none; }
+.modal-backdrop.hidden { display: none !important; }
 .modal-card {
   width: 100%;
   max-height: 88vh;
@@ -312,7 +335,7 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
 .badge.warn { color: #f59e0b; border-color: rgba(245,158,11,0.4); }
 .badge.fail { color: #f87171; border-color: rgba(248,113,113,0.4); }
 .badge.info { color: #60a5fa; border-color: rgba(96,165,250,0.4); }
-.hidden { display: none; }
+.hidden { display: none !important; }
 .progress-track {
   height: 8px;
   border-radius: 999px;
@@ -463,6 +486,9 @@ pre.viewer {
   border-color: var(--ov-border-strong);
   color: var(--ov-fg);
 }
+.follow-pill {
+  margin-left: auto;
+}
 .selected-session-bar {
   display: flex;
   align-items: center;
@@ -524,14 +550,14 @@ pre.viewer {
 </style>
 <body>
   <div class="header">
-    <div>
+    <div class="header-top">
       <h2 class="title">OpenViking 记忆</h2>
-      <div id="scope-info" class="subtitle">跨任务全局记忆工作台</div>
+      <div class="header-actions">
+        <span id="health-pill" class="pill"><span class="status-dot pending"></span><span>就绪</span></span>
+        <button id="refresh-btn" type="button">刷新</button>
+      </div>
     </div>
-    <div class="row">
-      <span id="health-pill" class="pill"><span class="status-dot pending"></span><span>就绪</span></span>
-      <button id="refresh-btn" type="button">刷新</button>
-    </div>
+    <div id="scope-info" class="subtitle">跨任务全局记忆工作台</div>
   </div>
 
   <div id="device-bar" class="device-bar hidden" role="tablist" aria-label="切换设备"></div>
@@ -764,6 +790,8 @@ pre.viewer {
     const CACHE_KEY_LATEST = 'ov:status-cache:v1';
     const PANEL_CACHE_KEY = 'ov:panel-cache:v1';
     const THEME_CACHE_KEY = 'ov:theme-cache:v1';
+    const AUTO_FOLLOW_KEY = 'ov:auto-follow:v1';
+    const LAST_SELECTION_KEY = 'ov:last-selection:v1';
     let state = null;
     let lastKnownHealth = null;
     let selectedPeerId = '';
@@ -774,6 +802,38 @@ pre.viewer {
     let activeTab = 'recall';
     let initializedDefaultTab = false;
     let knownPeers = [];
+    let autoFollow = (() => {
+      try { return localStorage.getItem(AUTO_FOLLOW_KEY) !== '0'; } catch { return true; }
+    })();
+    let browsePaused = false;
+    let followedActivityAt = 0;
+
+    function saveAutoFollowPref(val) {
+      autoFollow = Boolean(val);
+      try { localStorage.setItem(AUTO_FOLLOW_KEY, autoFollow ? '1' : '0'); } catch {}
+    }
+
+    function saveLastSelection() {
+      if (getBoundTaskSessionId() || !selectedSessionId) return;
+      try {
+        localStorage.setItem(LAST_SELECTION_KEY, JSON.stringify({
+          peerId: selectedPeerId || '',
+          peerName: selectedPeerName || '',
+          sessionId: selectedSessionId || '',
+          sessionTitle: selectedSessionTitle || '',
+          sessionWorkdir: selectedSessionWorkdir || '',
+          savedAt: Date.now(),
+        }));
+      } catch {}
+    }
+
+    function isUserEditingOrModalOpen() {
+      if (!$('#recall-reader-card')?.classList.contains('hidden')) return true;
+      if ($('#repo-dialog')?.open) return true;
+      const activeEl = document.activeElement;
+      if (activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) return true;
+      return false;
+    }
 
     const recallModes = {
       search: ['上下文检索', '用当前输入和可用会话上下文检索相关记忆。'],
@@ -1045,7 +1105,8 @@ pre.viewer {
       const bar = $('#device-bar');
       const peers = Array.isArray(state?.deviceSync?.peers) ? state.deviceSync.peers : knownPeers;
       if (Array.isArray(state?.deviceSync?.peers)) knownPeers = state.deviceSync.peers;
-      if (!selectedPeerId && peers.length === 0) {
+      const showFollowControl = !getBoundTaskSessionId();
+      if (!selectedPeerId && peers.length === 0 && !showFollowControl) {
         bar.classList.add('hidden');
         bar.innerHTML = '';
         return;
@@ -1053,38 +1114,90 @@ pre.viewer {
       bar.classList.remove('hidden');
       bar.innerHTML = '';
 
-      const localBtn = document.createElement('button');
-      localBtn.type = 'button';
-      localBtn.role = 'tab';
-      localBtn.setAttribute('aria-selected', String(!selectedPeerId));
-      localBtn.className = 'device-pill' + (!selectedPeerId ? ' active' : '');
-      localBtn.textContent = '💻 本机';
-      localBtn.onclick = () => void selectPeer('', '');
-      bar.appendChild(localBtn);
+      if (peers.length > 0 || selectedPeerId) {
+        const localBtn = document.createElement('button');
+        localBtn.type = 'button';
+        localBtn.role = 'tab';
+        localBtn.setAttribute('aria-selected', String(!selectedPeerId));
+        localBtn.className = 'device-pill' + (!selectedPeerId ? ' active' : '');
+        localBtn.textContent = '💻 本机';
+        localBtn.onclick = () => {
+          browsePaused = true;
+          void selectPeer('', '');
+        };
+        bar.appendChild(localBtn);
 
-      let foundSelected = !selectedPeerId;
-      for (const p of peers) {
-        const isCurrent = selectedPeerId === p.deviceId;
-        if (isCurrent) foundSelected = true;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.role = 'tab';
-        btn.setAttribute('aria-selected', String(isCurrent));
-        btn.className = 'device-pill' + (isCurrent ? ' active' : '');
-        btn.textContent = `🖥️ ${p.deviceName}`;
-        btn.onclick = () => void selectPeer(p.deviceId, p.deviceName);
-        bar.appendChild(btn);
+        let foundSelected = !selectedPeerId;
+        for (const p of peers) {
+          const isCurrent = selectedPeerId === p.deviceId;
+          if (isCurrent) foundSelected = true;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.role = 'tab';
+          btn.setAttribute('aria-selected', String(isCurrent));
+          btn.className = 'device-pill' + (isCurrent ? ' active' : '');
+          btn.textContent = `🖥️ ${p.deviceName}`;
+          btn.onclick = () => {
+            browsePaused = true;
+            void selectPeer(p.deviceId, p.deviceName);
+          };
+          bar.appendChild(btn);
+        }
+        if (selectedPeerId && !foundSelected) {
+          const offBtn = document.createElement('button');
+          offBtn.type = 'button';
+          offBtn.role = 'tab';
+          offBtn.setAttribute('aria-selected', 'true');
+          offBtn.className = 'device-pill active';
+          offBtn.textContent = `🖥️ ${selectedPeerName || selectedPeerId.slice(0, 8)}（离线）`;
+          offBtn.onclick = () => void refreshState(true);
+          bar.appendChild(offBtn);
+        }
       }
-      if (selectedPeerId && !foundSelected) {
-        const offBtn = document.createElement('button');
-        offBtn.type = 'button';
-        offBtn.role = 'tab';
-        offBtn.setAttribute('aria-selected', 'true');
-        offBtn.className = 'device-pill active';
-        offBtn.textContent = `🖥️ ${selectedPeerName || selectedPeerId.slice(0, 8)}（离线）`;
-        offBtn.onclick = () => void refreshState(true);
-        bar.appendChild(offBtn);
+
+      if (showFollowControl) {
+        const followBtn = document.createElement('button');
+        followBtn.type = 'button';
+        const activelyFollowing = autoFollow && !browsePaused;
+        followBtn.className = 'device-pill follow-pill' + (activelyFollowing ? ' active' : '');
+        followBtn.setAttribute('aria-pressed', String(activelyFollowing));
+        if (activelyFollowing) {
+          followBtn.textContent = '🎯 跟随活跃';
+          followBtn.title = '已开启自动跟随本机与在线远端设备的最新活跃对话；点击关闭并锁定当前视图';
+        } else if (autoFollow && browsePaused) {
+          followBtn.textContent = '🎯 回到活跃';
+          followBtn.title = '当前处于手动浏览模式；点击立即跳回最新活跃对话';
+        } else {
+          followBtn.textContent = '🎯 跟随已关';
+          followBtn.title = '已关闭自动跟随；点击开启并定位最新活跃对话';
+        }
+        followBtn.onclick = async () => {
+          if (autoFollow && !browsePaused) {
+            saveAutoFollowPref(false);
+            renderDeviceBar();
+            showToast('已关闭自动跟随活跃对话（已锁定当前视图）。');
+          } else {
+            saveAutoFollowPref(true);
+            browsePaused = false;
+            renderDeviceBar();
+            await snapToActiveConversation({ showFeedback: true });
+          }
+        };
+        bar.appendChild(followBtn);
       }
+    }
+
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    function formatSessionDisplayTitle(s, fallbackId = '') {
+      const explicit = String(s?.title || '').trim();
+      if (explicit) return explicit;
+      const sid = String(s?.sessionId || fallbackId || '').trim();
+      const dirBase = s?.workdir ? String(s.workdir).split(/[/\\]/).filter(Boolean).pop() || '' : '';
+      if (dirBase && dirBase !== sid && !UUID_RE.test(dirBase)) return dirBase;
+      const queryPreview = String(s?.lastRecallQuery || '').replace(/\s+/g, ' ').trim();
+      if (queryPreview) return queryPreview.length > 42 ? queryPreview.slice(0, 41) + '…' : queryPreview;
+      return String(s?.ovSessionId || sid || fallbackId || '(未命名对话)');
     }
 
     function renderSessionsList() {
@@ -1092,7 +1205,7 @@ pre.viewer {
       const items = Array.isArray(state?.sessionsCatalog) ? state.sessionsCatalog : [];
       const keyword = ($('#sessions-filter')?.value || '').trim().toLowerCase();
       const filtered = keyword
-        ? items.filter((s) => `${s.title || ''}\n${s.workdir || ''}\n${s.sessionId || ''}\n${s.engine || ''}`.toLowerCase().includes(keyword))
+        ? items.filter((s) => `${s.title || ''}\n${s.workdir || ''}\n${s.sessionId || ''}\n${s.engine || ''}\n${s.lastRecallQuery || ''}`.toLowerCase().includes(keyword))
         : items;
 
       $('#sessions-card-title').textContent = selectedPeerId
@@ -1120,12 +1233,23 @@ pre.viewer {
         top.style.justifyContent = 'space-between';
         const titleEl = document.createElement('div');
         titleEl.className = 'session-title';
-        const dirBase = s.workdir ? s.workdir.split(/[/\\]/).filter(Boolean).pop() : '';
-        titleEl.textContent = s.title || dirBase || s.ovSessionId || s.sessionId;
+        const displayTitle = formatSessionDisplayTitle(s, s.sessionId);
+        titleEl.textContent = displayTitle;
         top.appendChild(titleEl);
 
         const badges = document.createElement('div');
         badges.className = 'row';
+        if (s.state === 'archived') {
+          const b = document.createElement('span');
+          b.className = 'badge';
+          b.textContent = '已归档';
+          badges.appendChild(b);
+        } else if (s.state === 'deleted') {
+          const b = document.createElement('span');
+          b.className = 'badge warn';
+          b.textContent = '已删除';
+          badges.appendChild(b);
+        }
         if (s.lastRecallCount > 0) {
           const b = document.createElement('span');
           b.className = 'badge ok';
@@ -1170,11 +1294,14 @@ pre.viewer {
 
         card.append(top, meta);
         const openSession = () => {
+          browsePaused = true;
           selectedSessionId = s.sessionId;
-          selectedSessionTitle = s.title || dirBase || s.sessionId;
+          selectedSessionTitle = displayTitle;
           selectedSessionWorkdir = s.workdir || '';
+          saveLastSelection();
           stateSignature = '';
           updateScopeLine(app.getHostContext() ?? {});
+          renderDeviceBar();
           switchTab('recall');
           void refreshState(false, { fast: true, silent: true });
         };
@@ -1210,6 +1337,78 @@ pre.viewer {
         : '独立持久化到该设备（仅对宿主已启用 OpenViking 的任务生效）';
     }
 
+    async function applyActiveTarget(candidate, { fromStartup = false, showFeedback = false } = {}) {
+      if (!candidate || !candidate.sessionId || getBoundTaskSessionId()) return false;
+      const nextPeerId = String(candidate.peerId || '').trim();
+      const nextPeerName = String(candidate.peerName || (nextPeerId ? nextPeerId.slice(0, 8) : '')).trim();
+      const nextSessionId = String(candidate.sessionId || '').trim();
+      const nextAt = Number(candidate.at) || Date.now();
+      const sameTarget = nextPeerId === selectedPeerId && nextSessionId === selectedSessionId;
+      followedActivityAt = Math.max(followedActivityAt, nextAt);
+      if (sameTarget) {
+        if (candidate.title && (!selectedSessionTitle || selectedSessionTitle === selectedSessionId || UUID_RE.test(selectedSessionTitle))) {
+          selectedSessionTitle = candidate.title;
+          updateScopeLine(app.getHostContext() ?? {});
+        }
+        if (activeTab === 'sessions') switchTab('recall');
+        return false;
+      }
+      if (!fromStartup && isUserEditingOrModalOpen()) return false;
+
+      const peerChanged = nextPeerId !== selectedPeerId;
+      if (peerChanged) {
+        cancelWatchPanelState();
+        selectedPeerId = nextPeerId;
+        selectedPeerName = nextPeerName;
+        panelRevision = '';
+        repoLoadedOnce = false;
+        lastKnownHealth = null;
+        if (selectedPeerId) {
+          void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
+        }
+      }
+      selectedSessionId = nextSessionId;
+      selectedSessionTitle = candidate.title || nextSessionId;
+      selectedSessionWorkdir = candidate.workdir || '';
+      saveLastSelection();
+      stateSignature = '';
+      updateScopeLine(app.getHostContext() ?? {});
+      renderDeviceBar();
+      if (fromStartup || activeTab === 'sessions') {
+        switchTab('recall');
+      }
+      if (showFeedback) {
+        const where = nextPeerId ? `${nextPeerName} · ` : '';
+        showToast(`🎯 已定位到活跃对话：${where}${selectedSessionTitle}`);
+      }
+      await refreshState(peerChanged, { fast: !peerChanged, silent: !showFeedback });
+      return true;
+    }
+
+    async function snapToActiveConversation({ showFeedback = false, onlyIfNewer = false } = {}) {
+      if (getBoundTaskSessionId()) return false;
+      try {
+        const discovered = await callTool('ui_memory_action', { action: 'discover_active', subscribe: true });
+        if (Array.isArray(discovered?.peers)) {
+          knownPeers = discovered.peers;
+          renderDeviceBar();
+        }
+        const best = discovered?.best || null;
+        if (!best || !best.sessionId) {
+          if (showFeedback) showToast('近 5 分钟内暂无活跃对话（已保持自动跟随，有新对话时将自动切换）。');
+          return false;
+        }
+        if (onlyIfNewer && Number(best.at || 0) <= followedActivityAt &&
+            String(best.peerId || '') === selectedPeerId && String(best.sessionId || '') === selectedSessionId) {
+          return false;
+        }
+        return await applyActiveTarget(best, { fromStartup: !selectedSessionId, showFeedback });
+      } catch (err) {
+        if (showFeedback) showToast('定位活跃对话失败：' + err.message);
+        return false;
+      }
+    }
+
     async function selectPeer(peerId, peerName) {
       if (peerId === selectedPeerId) return;
       cancelWatchPanelState();
@@ -1240,6 +1439,18 @@ pre.viewer {
 
     function renderAll() {
       if (!state) return;
+      if (selectedSessionId && Array.isArray(state.sessionsCatalog)) {
+        const matched = state.sessionsCatalog.find((item) => item && item.sessionId === selectedSessionId);
+        if (matched) {
+          const resolvedTitle = formatSessionDisplayTitle(matched, selectedSessionId);
+          if (resolvedTitle && (!selectedSessionTitle || selectedSessionTitle === selectedSessionId || UUID_RE.test(selectedSessionTitle) || (matched.title && selectedSessionTitle !== matched.title))) {
+            selectedSessionTitle = resolvedTitle;
+          }
+          if (!selectedSessionWorkdir && matched.workdir) {
+            selectedSessionWorkdir = matched.workdir;
+          }
+        }
+      }
       updateScopeLine(app.getHostContext() ?? {});
       renderDeviceBar();
       renderSessionsList();
@@ -1516,6 +1727,7 @@ pre.viewer {
       const rsEl = $('#recent-sessions');
       rsEl.innerHTML = '';
       const rs = state.recentSessions || [];
+      const catalogById = new Map((state.sessionsCatalog || []).map((item) => [item.sessionId, item]));
       if (rs.length === 0) {
         rsEl.className = 'subtitle';
         rsEl.textContent = '暂无已追踪会话。';
@@ -1523,9 +1735,49 @@ pre.viewer {
         rsEl.className = '';
         for (const s of rs) {
           const d = document.createElement('div');
-          d.className = 'item';
+          const cat = catalogById.get(s.sessionId);
+          const mergedMeta = {
+            ...cat,
+            ...s,
+            title: s.title || cat?.title || '',
+            workdir: s.workdir || cat?.workdir || '',
+            lastRecallQuery: cat?.lastRecallQuery || '',
+          };
+          const displayTitle = formatSessionDisplayTitle(mergedMeta, s.ovSessionId);
           const heldPart = s.heldCount > 0 ? ` · 隔离 ${s.heldCount}` : '';
-          d.textContent = `${s.ovSessionId} · ${s.state} · 队列 ${s.queuedCount || 0}${heldPart} · 待提 ${s.estPendingTokens || 0} tok · Commit ${s.commitCount || 0} 次`;
+          const metaText = `${s.ovSessionId} · ${s.state} · 队列 ${s.queuedCount || 0}${heldPart} · 待提 ${s.estPendingTokens || 0} tok · Commit ${s.commitCount || 0} 次`;
+          d.className = 'item' + (isDashboardMode() ? ' session-card' : '');
+          const titleEl = document.createElement('div');
+          titleEl.className = 'session-title';
+          titleEl.textContent = displayTitle;
+          const metaEl = document.createElement('div');
+          metaEl.className = 'uri';
+          metaEl.style.marginTop = '3px';
+          metaEl.textContent = metaText;
+          d.append(titleEl, metaEl);
+          if (isDashboardMode()) {
+            d.tabIndex = 0;
+            d.setAttribute('role', 'button');
+            const openThis = () => {
+              browsePaused = true;
+              selectedSessionId = s.sessionId;
+              selectedSessionTitle = displayTitle;
+              selectedSessionWorkdir = s.workdir || cat?.workdir || '';
+              saveLastSelection();
+              stateSignature = '';
+              updateScopeLine(app.getHostContext() ?? {});
+              renderDeviceBar();
+              switchTab('recall');
+              void refreshState(false, { fast: true, silent: true });
+            };
+            d.onclick = openThis;
+            d.onkeydown = (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                openThis();
+              }
+            };
+          }
           rsEl.appendChild(d);
         }
       }
@@ -1610,6 +1862,7 @@ pre.viewer {
           sessionId: sid,
           workingDir: getWorkingDir(),
           includeTargets: isDashboardMode(),
+          followActive: !getBoundTaskSessionId() && autoFollow && !browsePaused,
           refreshHealth,
           fast,
           ...(waitAfter ? { waitAfter } : {}),
@@ -1624,6 +1877,19 @@ pre.viewer {
           stateSignature = signature;
           if (!selectedPeerId) savePanelCaches(sid, state);
           renderAll();
+        }
+        if (!getBoundTaskSessionId() && autoFollow && !browsePaused) {
+          const liveTarget = next.latestCrossDeviceActive || (next.activeHint?.sessionId
+            ? { peerId: selectedPeerId, peerName: selectedPeerName, ...next.activeHint }
+            : null);
+          if (liveTarget?.sessionId && Number(liveTarget.at || 0) > followedActivityAt) {
+            const differs = String(liveTarget.peerId || '') !== selectedPeerId || String(liveTarget.sessionId || '') !== selectedSessionId;
+            if (differs) {
+              void applyActiveTarget(liveTarget, { fromStartup: false, showFeedback: false });
+            } else {
+              followedActivityAt = Math.max(followedActivityAt, Number(liveTarget.at) || 0);
+            }
+          }
         }
         return { changed: true };
       } catch (err) {
@@ -2452,11 +2718,13 @@ pre.viewer {
 
     $('#sessions-filter').addEventListener('input', () => renderSessionsList());
     $('#back-to-sessions-btn').onclick = () => {
+      browsePaused = true;
       selectedSessionId = '';
       selectedSessionTitle = '';
       selectedSessionWorkdir = '';
       stateSignature = '';
       updateScopeLine(app.getHostContext() ?? {});
+      renderDeviceBar();
       switchTab('sessions');
       void refreshState(false, { fast: true, silent: true });
     };
@@ -2551,7 +2819,12 @@ pre.viewer {
         void reconcileDraftReferences();
       }
     };
-    document.addEventListener('visibilitychange', () => void watchPanelState(), { signal: lifetime.signal });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && panelConnected && !getBoundTaskSessionId() && autoFollow && !browsePaused) {
+        void snapToActiveConversation({ showFeedback: false, onlyIfNewer: true });
+      }
+      void watchPanelState();
+    }, { signal: lifetime.signal });
     app.onteardown = async () => {
       if (selectedPeerId) {
         void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: false }).catch(() => {});
@@ -2579,14 +2852,54 @@ pre.viewer {
     try {
       await connectPromise;
       applyTheme(app.getHostContext() ?? {});
+      let autoFocused = false;
+      if (!getBoundTaskSessionId()) {
+        if (autoFollow) {
+          try {
+            const discovered = await callTool('ui_memory_action', { action: 'discover_active', subscribe: true });
+            if (Array.isArray(discovered?.peers)) knownPeers = discovered.peers;
+            if (discovered?.best?.sessionId) {
+              selectedPeerId = String(discovered.best.peerId || '').trim();
+              selectedPeerName = String(discovered.best.peerName || (selectedPeerId ? selectedPeerId.slice(0, 8) : '')).trim();
+              selectedSessionId = String(discovered.best.sessionId || '').trim();
+              selectedSessionTitle = String(discovered.best.title || selectedSessionId).trim();
+              selectedSessionWorkdir = String(discovered.best.workdir || '').trim();
+              followedActivityAt = Number(discovered.best.at) || Date.now();
+              saveLastSelection();
+              autoFocused = true;
+            }
+          } catch {}
+        }
+        if (!autoFocused) {
+          const savedSel = readJsonStorage(LAST_SELECTION_KEY);
+          if (savedSel?.sessionId) {
+            const savedPeerId = String(savedSel.peerId || '').trim();
+            const peerOnline = !savedPeerId || knownPeers.length === 0 || knownPeers.some((p) => p.deviceId === savedPeerId);
+            if (peerOnline) {
+              selectedPeerId = savedPeerId;
+              selectedPeerName = String(savedSel.peerName || knownPeers.find((p) => p.deviceId === savedPeerId)?.deviceName || '').trim();
+              selectedSessionId = String(savedSel.sessionId || '').trim();
+              selectedSessionTitle = String(savedSel.sessionTitle || selectedSessionId).trim();
+              selectedSessionWorkdir = String(savedSel.sessionWorkdir || '').trim();
+              if (selectedPeerId) {
+                void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
+              }
+              autoFocused = true;
+            }
+          }
+        }
+      }
       if (!initializedDefaultTab) {
         initializedDefaultTab = true;
-        if (isDashboardMode()) switchTab('sessions');
+        if (isDashboardMode() && !selectedSessionId) switchTab('sessions');
+        else if (selectedSessionId) switchTab('recall');
       }
+      updateScopeLine(app.getHostContext() ?? {});
+      renderDeviceBar();
       viewedScope = getStateScope();
       panelConnected = true;
       const sid = getSessionId();
-      if (sid) {
+      if (sid && !selectedPeerId) {
         const sessionCache = readJsonStorage(`${PANEL_CACHE_KEY}:${sid}`);
         if (sessionCache) {
           state = sessionCache;
