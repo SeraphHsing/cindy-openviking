@@ -422,6 +422,68 @@ async function main() {
       } finally {
         mock.setSearchMode('ok');
       }
+
+      // Local timeout race must return within budget even when proxy/server exceeds MIN_TIMEOUT_MS,
+      // and must harvest the already-in-flight search response into the 6h cache without a duplicate request.
+      const savedFetch = globalThis.cindy.fetch;
+      let slowSearchCalls = 0;
+      try {
+        globalThis.cindy.fetch = async (req) => {
+          if (req.url.includes('/api/v1/search/search')) {
+            slowSearchCalls++;
+            await new Promise((r) => setTimeout(r, 620));
+            return {
+              ok: true,
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                status: 'ok',
+                result: {
+                  digest: '- [viking://user/default/memories/slow.md] harvested late hit',
+                  entries: [{ uri: 'viking://user/default/memories/slow.md', score: 0.81, text: 'harvested late hit' }],
+                },
+              }),
+            };
+          }
+          return savedFetch(req);
+        };
+        const prewarmSlow = new PrewarmManager();
+        await prewarmSlow.refresh(cfg);
+        const recallSlow = new RecallManager(prewarmSlow);
+        const tSlow = Date.now();
+        const slowTurn = await recallSlow.recallForContext({
+          cfg,
+          sessionId: 's-slow',
+          ovSessionId: 'cd-s-slow',
+          text: '排查慢速检索超时降级',
+          peerId: 'peer-slow',
+          budgetMs: 420,
+        });
+        const slowElapsed = Date.now() - tSlow;
+        assert.ok(slowElapsed < 550, `slow recall took ${slowElapsed}ms, expected < 550ms`);
+        assert.equal(slowTurn.action, 'context');
+        assert.equal(slowTurn.audit.fallbackUsed, 'timeout-profile');
+        assert.equal(slowSearchCalls, 1);
+
+        // Wait for the in-flight search to land into the 6h cache (no second fetch!)
+        await new Promise((r) => setTimeout(r, 320));
+        assert.equal(slowSearchCalls, 1);
+
+        const nextTurn = await recallSlow.recallForContext({
+          cfg,
+          sessionId: 's-slow',
+          ovSessionId: 'cd-s-slow',
+          text: '继续排查慢速检索',
+          peerId: 'peer-slow',
+          budgetMs: 250,
+        });
+        assert.equal(nextTurn.audit.source, 'cache-6h');
+        assert.equal(nextTurn.audit.count, 1);
+        assert.match(nextTurn.audit.triggerReason, /缓存兜底/);
+        assert.equal(slowSearchCalls, 1);
+      } finally {
+        globalThis.cindy.fetch = savedFetch;
+      }
     });
 
     await test('capture preserves the original queue across switches and requires confirmation for legacy rows', async () => {
@@ -1553,6 +1615,7 @@ async function main() {
       assert.deepEqual(Array.from(disclosure.blocks, (block) => block.id), ['openviking-disclosure']);
       const timeoutAuditRpc = rpcCalls.findLast((c) => c.method === 'ov/record-recall-audit');
       assert.equal(timeoutAuditRpc.params.audit.estimatedTokens, 0);
+      assert.equal(timeoutAuditRpc.params.audit.queryPreview, 'disclosure setting');
 
       // 3. Cindy delivers node-notification as { type: 'event', name: 'node-notification', method, params }
       const batchesBeforeSession = dbBatches.length;

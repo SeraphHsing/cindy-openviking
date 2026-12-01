@@ -1674,10 +1674,10 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
   const execute = async () => {
     before = await syncConfigToWorker();
     const remaining = expiresAt - Date.now();
-    if (!allowsAutoRecall(before) || remaining <= 120) return null;
+    if (!allowsAutoRecall(before) || remaining <= 100) return null;
     const response = await cindy.node.request({
       method,
-      params: { ...params, budgetMs: Math.max(150, remaining - 90), configRevision: before.revision },
+      params: { ...params, budgetMs: Math.max(150, remaining - 180), configRevision: before.revision },
       timeoutMs: Math.max(1000, remaining + 100),
     });
     if (!response?.ok || expiresAt <= Date.now()) return null;
@@ -1717,7 +1717,7 @@ async function handleHookEvent(msg) {
   }
 
   if (msg.name === 'will-compose-context') {
-    const hardBudgetMs = msg.deadline ? Math.max(200, msg.deadline - Date.now() - 100) : 1850;
+    const hardBudgetMs = msg.deadline ? Math.max(200, msg.deadline - Date.now() - 80) : 1870;
     const sid = String(msg.data?.sessionId || '');
     const workdir = sid ? sessionWorkdirs.get(sid) || '' : '';
     const checked = await requestAutoRecall('ov/recall-context', {
@@ -1747,16 +1747,18 @@ async function handleHookEvent(msg) {
       });
     }
     if (sid && (verdict.audit || checked?.timedOut)) {
+      const rawQuery = String(msg.data?.text || '').trim();
       const audit = verdict.audit || {
         ts: Date.now(), sessionId: sid, source: 'none', fallbackUsed: 'budget-guard',
         triggerReason: '召回未在宿主时限内返回，本轮未提交记忆上下文。',
+        queryPreview: rawQuery.slice(0, 140),
         count: 0, blockChars: 0, estimatedTokens: 0, hasProfile: false, memoryDelivered: false,
         rewrite: configCache.recall_rewrite === true ? 'auto' : 'off',
         items: [],
       };
       void cindy.node.request({
         method: 'ov/record-recall-audit',
-        params: { audit, configRevision: checked.revision },
+        params: { audit, workdir, workdirIsLocal: Boolean(workdir), configRevision: checked.revision },
         timeoutMs: 3000,
       }).catch(() => {});
     }

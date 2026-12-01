@@ -22,6 +22,42 @@ function authRejected(response) {
   return response?.status === 401 || response?.status === 403;
 }
 
+function raceLocalTimeout(promise, ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve({ timedOut: true, value: null });
+      }
+    }, Math.max(50, Math.round(Number(ms) || 50)));
+    if (typeof timer.unref === 'function') timer.unref();
+    Promise.resolve(promise)
+      .then((value) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ timedOut: false, value });
+        }
+      })
+      .catch((err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({
+            timedOut: false,
+            value: {
+              ok: false,
+              status: 0,
+              result: null,
+              error: { message: err instanceof Error ? err.message : String(err) },
+            },
+          });
+        }
+      });
+  });
+}
+
 function estimateTokens(text) {
   if (!text) return 0;
   let cjk = 0;
@@ -170,6 +206,11 @@ function buildTriggerReason({ source, fallbackUsed, cacheMatchKind, rewriteState
     return '服务端 Query Rewrite 判定本轮对话无需注入历史记忆';
   }
   if (fallbackUsed === 'budget-guard') {
+    if (source === 'cache-6h') {
+      if (cacheMatchKind === 'similar') return '剩余时间不足，命中同工作区近邻 6 小时缓存兜底';
+      if (cacheMatchKind === 'session-recent') return '剩余时间不足，复用本会话近 30 分钟有效缓存兜底';
+      return '剩余时间不足，命中 6 小时本地记忆缓存兜底';
+    }
     return '剩余时间不足，跳过远端检索' + (hasProfile ? '，仅注入预热画像' : '');
   }
   if (fallbackUsed === 'short-query') {
@@ -277,9 +318,9 @@ class PrewarmManager {
         const prefsUri = `viking://user/${space}/memories/preferences`;
 
         const [profileRes, prefsRes, skillsRes] = await Promise.all([
-          readContent(cfg, profileUri, 3000).catch(() => ({ ok: false })),
-          listFs(cfg, prefsUri, 3000).catch(() => ({ ok: false })),
-          listSkills(cfg, 3000).catch(() => ({ ok: false })),
+          readContent(cfg, profileUri, 5000).catch(() => ({ ok: false })),
+          listFs(cfg, prefsUri, 5000).catch(() => ({ ok: false })),
+          listSkills(cfg, 5000).catch(() => ({ ok: false })),
         ]);
         if (this.inflight.get(key) !== job) return null;
         if ([profileRes, prefsRes, skillsRes].some(authRejected)) {
@@ -486,11 +527,11 @@ class RecallManager {
     return null;
   }
 
-  warmSearchCacheInBackground(cfg, searchBody, peerId, cacheKey, meta) {
+  captureInFlightSearchForCache(cfg, searchPromise, cacheKey, meta = {}, query = '') {
     if (!cacheKey || this.bgWarmInFlight.has(cacheKey)) return;
     if (cfg?.isCurrent && !cfg.isCurrent()) return;
     this.bgWarmInFlight.add(cacheKey);
-    void searchContext(cfg, searchBody, peerId, 6000)
+    void Promise.resolve(searchPromise)
       .then((res) => {
         if (cfg?.isCurrent && !cfg.isCurrent()) return;
         if (this.invalidateOnAuthError(cfg, res)) return;
@@ -501,13 +542,22 @@ class RecallManager {
         const rendered = String(r.digest || '').trim() || String(r.rendered || '').trim();
         const list = Array.isArray(r.entries) ? r.entries : [];
         if (rendered || list.length > 0) {
-          this.putCache(cacheKey, list, rendered, meta);
+          this.putCache(cacheKey, list, rendered, {
+            ...meta,
+            keywords: extractRecallKeywords(query, r.stats && typeof r.stats === 'object' ? r.stats : null),
+          });
         }
       })
       .catch(() => {})
       .finally(() => {
         this.bgWarmInFlight.delete(cacheKey);
       });
+  }
+
+  warmSearchCacheInBackground(cfg, searchBody, peerId, cacheKey, meta = {}, query = '') {
+    if (!cacheKey || this.bgWarmInFlight.has(cacheKey)) return;
+    if (cfg?.isCurrent && !cfg.isCurrent()) return;
+    this.captureInFlightSearchForCache(cfg, searchContext(cfg, searchBody, peerId, 6000), cacheKey, meta, query);
   }
 
   buildSearchCacheKey(cfg, ovSessionId, peerId, query) {
@@ -593,9 +643,13 @@ class RecallManager {
         ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
       };
 
-      const primaryBudget = Math.max(350, reqTimeout - 40);
-      const res = await searchContext(cfg, searchBody, peerId, primaryBudget);
-      if (this.invalidateOnAuthError(cfg, res)) return { action: 'allow', blocks: [], audit: null };
+      const primaryBudget = Math.max(300, reqTimeout - 40);
+      const searchPromise = searchContext(cfg, searchBody, peerId, Math.max(6000, primaryBudget + 2000));
+      const raced = await raceLocalTimeout(searchPromise, primaryBudget);
+      const res = raced.timedOut
+        ? { ok: false, status: 0, result: null, error: { message: `请求超时(${primaryBudget}ms)` } }
+        : (raced.value || { ok: false, status: 0, result: null, error: { message: 'Empty response' } });
+      if (!raced.timedOut && this.invalidateOnAuthError(cfg, res)) return { action: 'allow', blocks: [], audit: null };
       if (res.ok && res.result) {
         source = 'search';
         const r = res.result;
@@ -610,18 +664,23 @@ class RecallManager {
         }
       } else {
         errorMsg = res.error?.message || `HTTP ${res.status || 0}`;
-        const timedOut = /timeout|超时|abort/i.test(errorMsg);
+        const timedOut = raced.timedOut || /timeout|超时|abort/i.test(errorMsg);
         const elapsed = Date.now() - startedAt;
         const leftMs = reqTimeout - elapsed;
         if (!timedOut && leftMs >= 420 && (!res.status || res.status === 404 || res.status === 405 || res.status === 422 || res.status >= 500)) {
-          const recRes = await recallContext(
-            cfg,
-            { query: query.slice(0, 2000), max_chars: recallCharCap, min_score: 0.35, render: true },
-            peerId,
-            Math.max(350, leftMs),
+          const recBudget = Math.max(300, leftMs - 20);
+          const recRaced = await raceLocalTimeout(
+            recallContext(
+              cfg,
+              { query: query.slice(0, 2000), max_chars: recallCharCap, min_score: 0.35, render: true },
+              peerId,
+              recBudget,
+            ),
+            recBudget,
           );
-          if (this.invalidateOnAuthError(cfg, recRes)) return { action: 'allow', blocks: [], audit: null };
-          if (recRes.ok && recRes.result) {
+          const recRes = recRaced.timedOut ? null : recRaced.value;
+          if (recRes && this.invalidateOnAuthError(cfg, recRes)) return { action: 'allow', blocks: [], audit: null };
+          if (recRes && recRes.ok && recRes.result) {
             source = 'recall';
             fallbackUsed = 'recall';
             renderedText = String(recRes.result.rendered || '').trim();
@@ -632,14 +691,19 @@ class RecallManager {
         if (source === 'none' && !timedOut) {
           const finalLeft = reqTimeout - (Date.now() - startedAt);
           if (finalLeft >= 400) {
-            const findRes = await findMemories(
-              cfg,
-              { query: query.slice(0, 2000), target_uri: 'viking://~/memories', limit: cfg.recallLimit || 8, read_content: true },
-              peerId,
-              Math.max(350, finalLeft),
+            const findBudget = Math.max(300, finalLeft - 20);
+            const findRaced = await raceLocalTimeout(
+              findMemories(
+                cfg,
+                { query: query.slice(0, 2000), target_uri: 'viking://~/memories', limit: cfg.recallLimit || 8, read_content: true },
+                peerId,
+                findBudget,
+              ),
+              findBudget,
             );
-            if (this.invalidateOnAuthError(cfg, findRes)) return { action: 'allow', blocks: [], audit: null };
-            if (findRes.ok && findRes.result) {
+            const findRes = findRaced.timedOut ? null : findRaced.value;
+            if (findRes && this.invalidateOnAuthError(cfg, findRes)) return { action: 'allow', blocks: [], audit: null };
+            if (findRes && findRes.ok && findRes.result) {
               source = 'find';
               fallbackUsed = 'find';
               const list = findRes.result.memories || findRes.result.entries || findRes.result.items || [];
@@ -659,8 +723,10 @@ class RecallManager {
           } else if (timedOut && prewarmEntry?.blockText) {
             fallbackUsed = 'timeout-profile';
           }
-          if (timedOut) {
-            this.warmSearchCacheInBackground(cfg, searchBody, peerId, cacheKey, cacheMeta);
+          if (raced.timedOut) {
+            this.captureInFlightSearchForCache(cfg, searchPromise, cacheKey, cacheMeta, query);
+          } else if (timedOut) {
+            this.warmSearchCacheInBackground(cfg, searchBody, peerId, cacheKey, cacheMeta, query);
           }
         }
       }
@@ -845,6 +911,7 @@ module.exports = {
   isBypassed,
   sanitizeWrapperTags,
   elideProfileText,
+  extractRecallKeywords,
   PrewarmManager,
   RecallManager,
   mentionsUri,

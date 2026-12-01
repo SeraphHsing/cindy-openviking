@@ -18,7 +18,7 @@ const {
   getSessionContext,
 } = require('./lib/mcp-proxy.cjs');
 const { resolveWorkspacePeer } = require('./lib/workspace.cjs');
-const { PrewarmManager, RecallManager, mentionsUri } = require('./lib/recall.cjs');
+const { PrewarmManager, RecallManager, mentionsUri, extractRecallKeywords } = require('./lib/recall.cjs');
 const { CaptureManager, extractTextFromCindyContent } = require('./lib/capture.cjs');
 const { buildDoctorReport } = require('./lib/doctor.cjs');
 
@@ -1573,6 +1573,7 @@ async function handleRequest(request) {
 
   if (method === 'ov/recall-context') {
     return await runWithWorking(async () => {
+      const enteredAt = Date.now();
       const cfg = currentConfig;
       const sessionId = String(params.sessionId || '').trim();
       turnToolUsage.delete(sessionId);
@@ -1587,6 +1588,8 @@ async function handleRequest(request) {
       const st = captureManager.getSessionState(cfg, sessionId);
       const workdir = String(params.workdir || st?.workdir || '').trim();
       const peer = resolveWorkspacePeer(workdir, Boolean(params.workdir) && params.workdirIsLocal === true);
+      const rawBudgetMs = Number(params.budgetMs) || 1500;
+      const effectiveBudgetMs = Math.max(100, rawBudgetMs - Math.max(0, Date.now() - enteredAt));
       const result = await recallManager.recallForContext({
         cfg,
         sessionId,
@@ -1595,7 +1598,7 @@ async function handleRequest(request) {
         peerId: peer.peerId,
         engine: st?.engine || '',
         workdir,
-        budgetMs: params.budgetMs || 1500,
+        budgetMs: effectiveBudgetMs,
         recordAudit: false,
       });
       if (cfg !== currentConfig) return { action: 'allow', blocks: [] };
@@ -1628,7 +1631,17 @@ async function handleRequest(request) {
 
   if (method === 'ov/record-recall-audit') {
     if (params.audit?.sessionId && Array.isArray(params.audit.items)) {
-      saveRecallAudit({ ...params.audit, scope: params.audit.scope || connectionScope(currentConfig) });
+      const nextAudit = { ...params.audit, scope: params.audit.scope || connectionScope(currentConfig) };
+      if (!nextAudit.peerId) {
+        const st = captureManager.getSessionState(currentConfig, nextAudit.sessionId);
+        const workdir = String(params.workdir || st?.workdir || '').trim();
+        const resolved = st?.peerId || resolveWorkspacePeer(workdir, Boolean(params.workdir) && params.workdirIsLocal === true).peerId;
+        if (resolved) nextAudit.peerId = resolved;
+      }
+      if ((!Array.isArray(nextAudit.keywords) || nextAudit.keywords.length === 0) && nextAudit.queryPreview) {
+        nextAudit.keywords = extractRecallKeywords(nextAudit.queryPreview);
+      }
+      saveRecallAudit(nextAudit);
     }
     return { ok: true };
   }
