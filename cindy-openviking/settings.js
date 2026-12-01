@@ -3,7 +3,7 @@
 (function () {
   const DEFAULT_ENDPOINT = 'https://api.vikingdb.cn-beijing.volces.com/openviking';
   const CLOUD_HOST = new URL(DEFAULT_ENDPOINT).hostname;
-  const CHANNEL_NAME = 'cindy-openviking';
+  const CHANNEL_NAME = 'openviking-memory';
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
   const pendingProbes = new Map();
   const pendingPageCreates = new Map();

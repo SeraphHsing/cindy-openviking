@@ -1,6 +1,6 @@
 'use strict';
 
-const CHANNEL_NAME = 'cindy-openviking';
+const CHANNEL_NAME = 'openviking-memory';
 const DB_PATH = 'openviking.sqlite';
 const DEFAULT_ENDPOINT = 'https://api.vikingdb.cn-beijing.volces.com/openviking';
 const CREDENTIAL_PENDING_TTL_MS = 120000;
@@ -1757,11 +1757,12 @@ function isOpenVikingTool(toolName, input) {
   if (/(?:^|[:_./-])(?:ov_search|ov_remember|ov_read|list_tools|call_tool|ui_get_state|ui_memory_action)$/i.test(name)) {
     return true;
   }
-  if (/(?:^|[:_./-])cindy[-_]openviking(?:$|[:_./-])/i.test(name)) {
+  if (/(?:^|[:_./-])(?:cindy[-_]openviking|openviking[-_]memory)(?:$|[:_./-])/i.test(name)) {
     return true;
   }
   if (/(?:^|[:_./-])(?:ghost_call|ghost_manual|ghost_info)$/i.test(name)) {
-    return String(input?.ghost_id || '').trim() === 'cindy-openviking';
+    const gid = String(input?.ghost_id || '').trim();
+    return gid === 'openviking-memory' || gid === 'cindy-openviking';
   }
   return false;
 }

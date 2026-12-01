@@ -1,6 +1,6 @@
 {
   "name": "OpenViking 记忆",
-  "description": "在启用 OpenViking 的任务中自动召回记忆，支持对话采集、存储库、技能和健康检查。",
+  "description": "为 Cindy 接入 OpenViking 长期记忆：每轮发消息前按问题自动召回相关记忆、用户画像与技能并注入上下文，超时智能回退；自动采集对话，达到阈值后提交服务端提炼偏好、决策与经验；提供 ov_search / ov_remember / ov_read 等工具读写 viking:// 虚拟文件、技能与规则；记忆工作台可浏览编辑存储库、导入网页/Git/文本；支持云端、本地与自建 HTTPS 实例，一键导入 ovcli.conf，密钥仅存 Vault；多设备状态灯与回复尾注实时展示召回与采集情况。",
   "whenToUse": "需要跨会话回忆用户偏好与历史决策、检索 OpenViking 长期记忆或虚拟文件 (viking://)、查找或保存技能经验与规范规则，或将当前对话经验写入长期记忆时使用。",
   "tools": {
     "ov_search": {

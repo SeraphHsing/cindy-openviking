@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [English](./README.en.md)
 
-**OpenViking Memory (`cindy-openviking`)** is the OpenViking integration plugin for [Cindy](https://github.com/makecindy/cindy). It provides automatic pre-turn memory recall, continuous conversation capture and commit, `viking://` virtual filesystem and skill/rule tools, multi-device status monitoring, and an interactive memory workbench.
+**OpenViking Memory (`openviking-memory`)** is the OpenViking integration plugin for [Cindy](https://github.com/makecindy/cindy). It provides automatic pre-turn memory recall, continuous conversation capture and commit, `viking://` virtual filesystem and skill/rule tools, multi-device status monitoring, and an interactive memory workbench.
 
 ---
 
@@ -34,12 +34,12 @@ Before using this plugin, you need an accessible OpenViking server. Three connec
 ### Option 1: Install from Cindy Marketplace (Recommended)
 
 1. Open Cindy → **Plugin Marketplace**.
-2. Search for **OpenViking Memory** (`cindy-openviking`) and click **Install**.
+2. Search for **OpenViking Memory** (`openviking-memory`) and click **Install**.
 3. Open the plugin settings page to configure your server endpoint and credentials.
 
 ### Option 2: Manual `.cindy` Package Import
 
-1. Download the `.cindy` package from Releases or use `cindy-openviking/cindy-openviking-1.0.0.cindy`.
+1. Download the `.cindy` package from Releases or use `cindy-openviking/openviking-memory-1.0.0.cindy`.
 2. In Cindy's plugin manager, choose **Install from local file** and select the `.cindy` archive.
 
 ### Option 3: Clone from Source (Development & Testing)

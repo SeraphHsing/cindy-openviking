@@ -1,4 +1,4 @@
-# OpenViking 跨引擎通用使用手册（Cindy `cindy-openviking`）
+# OpenViking 跨引擎通用使用手册（Cindy `openviking-memory`）
 
 本文档供所有 Cindy 会话引擎（**Antigravity ACP**、**Pi**、**Codex**、**Claude Code**）通过 `ghost_manual` 免冷启动随时读取，尤其弥补 Antigravity ACP 不支持静态 `systemPrompt` 注入的约束。
 
@@ -29,7 +29,7 @@
 
 需要高级操作时，先查当前服务端和插件共同支持的工具：
 
-1. 先查类目：`ghost_call({ ghost_id: "cindy-openviking", tool: "list_tools", args: {} })`
+1. 先查类目：`ghost_call({ ghost_id: "openviking-memory", tool: "list_tools", args: {} })`
 2. 再查类目明细与 `RULES`：
    - `search`：`search`、`find`、`grep`、`glob`、`ov_context`
    - `memory`：`remember`、`forget`、`read`、`write`、`edit`、`ov_commit`
@@ -37,7 +37,7 @@
    - `skills`：`add_skill`
    - `privacy`：`privacy_resolve`、`privacy_tree`、`privacy_upsert`
    - `system`：`health`、`list_groups`、`list_users`、`ov_doctor`
-3. 再调用具体工具：`ghost_call({ ghost_id: "cindy-openviking", tool: "call_tool", args: { name: "<tool>", args: { ... } } })`
+3. 再调用具体工具：`ghost_call({ ghost_id: "openviking-memory", tool: "call_tool", args: { name: "<tool>", args: { ... } } })`
 
 ## 4. 重点工具特殊工作流
 

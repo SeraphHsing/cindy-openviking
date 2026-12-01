@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [English](./README.en.md)
 
-**OpenViking 记忆（`cindy-openviking`）** 是面向 [Cindy](https://github.com/makecindy/cindy) 的 OpenViking 官方协议集成插件：在启用该插件的任务中自动召回长期记忆、持续采集与归档对话、提供 `viking://` 虚拟文件系统与技能/规则检索工具，并支持多设备实时状态监控与存储库管理。
+**OpenViking 记忆（`openviking-memory`）** 是面向 [Cindy](https://github.com/makecindy/cindy) 的 OpenViking 官方协议集成插件：在启用该插件的任务中自动召回长期记忆、持续采集与归档对话、提供 `viking://` 虚拟文件系统与技能/规则检索工具，并支持多设备实时状态监控与存储库管理。
 
 ---
 
@@ -34,12 +34,12 @@
 ### 方式 1：通过 Cindy 公开市场安装（推荐）
 
 1. 打开 Cindy → **插件市场**。
-2. 搜索 **OpenViking 记忆**（`cindy-openviking`）并点击安装。
+2. 搜索 **OpenViking 记忆**（`openviking-memory`）并点击安装。
 3. 安装后在插件详情页完成服务端地址与凭证配置。
 
 ### 方式 2：导入 `.cindy` 插件包手动安装
 
-1. 从本仓库 Release 或 `cindy-openviking/cindy-openviking-1.0.0.cindy` 获取 `.cindy` 安装包。
+1. 从本仓库 Release 或 `cindy-openviking/openviking-memory-1.0.0.cindy` 获取 `.cindy` 安装包。
 2. 在 Cindy 插件管理页选择「从本地文件安装插件」，选中该 `.cindy` 文件即可完成安装。
 
 ### 方式 3：源码克隆（开发与测试）

@@ -1,9 +1,14 @@
 {
   "schemaVersion": 3,
   "minCindyVersion": "0.1.149",
-  "id": "cindy-openviking",
+  "id": "openviking-memory",
   "name": "OpenViking 记忆",
-  "description": "在启用 OpenViking 的任务中自动召回记忆，支持对话采集、存储库、技能和健康检查。",
+  "icon": "assets/icon.png",
+  "readme": {
+    "en": "README.md",
+    "zh-CN": "README.zh-CN.md"
+  },
+  "description": "为 Cindy 接入 OpenViking 长期记忆：每轮发消息前按问题自动召回相关记忆、用户画像与技能并注入上下文，超时智能回退；自动采集对话，达到阈值后提交服务端提炼偏好、决策与经验；提供 ov_search / ov_remember / ov_read 等工具读写 viking:// 虚拟文件、技能与规则；记忆工作台可浏览编辑存储库、导入网页/Git/文本；支持云端、本地与自建 HTTPS 实例，一键导入 ovcli.conf，密钥仅存 Vault；多设备状态灯与回复尾注实时展示召回与采集情况。",
   "whenToUse": "需要跨会话回忆用户偏好与历史决策、检索 OpenViking 长期记忆或虚拟文件 (viking://)、查找或保存技能经验与规范规则，或将当前对话经验写入长期记忆时使用。",
   "locales": {
     "en": "locales/en.json",
@@ -292,7 +297,7 @@
     "ui": {
       "resources": [
         {
-          "uri": "ui://cindy-openviking/panel",
+          "uri": "ui://openviking-memory/panel",
           "file": "ui/panel.html",
           "prefersBorder": true,
           "csp": {
@@ -301,7 +306,7 @@
           }
         },
         {
-          "uri": "ui://cindy-openviking/popover",
+          "uri": "ui://openviking-memory/popover",
           "file": "ui/popover.html",
           "initialHeight": 180,
           "prefersBorder": true,
@@ -311,7 +316,7 @@
           }
         },
         {
-          "uri": "ui://cindy-openviking/sidebar-status",
+          "uri": "ui://openviking-memory/sidebar-status",
           "file": "ui/sidebar-status.html",
           "initialHeight": 132,
           "prefersBorder": false,
@@ -324,11 +329,11 @@
       ],
       "tools": {
         "ui_get_state": {
-          "resourceUri": "ui://cindy-openviking/panel",
+          "resourceUri": "ui://openviking-memory/panel",
           "visibility": ["app"]
         },
         "ui_memory_action": {
-          "resourceUri": "ui://cindy-openviking/panel",
+          "resourceUri": "ui://openviking-memory/panel",
           "visibility": ["app"]
         }
       }
@@ -338,31 +343,31 @@
         {
           "id": "ov-panel",
           "title": "OpenViking 记忆",
-          "resourceUri": "ui://cindy-openviking/panel",
+          "resourceUri": "ui://openviking-memory/panel",
           "scope": "task"
         },
         {
           "id": "ov-global",
           "title": "OpenViking 全局记忆",
-          "resourceUri": "ui://cindy-openviking/panel",
+          "resourceUri": "ui://openviking-memory/panel",
           "scope": "global"
         },
         {
           "id": "ov-status-page",
           "title": "OpenViking 状态台",
-          "resourceUri": "ui://cindy-openviking/panel",
+          "resourceUri": "ui://openviking-memory/panel",
           "scope": "task"
         },
         {
           "id": "ov-popover",
           "title": "OpenViking 状态",
-          "resourceUri": "ui://cindy-openviking/popover",
+          "resourceUri": "ui://openviking-memory/popover",
           "scope": "task"
         },
         {
           "id": "ov-sidebar-status",
           "title": "OpenViking 多设备状态",
-          "resourceUri": "ui://cindy-openviking/sidebar-status",
+          "resourceUri": "ui://openviking-memory/sidebar-status",
           "scope": "global"
         }
       ],

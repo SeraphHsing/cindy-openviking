@@ -1,0 +1,158 @@
+# OpenViking 记忆
+
+**OpenViking 记忆（`openviking-memory`）** 是面向 [Cindy](https://github.com/makecindy/cindy) 的 OpenViking 官方协议集成插件：在启用该插件的任务中自动召回长期记忆、持续采集与归档对话、提供 `viking://` 虚拟文件系统与技能/规则检索工具，并支持多设备实时状态监控与存储库管理。
+
+> 源码与问题反馈：[SeraphHsing/cindy-openviking](https://github.com/SeraphHsing/cindy-openviking)
+
+---
+
+## 一、什么是 OpenViking？
+
+[OpenViking](https://github.com/volcengine/OpenViking) 是一套面向 AI Agent 的持久化上下文数据库与记忆系统，核心特点包括：
+
+- **统一 `viking://` 虚拟文件系统**：将长期记忆（`viking://~/memories/`）、参考资料与知识库（`viking://resources/`、`viking://~/resources/`）、可复用技能（`viking://~/skills/`、`viking://agent/skills/`）以及规范规则统一组织在同一命名空间下。
+- **跨会话与跨引擎共享**：不绑定单一对话或单一客户端，多个 AI 客户端与多台设备可读写同一份长期记忆与知识库。
+- **分层摘要与语义检索**：支持按语义、目录、正则与通配符检索，并可按需读取摘要、概览或完整正文，减少无效上下文占用。
+- **自动记忆提炼与隐私占位**：可将对话归档提交给服务端提炼用户偏好、项目决策与操作经验，同时通过 `{{ov_privacy:...}}` 占位符隔离敏感凭证。
+
+### OpenViking 服务端获取与接入方式
+
+使用本插件前，你需要一个可用的 OpenViking 服务端，支持以下三种接入形态：
+
+1. **云端托管服务（默认）**：使用火山引擎托管的 OpenViking 服务（默认地址 `https://api.vikingdb.cn-beijing.volces.com/openviking`），获取 API Key 后即可在插件设置页填入或导入 `~/.openviking/ovcli.conf`。
+2. **本地部署实例**：在本机运行 OpenViking 服务端（默认监听 `http://127.0.0.1:1933` 或 `http://localhost:1933`），本地实例通常可免凭证直连。
+3. **自建 HTTPS 私有实例**：通过反向代理对外暴露自托管 OpenViking 域名（例如 `https://ov.example.com`），在插件设置页的「自定义 HTTPS OpenViking 实例」中配置域名与 API Key。
+
+> OpenViking 服务端安装、启动与 `ovcli.conf` 生成方式请参考官方文档与仓库：[volcengine/OpenViking](https://github.com/volcengine/OpenViking)。
+
+---
+
+## 二、安装
+
+> **环境要求**：Cindy `>= 0.1.149`。
+
+- **公开市场**：Cindy → 插件市场 → 搜索 **OpenViking 记忆**（`openviking-memory`）→ 安装。
+- **本地安装包**：在插件管理页选择「从本地文件安装插件」，导入 `openviking-memory-<版本>.cindy`。
+- 若曾安装旧版 `cindy-openviking`，请先卸载，避免 `/openviking` 命令冲突。
+
+首次安装时 Cindy 会列出插件申请的全部权限（网络域名、Vault 凭证、常驻进程、订阅钩子等）供你确认。
+
+---
+
+## 三、快速上手
+
+1. **配置连接**：打开插件设置页：
+   - 若本机已有 `~/.openviking/ovcli.conf`，点击 **选择并导入 ovcli.conf**，插件会在本地内存解析并将密钥直接存入 Cindy 安全保险库（Vault）。
+   - 或手动填写云端 `ov_api_key`、自定义 HTTPS 实例连接，或将服务地址改为本地 `http://127.0.0.1:1933`。
+2. **测试连通**：点击设置页底部的 **测试连通 (`/health`)** 确认服务端健康。
+3. **在任务中启用**：在 Cindy 任务中勾选启用 **OpenViking 记忆** 插件（插件开启了 `showTaskPreferences`，支持按任务开关）。
+4. **开始对话**：发送消息时插件会自动完成召回，对话结束后自动采集并在达到阈值时提交归档。
+
+---
+
+## 四、插件作用与用法
+
+### 4.1 后台自动能力（Agent 侧）
+
+- **发前自动召回（Auto-Recall）**：在每轮对话组装上下文前，基于当前问题与工作区上下文检索相关记忆、用户画像与可用技能清单，以 `<openviking-context>` 形式注入，供模型优先参考。
+- **超时/失败智能回退**：受限于发前钩子的时间预算，若远端搜索超时或失败，插件默认保留已预热的记忆索引清单，并提示模型按需调用 `ov_search` / `ov_read`（也可切换为 6 小时本地缓存或纯 MCP 按需模式）。
+- **对话自动采集与提交（Auto-Capture & Commit）**：持续记录启用插件的会话消息，在累计 Token 达到阈值（默认 `20000`）或启动时发现空闲超时会话（默认 `30` 分钟）时自动提交给 OpenViking 服务端提炼长期记忆。
+- **回复尾注（Footer）**：在助手回复末尾展示本轮 OpenViking 召回/采集状态，支持多端同步尾注（本机、远端桌面、手机端一致可见）或仅本机原生脚注。
+- **跨引擎一致体验**：内置跨引擎使用手册（`manual/openviking-guide`）与 4 个捆绑 Skill（`openviking-memory`、`openviking-skills`、`ov-experience-memory`、`openviking-rule-search`），兼容 Pi、Codex、Claude Code、Antigravity ACP 等引擎。
+
+### 4.2 用户交互入口（UI 与命令）
+
+| 入口 | 位置 | 作用与用法 |
+| --- | --- | --- |
+| **左侧导航「OpenViking」** | 左侧主导航栏 | 打开全局记忆面板，图标上实时显示本机与在线远端节点的综合状态灯（🟢 / 🟡 / 🔴 / ⏳）。 |
+| **多设备状态区** | 左侧栏可折叠区块 | 展开查看本机与在线远端设备的各自连接与运行状态。 |
+| **窗口顶栏快捷图标** | 主窗 / 分离侧栏右上角 | 悬停查看实时状态，点击直达全局记忆面板。 |
+| **底部状态栏按钮（`OV ⚪`）** | 底部状态栏 | 点击弹出轻量状态浮层（Popover），快速查看当前任务召回审计、队列与健康状态。 |
+| **记忆工作台面板** | 任务面板 / 全局面板 / 设置页入口 | 浏览与搜索 `viking://` 存储库、预览/编辑文件、导入网页/Git 仓库/192 KiB 内 UTF-8 文本、安装 `SKILL.md`、管理标签、重建索引、手动提交会话、管理待提交队列及单会话旁路开关。 |
+| **斜杠命令 `/openviking`** | 聊天输入框 | 在对话中通过插件命令快速调用或查看 OpenViking 能力；也可通过命令面板执行「打开 OpenViking 记忆面板」或「打开 OpenViking 全局记忆」。 |
+| **手机 / 跨端状态台** | 设置页（跨端场景显示） | 创建一个跨端可见的状态台页面，方便在手机或远端设备上查看与操作状态。 |
+
+### 4.3 提供给 Agent 的工具清单
+
+#### 启动直出高频工具（3 个）
+
+| 工具名 | 参数 | 用途 |
+| --- | --- | --- |
+| `ov_search` | `query`（必填）, `mode`（`context` / `memory` / `skill` / `rule` / `experience`）, `target_uri`, `limit`（1–25） | 语义检索长期记忆、项目资料、技能、规则与操作经验。 |
+| `ov_remember` | `content`（必填）, `uri`（可选） | 不传 `uri` 时提炼长期记忆；传入 `uri` 时写入指定 `viking://` 路径。 |
+| `ov_read` | `uri`（必填）, `mode`（`read` / `list` / `tree`）, `offset`, `limit`（1–500） | 读取 `viking://` 虚拟文件正文、列举目录或查看目录树。**不可使用本地 Read/Grep/Glob 读取 `viking://` 路径。** |
+
+#### 全量工具两段式入口（`list_tools` + `call_tool`）
+
+需要高级操作时，Agent 可先调用 `list_tools` 查看类目与参数规范，再通过 `call_tool({ name, args })` 调用完整能力：
+
+- `search`：`search`、`find`、`grep`、`glob`、`ov_context`
+- `memory`：`remember`、`forget`、`read`、`write`、`edit`、`ov_commit`
+- `filesystem`：`list`、`tree`、`add_resource`、`download`、`get_acl`、`set_acl`
+- `skills`：`add_skill`
+- `privacy`：`privacy_resolve`、`privacy_tree`、`privacy_upsert`
+- `system`：`health`、`list_groups`、`list_users`、`ov_doctor`
+
+---
+
+## 五、设置项完整说明
+
+本插件的设置分为 **凭证与连接配置（插件专属设置页）** 与 **行为与性能参数（Cindy 插件设置项）** 两部分。
+
+### 5.1 凭证、连接与身份配置（插件设置页）
+
+| 配置项 / 区域 | 存储位置 | 含义与用法 |
+| --- | --- | --- |
+| **一键导入 `ovcli.conf`** | 仅内存解析，密钥入 Vault | 选择本机 `~/.openviking/ovcli.conf`（支持 `.conf` / `.json`）自动解析服务端地址与 API Key。密钥直接写入 Cindy Vault（`/secrets` 或 `/connections`），永不进入 `/kv`、广播频道或日志。 |
+| **云端默认凭证（`ov_api_key`）** | Cindy Vault (`/secrets`) | 用于默认云端域名 `api.vikingdb.cn-beijing.volces.com` 的鉴权，仅通过 HTTPS 以 `Authorization: Bearer <token>` 注入；保存后仅显示末 4 位指纹，不可回显。 |
+| **自定义 HTTPS 实例（`ov_custom`）** | Cindy Vault (`/connections`) | 最多配置 4 组自建 HTTPS 域名（裸域小写，如 `ov.example.com`）、备注名与对应 API Key；首次添加新域名时会触发 Cindy 受信确认。 |
+| **OpenViking 服务端地址（`endpoint`）** | `/kv`（默认 `https://api.vikingdb.cn-beijing.volces.com/openviking`） | 填写接口基础 URL：云端默认地址、带路径前缀的自建域名（如 `https://ov.example.com/openviking`）或本地地址 `http://127.0.0.1:1933`。 |
+| **Account ID / User ID** | `/kv`（默认留空） | 可选。留空时由服务端根据 API Key 自动解析；多租户或本地调试需要显式指定身份时填写。 |
+| **携带身份头（`X-OpenViking-Account` / `User`）** | `/kv`（默认关闭） | 勾选后请求会附带上述 Account/User 身份头；普通单账号/服务端自动鉴权场景保持关闭即可。 |
+
+### 5.2 核心开关
+
+| 设置项 (`id`) | 类型 | 默认值 | 含义与适用场景 |
+| --- | --- | --- | --- |
+| **启用 OpenViking 记忆插件** (`enabled`) | `boolean` | `true` | 插件全局总开关。关闭后停止所有自动召回与采集，无需卸载插件。 |
+| **为已选中插件的任务启用自动召回** (`recall_enabled`) | `boolean` | `true` | 控制是否在发前自动检索并注入 `<openviking-context>`。关闭后仍可手动通过 `ov_search`/`ov_read` 查询。 |
+| **自动采集与提交对话** (`capture_enabled`) | `boolean` | `true` | 控制是否自动记录对话并在满足条件时提交给服务端提炼记忆。隐私敏感或临时测试环境可关闭。 |
+
+### 5.3 自动召回与性能预算
+
+| 设置项 (`id`) | 类型 / 范围 | 默认值 | 含义与适用场景 |
+| --- | --- | --- | --- |
+| **单轮最大召回条目数** (`recall_limit`) | `number` (`1`–`25`) | `8` | 每轮自动召回最多返回的记忆/资料条数。调高可增加召回覆盖面，调低可减少上下文 token 消耗。 |
+| **召回阶段网络预算 (ms)** (`recall_timeout_ms`) | `number` (`500`–`1900`) | `1550` | 发前钩子等待远端搜索的最大毫秒数。网络延迟较高时可适当调大（不超过 `1900ms`），避免卡住消息发送。 |
+| **单轮召回正文上限字符** (`recall_max_content_chars`) | `number` (`1000`–`28000`) | `12000` | 单轮注入 `<openviking-context>` 的最大字符数，防止超长记忆挤占对话上下文窗口。 |
+| **自动召回回退策略** (`recall_fallback_mode`) | `mcp` / `cache` / `mcp-only` | `mcp` | • **`mcp`（推荐）**：超时或失败时保留预热索引清单，提示模型按需调用 `ov_search` / `ov_read`，不注入陈旧缓存。 • **`cache`**：超时或离线时回退使用 6 小时本地缓存兜底，适合弱网环境。 • **`mcp-only`**：跳过发前远端搜索，零网络等待，仅注入预热清单并由模型按需调 MCP。 |
+| **启用服务端 Query Rewrite** (`recall_rewrite`) | `boolean` | `false` | 是否开启服务端查询改写。开启可能显著增加耗时并接近 2 秒截断预算，**建议保持关闭**。 |
+
+### 5.4 对话采集、提交与旁路过滤
+
+| 设置项 (`id`) | 类型 / 范围 | 默认值 | 含义与适用场景 |
+| --- | --- | --- | --- |
+| **对话自动 Commit Token 阈值** (`commit_token_threshold`) | `number` (`2000`–`100000`) | `20000` | 单个会话累计未提交内容达到该 Token 估算值时自动触发一次提交归档。希望更频繁沉淀记忆可调低，减少请求频率可调高。 |
+| **启动时补交空闲会话阈值（分钟）** (`idle_commit_minutes`) | `number` (`5`–`240`) | `30` | 插件启动时检查上次未提交的会话，若空闲超过该分钟数则自动补交，避免短对话长期滞留本地队列。 |
+| **紧急旁路引擎列表** (`bypass_engines`) | `string`（逗号分隔） | `""` | 填写需要临时跳过本插件自动召回与采集的引擎标识（如某引擎出现兼容性问题时用于紧急降级）。 |
+| **忽略采集与召回的会话匹配模式** (`bypass_session_patterns`) | `string`（逗号分隔） | `""` | 匹配到的会话将自动跳过召回与采集，适合排除临时测试会话、敏感会话或自动化批处理任务。 |
+
+### 5.5 回复尾注与全局状态展示
+
+| 设置项 (`id`) | 类型 / 选项 | 默认值 | 含义与适用场景 |
+| --- | --- | --- | --- |
+| **回复末尾 OpenViking 脚注方式** (`footer_mode`) | `inline` / `native` / `off` | `inline` | • **`inline`（多端同步尾注，推荐）**：由插件按真实统计直接追加轻量尾注到回复末尾（正文超 16,000 字自动跳过不截断），本机、远端电脑与手机同步可见，并自动隐藏重复的本机原生脚注。 • **`native`（仅本机原生脚注）**：不改写回复正文，仅在本机任务界面展示宿主原生脚注。 • **`off`**：不显示任何尾注。 |
+| **正文披露提示词** (`prompt_disclosure`) | `boolean` | `false` | 通过提示词请助手在正文末尾口头说明 OpenViking 使用情况。当 `footer_mode` 为 `inline` 时会自动抑制，防止重复。 |
+| **左侧导航显示实时状态灯** (`show_nav_status`) | `boolean` | `true` | 在左侧导航栏「OpenViking」入口上实时显示本机与在线远端节点的综合状态灯。 |
+| **左侧栏显示可折叠多设备状态区** (`show_sidebar_status`) | `boolean` | `true` | 在左侧栏显示可折叠的迷你多设备状态区，方便跨机办公时一眼查看各设备状态。 |
+| **窗口顶栏显示快捷图标** (`show_titlebar_button`) | `boolean` | `true` | 在主窗与分离侧栏顶部标题栏显示常驻快捷按钮（悬停看状态，点击打开全局面板）。 |
+
+---
+
+## 六、隐私与数据安全
+
+- **凭证只进 Vault**：API Key / Token 仅保存在 Cindy 安全保险库（`/secrets`、`/connections`），设置页只显示末 4 位指纹，不写入 `/kv`、日志、广播频道或回复尾注。
+- **网络白名单**：插件只访问清单声明的云端域名、本地 `127.0.0.1:1933` / `localhost:1933`，以及你在设置页添加并经 Cindy 受信确认的自建 HTTPS 域名。
+- **采集范围可控**：只采集已启用插件的任务；可用 `capture_enabled` 全局关闭采集，用 `bypass_session_patterns` / 单会话旁路开关排除敏感会话。
+- **敏感内容建议**：涉及 Token、API Key、私有仓库代码或客户/私有数据的会话，建议开启旁路或关闭采集；已写入的记忆可在记忆工作台或通过 `forget` 删除。记忆中的凭证会以 `{{ov_privacy:...}}` 占位符隔离，按需才还原。
+- 数据存储在你所连接的 OpenViking 服务端（云端 / 本地 / 自建），其保留与访问策略以该服务端为准。

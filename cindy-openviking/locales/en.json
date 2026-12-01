@@ -1,6 +1,6 @@
 {
   "name": "OpenViking Memory",
-  "description": "Offers automatic memory recall in tasks with OpenViking enabled, plus conversation capture, repository and skill access, and connection diagnostics.",
+  "description": "OpenViking long-term memory for Cindy: auto-recalls memories and skills each turn, captures chats to distill preferences, tools for viking:// files, skills and rules, a memory workbench, cloud/local/self-hosted servers, Vault-only secrets and multi-device status.",
   "whenToUse": "Use when recalling user preferences or past decisions across sessions, searching OpenViking memories or virtual files (viking://), storing experience skills or project rules, or saving insights from the current conversation.",
   "tools": {
     "ov_search": {

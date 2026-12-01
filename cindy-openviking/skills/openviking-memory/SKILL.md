@@ -17,5 +17,5 @@ OpenViking stores durable user preferences, facts, project decisions, imported r
 4. **Save with `ov_remember`**:
    - Preferences, facts, decisions: `ov_remember({ content })`
    - Explicit `viking://` file append: `ov_remember({ content, uri: "viking://..." })`
-5. **Advanced MCP tools**: Use `list_tools({})` -> `list_tools({ category })` -> `call_tool({ name, args })`, or read `ghost_manual({ ghost_id: "cindy-openviking", path: "openviking-guide/MANUAL.md" })`.
+5. **Advanced MCP tools**: Use `list_tools({})` -> `list_tools({ category })` -> `call_tool({ name, args })`, or read `ghost_manual({ ghost_id: "openviking-memory", path: "openviking-guide/MANUAL.md" })`.
 6. **Resolve `{{ov_privacy:...}}` placeholders**: Pass the exact placeholder string to `call_tool({ name: "privacy_resolve", args: { reference: "{{ov_privacy:...}}" } })`.

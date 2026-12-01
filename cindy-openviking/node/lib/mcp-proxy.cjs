@@ -52,7 +52,7 @@ const CATEGORY_RULES = {
   ],
   filesystem: [
     'add_resource supports two workflows: pass remote URL directly OR pass a local path first to get signed upload instructions, then call again with temp_file_id (omitting path).',
-    'Never guess parent paths before writing; inspect with list or tree first. Refer to ghost_manual({ ghost_id: "cindy-openviking", path: "openviking-guide/MANUAL.md" }) for full workflows.',
+    'Never guess parent paths before writing; inspect with list or tree first. Refer to ghost_manual({ ghost_id: "openviking-memory", path: "openviking-guide/MANUAL.md" }) for full workflows.',
   ],
   skills: [
     'add_skill stores portable Agent Skills into viking://~/skills/<name>/ or viking://agent/skills/<name>/. Use ov_read to inspect existing skills before overwriting.',
@@ -538,7 +538,7 @@ class McpProxyClient {
         params: {
           protocolVersion: '2025-06-18',
           capabilities: {},
-          clientInfo: { name: 'cindy-openviking', version: '1.0.0' },
+          clientInfo: { name: 'openviking-memory', version: '1.0.0' },
         },
       },
       { actorPeerId, timeoutMs },
