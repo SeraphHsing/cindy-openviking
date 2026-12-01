@@ -834,11 +834,16 @@ pre.viewer {
       }
     }
 
+    function getTargetActivityStamp(candidate) {
+      return Number(candidate?.observedAt) || Number(candidate?.at) || 0;
+    }
+
     function updateLatestKnownActiveTarget(candidate, { authoritative = false } = {}) {
       if (!candidate || !candidate.sessionId) return;
       const nextAt = Number(candidate.at) || 0;
-      const prevAt = Number(latestKnownActiveTarget?.at) || 0;
-      if (authoritative || !latestKnownActiveTarget || candidate.running || nextAt >= prevAt) {
+      const nextObservedAt = getTargetActivityStamp(candidate);
+      const prevObservedAt = getTargetActivityStamp(latestKnownActiveTarget);
+      if (authoritative || !latestKnownActiveTarget || candidate.running || nextObservedAt >= prevObservedAt) {
         latestKnownActiveTarget = {
           peerId: String(candidate.peerId || '').trim(),
           peerName: String(candidate.peerName || '').trim(),
@@ -846,6 +851,7 @@ pre.viewer {
           title: String(candidate.title || '').trim(),
           workdir: String(candidate.workdir || '').trim(),
           at: nextAt,
+          observedAt: nextObservedAt,
           running: Boolean(candidate.running),
         };
       }
@@ -1057,8 +1063,23 @@ pre.viewer {
       }
     }
 
-    function showToast(msg) {
-      $('#toast').textContent = msg || '';
+    let toastTimer = null;
+    let toastSticky = false;
+
+    function showToast(msg, { sticky = false, durationMs = 4500 } = {}) {
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      const text = String(msg || '');
+      toastSticky = Boolean(text && sticky);
+      $('#toast').textContent = text;
+      if (text && !toastSticky && durationMs > 0) {
+        toastTimer = setTimeout(() => {
+          toastTimer = null;
+          if (!toastSticky) $('#toast').textContent = '';
+        }, durationMs);
+      }
     }
 
     function formatActionError(prefix, err, cancelText = '已取消操作。') {
@@ -1252,6 +1273,7 @@ pre.viewer {
             saveAutoFollowPref(true);
             browsePaused = false;
             renderDeviceBar();
+            showToast('');
             await snapToActiveConversation({ showFeedback: true });
           }
         };
@@ -1368,7 +1390,7 @@ pre.viewer {
         const openSession = () => {
           if (autoFollow && isMatchingActiveTarget(selectedPeerId, s.sessionId)) {
             browsePaused = false;
-            followedActivityAt = Math.max(followedActivityAt, Number(latestKnownActiveTarget?.at) || 0);
+            followedActivityAt = Math.max(followedActivityAt, getTargetActivityStamp(latestKnownActiveTarget));
           } else {
             browsePaused = true;
           }
@@ -1419,7 +1441,7 @@ pre.viewer {
       const nextPeerId = String(candidate.peerId || '').trim();
       const nextPeerName = String(candidate.peerName || (nextPeerId ? nextPeerId.slice(0, 8) : '')).trim();
       const nextSessionId = String(candidate.sessionId || '').trim();
-      const nextAt = Number(candidate.at) || Date.now();
+      const nextAt = getTargetActivityStamp(candidate) || Date.now();
       const sameTarget = nextPeerId === selectedPeerId && nextSessionId === selectedSessionId;
       followedActivityAt = Math.max(followedActivityAt, nextAt);
       if (sameTarget) {
@@ -1428,6 +1450,10 @@ pre.viewer {
           updateScopeLine(app.getHostContext() ?? {});
         }
         if (activeTab === 'sessions') switchTab('recall');
+        if (showFeedback) {
+          const where = nextPeerId ? `${nextPeerName} · ` : '';
+          showToast(`🎯 已开启自动跟随（当前已在活跃对话：${where}${selectedSessionTitle}）`);
+        }
         return false;
       }
       if (!fromStartup && isUserEditingOrModalOpen()) return false;
@@ -1458,6 +1484,8 @@ pre.viewer {
       if (showFeedback) {
         const where = nextPeerId ? `${nextPeerName} · ` : '';
         showToast(`🎯 已定位到活跃对话：${where}${selectedSessionTitle}`);
+      } else if (!toastSticky) {
+        showToast('');
       }
       await refreshState(peerChanged, { fast: !peerChanged, silent: !showFeedback });
       return true;
@@ -1477,7 +1505,7 @@ pre.viewer {
           return false;
         }
         updateLatestKnownActiveTarget(best, { authoritative: true });
-        if (onlyIfNewer && Number(best.at || 0) <= followedActivityAt &&
+        if (onlyIfNewer && getTargetActivityStamp(best) <= followedActivityAt &&
             String(best.peerId || '') === selectedPeerId && String(best.sessionId || '') === selectedSessionId) {
           return false;
         }
@@ -1838,7 +1866,7 @@ pre.viewer {
             const openThis = () => {
               if (autoFollow && isMatchingActiveTarget(selectedPeerId, s.sessionId)) {
                 browsePaused = false;
-                followedActivityAt = Math.max(followedActivityAt, Number(latestKnownActiveTarget?.at) || 0);
+                followedActivityAt = Math.max(followedActivityAt, getTargetActivityStamp(latestKnownActiveTarget));
               } else {
                 browsePaused = true;
               }
@@ -1960,11 +1988,12 @@ pre.viewer {
           ? { peerId: selectedPeerId, peerName: selectedPeerName, ...next.activeHint }
           : null);
         if (liveTarget?.sessionId) {
+          const liveStamp = getTargetActivityStamp(liveTarget);
           updateLatestKnownActiveTarget(liveTarget, { authoritative: Boolean(next.latestCrossDeviceActive) });
           if (!getBoundTaskSessionId() && autoFollow && browsePaused && selectedSessionId &&
               isMatchingActiveTarget(selectedPeerId, selectedSessionId)) {
             browsePaused = false;
-            followedActivityAt = Math.max(followedActivityAt, Number(liveTarget.at) || 0);
+            followedActivityAt = Math.max(followedActivityAt, liveStamp);
           }
         }
         if (signature !== stateSignature) {
@@ -1975,12 +2004,13 @@ pre.viewer {
           renderDeviceBar();
         }
         if (!getBoundTaskSessionId() && autoFollow && !browsePaused) {
-          if (liveTarget?.sessionId && Number(liveTarget.at || 0) > followedActivityAt) {
+          if (liveTarget?.sessionId) {
+            const liveStamp = getTargetActivityStamp(liveTarget);
             const differs = String(liveTarget.peerId || '') !== selectedPeerId || String(liveTarget.sessionId || '') !== selectedSessionId;
-            if (differs) {
+            if (differs && (Boolean(liveTarget.running) || liveStamp > followedActivityAt)) {
               void applyActiveTarget(liveTarget, { fromStartup: false, showFeedback: false });
-            } else {
-              followedActivityAt = Math.max(followedActivityAt, Number(liveTarget.at) || 0);
+            } else if (!differs && liveStamp > followedActivityAt) {
+              followedActivityAt = liveStamp;
             }
           }
         }
@@ -1990,10 +2020,10 @@ pre.viewer {
         if (!lifetime.signal.aborted && request === stateRequest && scope === getStateScope()) {
           if (err.code === 'SETUP_REQUIRED') {
             $('#pending-list').textContent = '完成插件配置后可查看队列。';
-            showToast(err.message);
+            showToast(err.message, { sticky: true });
           } else if (err.message === wakeHint) {
             if (!state) $('#pending-list').textContent = wakeHint;
-            showToast(wakeHint);
+            showToast(wakeHint, { sticky: true });
           } else if (!silent) {
             showToast('加载状态失败：' + err.message);
           }
@@ -2174,6 +2204,7 @@ pre.viewer {
     }
 
     function switchTab(target, targetUri = '') {
+      if (target !== activeTab && !toastSticky) showToast('');
       activeTab = target;
       for (const b of document.querySelectorAll('.tab')) {
         b.classList.toggle('active', b.dataset.tab === target);
@@ -3005,7 +3036,7 @@ pre.viewer {
               selectedSessionId = String(discovered.best.sessionId || '').trim();
               selectedSessionTitle = String(discovered.best.title || selectedSessionId).trim();
               selectedSessionWorkdir = String(discovered.best.workdir || '').trim();
-              followedActivityAt = Number(discovered.best.at) || Date.now();
+              followedActivityAt = getTargetActivityStamp(discovered.best) || Date.now();
               clearSessionScopedState({ clearHealth: Boolean(selectedPeerId) });
               saveLastSelection();
               autoFocused = true;
@@ -3055,7 +3086,7 @@ pre.viewer {
       }
       void watchPanelState();
     } catch (err) {
-      showToast(engineUnavailable(err) ? wakeHint : '无法连接 Cindy 宿主，请重新打开面板。');
+      showToast(engineUnavailable(err) ? wakeHint : '无法连接 Cindy 宿主，请重新打开面板。', { sticky: true });
     }
   </script>
 </body>

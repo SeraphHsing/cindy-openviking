@@ -969,6 +969,26 @@ async function main() {
       const completedHintRes = await rpc('ov/active-hint', {});
       assert.equal(completedHintRes.activeHint.running, false);
 
+      // did-task-state-changed with usage-limit / errored clears running flag cleanly
+      await rpc('ov/host-event', { name: 'did-task-state-changed', data: { sessionId: 'state-obj-sess', state: { status: 'running' } } });
+      assert.equal((await rpc('ov/active-hint', {})).activeHint.running, true);
+      await rpc('ov/host-event', { name: 'did-task-state-changed', data: { sessionId: 'state-obj-sess', state: { status: 'usage-limit' } } });
+      assert.equal((await rpc('ov/active-hint', {})).activeHint.running, false);
+
+      // did-session-switched MUST bump panelVersion and wake a blocked ov/ui-state waitAfter waiter immediately
+      const beforeSwitchState = await rpc('ov/ui-state', { sessionId: 'state-obj-sess', fast: true });
+      const revBeforeSwitch = beforeSwitchState.structuredContent.revision;
+      assert.equal(beforeSwitchState.structuredContent.working, false);
+      const switchWaitStart = Date.now();
+      const switchWaitPromise = rpc('ov/ui-state', { sessionId: 'state-obj-sess', fast: true, waitAfter: revBeforeSwitch });
+      await new Promise((r) => setTimeout(r, 30));
+      await rpc('ov/host-event', { name: 'did-session-switched', data: { sessionId: 'switched-sess-2', title: 'Switched Session' } });
+      const afterSwitchState = await switchWaitPromise;
+      assert.ok(Date.now() - switchWaitStart < 2000, 'did-session-switched should wake local panel waiters immediately');
+      assert.notEqual(afterSwitchState.structuredContent.unchanged, true);
+      assert.notEqual(afterSwitchState.structuredContent.revision, revBeforeSwitch);
+      assert.equal(afterSwitchState.structuredContent.activeHint.sessionId, 'switched-sess-2');
+
       // Assistant footer formatting: delivered recall formats count; short-query & 0-hit-no-tool stay silent
       const deliveredRecall = await rpc('ov/recall-context', { sessionId: 'footer-sess-1', text: 'How did we configure NAS Cindy?', budgetMs: 1400 });
       await rpc('ov/record-recall-audit', { audit: deliveredRecall.audit });
@@ -2226,6 +2246,69 @@ async function main() {
       assert.ok(Date.now() - offlineStart < 500, 'offline remote waitAfter should return immediately');
       const offlineRes = localNode.sent.find((m) => m.callId === 'remote-offline-wait').result;
       assert.equal(offlineRes.structuredContent.errorCode, 'SYNC_OFFLINE');
+
+      // 10. Remote ui_get_state uses sc.working (OpenViking busy) NOT sc.activeHint.running (LLM turn),
+      //     remote state-changed switching sessions does not leak old title/workdir, and observedAt resists clock skew.
+      localNode.state.peers = [{ deviceId: 'dev-remote', deviceName: 'Remote-Workstation' }];
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-working-check',
+        tool: 'ui_get_state',
+        args: { peerId: 'dev-remote', sessionId: 'sess-r1', fast: true },
+      });
+      const workingCheckSc = localNode.sent.find((m) => m.callId === 'remote-working-check').result.structuredContent;
+      assert.equal(workingCheckSc.deviceSync.peers[0].status.emoji, '🟢', 'idle OpenViking during LLM turn should not stick on hourglass');
+
+      // Simulate local event with ahead clock, then live remote push for a NEW session with lagging peer clock and empty title
+      await localNode.state.hostHandler({
+        type: 'node-notification',
+        method: 'ov/remote-event',
+        params: { kind: 'session-switch', sessionId: 'sess-l1', title: 'Local Session', interactive: true, interactiveAt: Date.now() + 20000, running: false },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      await localNode.state.hostHandler({
+        type: 'device-sync-request',
+        requestId: 'skew-push-1',
+        peer: 'dev-remote',
+        data: {
+          op: 'state-changed',
+          interactive: true,
+          sessionId: 'sess-r2',
+          interactiveAt: Date.now() - 30000,
+          running: false,
+          kind: 'user-message',
+        },
+      });
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'local-state-after-skew',
+        tool: 'ui_get_state',
+        args: { sessionId: 'sess-l1', fast: true },
+      });
+      const skewCross = localNode.sent.find((m) => m.callId === 'local-state-after-skew').result.structuredContent.latestCrossDeviceActive;
+      assert.equal(skewCross.peerId, 'dev-remote', 'newer live remote push should win despite lagging remote clock');
+      assert.equal(skewCross.sessionId, 'sess-r2');
+      assert.equal(skewCross.title, '', 'switching remote session with empty title must not leak previous session title');
+      assert.equal(skewCross.workdir, '', 'switching remote session with empty workdir must not leak previous session workdir');
+
+      // Remote-prefixed did-session-switched routes to remoteActiveHints and wakes local panel waiters
+      const wakesBeforeRemoteSwitch = localNode.wakeCalls.length;
+      await localNode.state.hostHandler({
+        type: 'event',
+        name: 'did-session-switched',
+        data: { sessionId: 'dev-remote::sess-r3', title: 'Remote Switched' },
+      });
+      assert.ok(localNode.wakeCalls.length > wakesBeforeRemoteSwitch, 'remote-prefixed did-session-switched should wake local waiters');
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'local-state-after-remote-switch',
+        tool: 'ui_get_state',
+        args: { sessionId: 'sess-l1', fast: true },
+      });
+      const switchedCross = localNode.sent.find((m) => m.callId === 'local-state-after-remote-switch').result.structuredContent.latestCrossDeviceActive;
+      assert.equal(switchedCross.peerId, 'dev-remote');
+      assert.equal(switchedCross.sessionId, 'sess-r3');
+      assert.equal(switchedCross.title, 'Remote Switched');
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

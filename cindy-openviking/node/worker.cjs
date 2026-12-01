@@ -1126,6 +1126,7 @@ async function handleUiGetState(params) {
   const payload = {
     ...report,
     revision,
+    working: activeWorkCount > 0,
     activeHint: getActiveHint(cfg),
     sessionPolicy: sessionId ? getSessionPolicy(sessionId) : null,
     sessionsOverview: buildSessionsOverview(cfg),
@@ -1679,19 +1680,45 @@ async function handleRequest(request) {
           ? finalizeReplyEvidence(pendingAssistantFooterMsg.get(String(data.sessionId).trim()), { fromTurnEnd: true })
           : null);
       const sessionPolicy = data.sessionId ? getSessionPolicy(data.sessionId) : null;
+      let interactiveChanged = false;
       if (data.sessionId) {
         if (params.name === 'did-message-created' && String(data.role || '').toLowerCase() === 'user') {
           recordInteractiveActivity(data.sessionId, 'user-message', { running: true, workdir: data.workdir || '', title: data.title || '' });
+          interactiveChanged = true;
         } else if (params.name === 'did-session-switched') {
-          recordInteractiveActivity(data.sessionId, 'session-switch', { running: false, workdir: data.workdir || '', title: data.title || '' });
+          recordInteractiveActivity(data.sessionId, 'session-switch', { running: null, workdir: data.workdir || '', title: data.title || '' });
+          interactiveChanged = true;
         } else if (params.name === 'did-turn-end') {
           recordInteractiveActivity(data.sessionId, 'turn-end', { running: false, workdir: data.workdir || '', title: data.title || '' });
+          interactiveChanged = true;
         } else if (params.name === 'did-task-state-changed') {
           const stName = extractTaskStateStatus(data);
           if (stName === 'running' || stName === 'working' || stName === 'streaming') {
             recordInteractiveActivity(data.sessionId, 'task-running', { running: true, workdir: data.workdir || '', title: data.title || '' });
-          } else if (lastInteractiveActivity.sessionId === data.sessionId && ['completed', 'done', 'idle', 'error', 'failed', 'cancelled', 'canceled', 'aborted', 'stopped', 'terminated', 'archived'].includes(stName)) {
+            interactiveChanged = true;
+          } else if (
+            lastInteractiveActivity.sessionId === data.sessionId &&
+            lastInteractiveActivity.running &&
+            [
+              'completed', 'done', 'finished', 'idle',
+              'error', 'errored', 'failed', 'usage-limit',
+              'cancelled', 'canceled', 'aborted', 'interrupted',
+              'stopped', 'terminated', 'archived',
+              'waiting-permission', 'waiting-answer', 'waiting_permission', 'waiting_answer',
+            ].includes(stName)
+          ) {
             lastInteractiveActivity = { ...lastInteractiveActivity, running: false };
+            interactiveChanged = true;
+            notifyHost('ov/remote-event', {
+              kind: 'task-idle',
+              sessionId: lastInteractiveActivity.sessionId,
+              interactive: true,
+              interactiveAt: lastInteractiveActivity.at,
+              running: false,
+              workdir: lastInteractiveActivity.workdir,
+              title: lastInteractiveActivity.title,
+              revision: panelRevision(),
+            });
           }
         }
       }
@@ -1711,7 +1738,7 @@ async function handleRequest(request) {
       if (shouldFlushHostEventImmediately(params.name, data)) {
         flushPersistNotification();
       }
-      const panelChanged = persistMutationSeq !== persistCountBefore;
+      const panelChanged = persistMutationSeq !== persistCountBefore || interactiveChanged;
       emitStatusSummary(lastHealthSnapshot, { panelChanged });
       return { ok: true };
     };

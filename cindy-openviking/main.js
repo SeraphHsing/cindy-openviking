@@ -660,6 +660,31 @@ function enrichActiveHint(rawHint, targets = [], historyById = new Map()) {
   };
 }
 
+function mergeObservedHint(prev, next, { isLiveEvent = false } = {}) {
+  const sid = String(next?.sessionId || '').trim();
+  if (!sid) return null;
+  const at = Number(next.at) || 0;
+  const running = Boolean(next.running);
+  const sameSid = Boolean(prev && prev.sessionId === sid);
+  const sameSnapshot = sameSid && Number(prev.at || 0) === at && Boolean(prev.running) === running;
+  let observedAt = Number(next.observedAt) || 0;
+  if (isLiveEvent) {
+    observedAt = Date.now();
+  } else if (!observedAt) {
+    observedAt = sameSnapshot && Number(prev.observedAt) > 0 ? Number(prev.observedAt) : at;
+  }
+  return {
+    ...next,
+    sessionId: sid,
+    title: String(next.title || (sameSid ? prev.title : '') || '').trim(),
+    workdir: String(next.workdir || (sameSid ? prev.workdir : '') || '').trim(),
+    at,
+    observedAt,
+    kind: String(next.kind || 'activity'),
+    running,
+  };
+}
+
 async function getLocalActiveHint() {
   try {
     const res = await cindy.node.request({ method: 'ov/active-hint', params: {}, timeoutMs: 2500 });
@@ -670,11 +695,22 @@ async function getLocalActiveHint() {
       listLocalHistorySessions([raw.sessionId], false),
     ]);
     const enriched = enrichActiveHint(raw, targets, historyById);
-    if (enriched) lastLocalInteractiveHint = enriched;
-    return enriched;
+    if (enriched) {
+      lastLocalInteractiveHint = mergeObservedHint(lastLocalInteractiveHint, enriched);
+      return lastLocalInteractiveHint;
+    }
+    return null;
   } catch {
     return lastLocalInteractiveHint;
   }
+}
+
+function isHintFresh(hint, now, windowMs) {
+  if (!hint?.sessionId) return false;
+  if (hint.running) return true;
+  if (hint.at > 0 && now - hint.at <= windowMs) return true;
+  if (hint.observedAt > 0 && now - hint.observedAt <= windowMs) return true;
+  return false;
 }
 
 function pickBestActiveCandidate(localHint, peers = [], windowMs = AUTO_FOLLOW_WINDOW_MS) {
@@ -682,7 +718,7 @@ function pickBestActiveCandidate(localHint, peers = [], windowMs = AUTO_FOLLOW_W
   const onlineIds = new Set((peers || []).map((p) => p.deviceId));
   const peerNameById = new Map((peers || []).map((p) => [p.deviceId, p.deviceName]));
   const candidates = [];
-  if (localHint?.sessionId && (localHint.running || (localHint.at > 0 && now - localHint.at <= windowMs))) {
+  if (isHintFresh(localHint, now, windowMs)) {
     candidates.push({
       peerId: '',
       peerName: '本机',
@@ -691,8 +727,7 @@ function pickBestActiveCandidate(localHint, peers = [], windowMs = AUTO_FOLLOW_W
   }
   for (const [peerId, hint] of remoteActiveHints.entries()) {
     if (!onlineIds.has(peerId)) continue;
-    if (!hint?.sessionId) continue;
-    if (hint.running || (hint.at > 0 && now - hint.at <= windowMs)) {
+    if (isHintFresh(hint, now, windowMs)) {
       candidates.push({
         ...hint,
         peerId,
@@ -702,6 +737,9 @@ function pickBestActiveCandidate(localHint, peers = [], windowMs = AUTO_FOLLOW_W
   }
   candidates.sort((a, b) => {
     if (Boolean(a.running) !== Boolean(b.running)) return a.running ? -1 : 1;
+    const bRank = Number(b.observedAt) || Number(b.at) || 0;
+    const aRank = Number(a.observedAt) || Number(a.at) || 0;
+    if (bRank !== aRank) return bRank - aRank;
     return (Number(b.at) || 0) - (Number(a.at) || 0);
   });
   return { best: candidates[0] || null, candidates };
@@ -727,7 +765,7 @@ async function pollPeerActiveHints(peers, { subscribe = true, maxPeers = Infinit
       }
       const hint = reply.data.activeHint;
       if (hint && hint.sessionId) {
-        remoteActiveHints.set(peer.deviceId, {
+        const merged = mergeObservedHint(remoteActiveHints.get(peer.deviceId), {
           peerId: peer.deviceId,
           peerName: peer.deviceName,
           sessionId: String(hint.sessionId).trim(),
@@ -737,6 +775,7 @@ async function pollPeerActiveHints(peers, { subscribe = true, maxPeers = Infinit
           kind: String(hint.kind || 'activity'),
           running: Boolean(hint.running),
         });
+        if (merged) remoteActiveHints.set(peer.deviceId, merged);
       }
     } catch {
       // ignore unreachable peer
@@ -2194,7 +2233,8 @@ async function runLocalUiGetState(params, snapshot) {
       }).catch(() => {});
     }
 
-    sc.activeHint = enrichActiveHint(sc.activeHint, targets, historyById);
+    const enrichedLocalHint = enrichActiveHint(sc.activeHint, targets, historyById);
+    sc.activeHint = enrichedLocalHint ? mergeObservedHint(lastLocalInteractiveHint, enrichedLocalHint) : null;
     if (sc.activeHint) lastLocalInteractiveHint = sc.activeHint;
     sc.latestCrossDeviceActive = pickBestActiveCandidate(sc.activeHint, syncStatus.peers, AUTO_FOLLOW_WINDOW_MS).best;
     sc.deviceSync = buildDeviceSyncSnapshot(syncStatus);
@@ -2291,13 +2331,13 @@ async function handleRemoteUiGetState(cleanArgs) {
         activePendingMessages: Number(sc.capture?.totalActivePendingMessages ?? sc.capture?.totalPendingMessages) || 0,
         heldMessages: Number(sc.capture?.totalHeldMessages) || 0,
         pausedMessages: Number(sc.capture?.totalPausedMessages) || 0,
-        working: Boolean(sc.activeHint?.running),
+        working: Boolean(sc.working),
       },
       updatedAt: Date.now(),
     });
     updateGlobalIndicators(false);
     if (sc.activeHint?.sessionId) {
-      remoteActiveHints.set(peerId, {
+      const merged = mergeObservedHint(remoteActiveHints.get(peerId), {
         peerId,
         peerName,
         sessionId: String(sc.activeHint.sessionId).trim(),
@@ -2307,6 +2347,7 @@ async function handleRemoteUiGetState(cleanArgs) {
         kind: String(sc.activeHint.kind || 'activity'),
         running: Boolean(sc.activeHint.running),
       });
+      if (merged) remoteActiveHints.set(peerId, merged);
     }
     sc.revision = `remote:${peerId}:${watchEntry.revision}`;
     sc.targetPeer = { deviceId: peerId, deviceName: peerName };
@@ -2412,16 +2453,17 @@ async function handleDeviceSyncRequest(msg) {
         }
         if (data.interactive && data.sessionId) {
           const prev = remoteActiveHints.get(fromPeer);
-          remoteActiveHints.set(fromPeer, {
+          const merged = mergeObservedHint(prev, {
             peerId: fromPeer,
-            peerName: prev?.peerName || fromPeer.slice(0, 8),
+            peerName: prev?.peerName || remotePeerSummaries.get(fromPeer)?.peerName || fromPeer.slice(0, 8),
             sessionId: String(data.sessionId).trim(),
-            title: String(data.title || prev?.title || '').trim(),
-            workdir: String(data.workdir || prev?.workdir || '').trim(),
+            title: String(data.title || '').trim(),
+            workdir: String(data.workdir || '').trim(),
             at: Number(data.interactiveAt || data.at) || Date.now(),
             kind: String(data.kind || 'activity'),
             running: Boolean(data.running),
-          });
+          }, { isLiveEvent: true });
+          if (merged) remoteActiveHints.set(fromPeer, merged);
           for (const watchedPeer of remoteWatchState.keys()) {
             bumpRemoteWatchRevision(watchedPeer);
           }
@@ -2810,14 +2852,14 @@ cindy.onHostMessage(async (msg) => {
         const sid = String(notifParams.sessionId).trim();
         const hist = cachedHistorySessions.byId.get(sid);
         if (!isIgnoredAutoFollowSession(sid, hist)) {
-          lastLocalInteractiveHint = {
+          lastLocalInteractiveHint = mergeObservedHint(lastLocalInteractiveHint, {
             sessionId: sid,
             title: String(notifParams.title || hist?.title || '').trim(),
             workdir: String(notifParams.workdir || hist?.workdir || '').trim(),
             at: Number(notifParams.interactiveAt) || Date.now(),
             kind: String(notifParams.kind || 'activity'),
             running: Boolean(notifParams.running),
-          };
+          }, { isLiveEvent: true });
           for (const watchedPeer of remoteWatchState.keys()) {
             bumpRemoteWatchRevision(watchedPeer);
           }
@@ -2861,6 +2903,31 @@ cindy.onHostMessage(async (msg) => {
     if (msg.hookId && await handleHookEvent(msg)) return;
 
     const data = msg.data || {};
+    if (msg.name === 'did-session-switched' && typeof data.sessionId === 'string' && data.sessionId.includes('::')) {
+      const sep = data.sessionId.indexOf('::');
+      const peerId = data.sessionId.slice(0, sep).trim();
+      const remoteSid = data.sessionId.slice(sep + 2).trim();
+      if (peerId && remoteSid) {
+        const prev = remoteActiveHints.get(peerId);
+        const sameSid = Boolean(prev && prev.sessionId === remoteSid);
+        const merged = mergeObservedHint(prev, {
+          peerId,
+          peerName: prev?.peerName || remotePeerSummaries.get(peerId)?.peerName || peerId.slice(0, 8),
+          sessionId: remoteSid,
+          title: String(data.title || '').trim(),
+          workdir: String(data.workdir || '').trim(),
+          at: Date.now(),
+          kind: 'session-switch',
+          running: sameSid ? Boolean(prev.running) : false,
+        }, { isLiveEvent: true });
+        if (merged) remoteActiveHints.set(peerId, merged);
+        for (const watchedPeer of remoteWatchState.keys()) {
+          bumpRemoteWatchRevision(watchedPeer);
+        }
+        void cindy.node.request({ method: 'ov/wake-panel-waiters', params: {}, timeoutMs: 2000 }).catch(() => {});
+      }
+      return;
+    }
     if ([
       'did-message-created',
       'did-turn-end',
