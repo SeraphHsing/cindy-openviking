@@ -13,6 +13,7 @@ const {
 
 const PREWARM_TTL_MS = 8 * 60 * 1000;
 const RECALL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const SESSION_RECENT_CACHE_TTL_MS = 30 * 60 * 1000;
 const RECALL_CACHE_MAX_ENTRIES = 64;
 const CINDY_MAX_CONTEXT_CHARS = 28000; // safe margin below Cindy's 32768 JSON wrapper cap
 const CINDY_MAX_MEMORY_CHARS = 30000;
@@ -150,17 +151,21 @@ function extractRecallKeywords(query = '', serverStats = null) {
   }
   const cjkParts = text
     .split(/[\s,，。！？；：、“”‘’（）()\[\]{}<>《》/|\\、·…\d a-zA-Z_.:-]+/)
+    .flatMap((chunk) => chunk.split(/(?:能不能|可不可以|是否可以|是不是|有没有|为什么|怎么样|如何|怎么|通过|的方式|方式|可以|应该|需要|已经|正在|并且|另外|同时|然后|但是|如果|或者|还是|因为|所以|让|在|把|将|对|为|与|和|的|了|吗|呢|吧)/))
+    .map((p) => p.trim())
     .filter((p) => p && p.length >= 2);
   for (const part of cjkParts) {
-    // Trim common leading/trailing function chars to expose meaningful nouns/verbs
-    const stripped = part.replace(/^(请|帮我|查看|把|将|按|在|用|从|向|和|与|的|了)+|(的|了|吗|呢|吧|中|里|下)+$/g, '');
-    pushTerm(stripped || part);
+    const stripped = part.replace(/^(请|帮我|查看|按|用|从|向|给|去|来|做|看|想)+|(中|里|下|上|后|前|时)+$/g, '');
+    const candidate = stripped || part;
+    if (candidate.length >= 2) {
+      pushTerm(candidate.length > 10 ? candidate.slice(0, 10) : candidate);
+    }
     if (out.length >= 8) break;
   }
   return out.slice(0, 8);
 }
 
-function buildTriggerReason({ source, fallbackUsed, rewriteState, hasProfile, error }) {
+function buildTriggerReason({ source, fallbackUsed, cacheMatchKind, rewriteState, hasProfile, error }) {
   if (rewriteState === 'no_relevant') {
     return '服务端 Query Rewrite 判定本轮对话无需注入历史记忆';
   }
@@ -170,7 +175,12 @@ function buildTriggerReason({ source, fallbackUsed, rewriteState, hasProfile, er
   if (fallbackUsed === 'short-query') {
     return '用户输入较短，跳过远端语义检索' + (hasProfile ? '，仅保留画像预热' : '');
   }
+  if (fallbackUsed === 'timeout-profile') {
+    return '远端检索超时，本轮已降级交付预热画像，并在后台补搜缓存';
+  }
   if (fallbackUsed === 'cache-6h') {
+    if (cacheMatchKind === 'similar') return '远端检索超时或不可达，命中同工作区近邻 6 小时缓存兜底';
+    if (cacheMatchKind === 'session-recent') return '远端检索超时或不可达，复用本会话近 30 分钟有效缓存兜底';
     return '远端搜索超时或不可达，命中 6 小时本地记忆缓存兜底';
   }
   if (fallbackUsed === 'recall') {
@@ -363,6 +373,7 @@ class RecallManager {
   constructor(prewarmManager) {
     this.prewarm = prewarmManager || new PrewarmManager();
     this.resultCache = new Map();
+    this.bgWarmInFlight = new Set();
     this.auditsBySession = new Map();
     this.latestAudit = null;
   }
@@ -399,13 +410,17 @@ class RecallManager {
     if (!this.latestAudit || this.latestAudit.ts <= audit.ts) this.latestAudit = audit;
   }
 
-  putCache(key, items, renderedText) {
+  putCache(key, items, renderedText, meta = {}) {
     if (this.resultCache.size >= RECALL_CACHE_MAX_ENTRIES) {
       const oldestKey = this.resultCache.keys().next().value;
       if (oldestKey) this.resultCache.delete(oldestKey);
     }
     const entry = {
       key,
+      scope: meta.scope || '',
+      peerId: meta.peerId || '',
+      ovSessionId: meta.ovSessionId || '',
+      keywords: Array.isArray(meta.keywords) ? meta.keywords.map((k) => String(k).toLowerCase()) : [],
       items,
       renderedText,
       expiresAt: Date.now() + RECALL_CACHE_TTL_MS,
@@ -423,6 +438,76 @@ class RecallManager {
       return null;
     }
     return hit;
+  }
+
+  findFallbackCache(cfg, ovSessionId, peerId, query, exactKey) {
+    const exact = this.getValidCache(exactKey);
+    if (exact) return { entry: exact, kind: 'exact' };
+
+    const scope = connectionScope(cfg);
+    if (!scope) return null;
+    const now = Date.now();
+    const queryKeywords = new Set(extractRecallKeywords(query).map((k) => k.toLowerCase()));
+
+    let bestSimilar = null;
+    let bestOverlap = 0;
+    let bestSessionRecent = null;
+
+    for (const [key, entry] of this.resultCache.entries()) {
+      if (!entry || entry.expiresAt <= now) {
+        this.resultCache.delete(key);
+        continue;
+      }
+      const entryScope = entry.scope || (key.startsWith(scope + ':') ? scope : '');
+      if (entryScope !== scope) continue;
+      if ((entry.peerId || '') !== (peerId || '')) continue;
+      if (!entry.renderedText && (!Array.isArray(entry.items) || entry.items.length === 0)) continue;
+
+      if (queryKeywords.size > 0 && Array.isArray(entry.keywords) && entry.keywords.length > 0) {
+        let overlap = 0;
+        for (const kw of entry.keywords) {
+          if (queryKeywords.has(kw)) overlap++;
+        }
+        if (overlap > 0 && (overlap > bestOverlap || (overlap === bestOverlap && (entry.cachedAt || 0) > (bestSimilar?.cachedAt || 0)))) {
+          bestOverlap = overlap;
+          bestSimilar = entry;
+        }
+      }
+
+      if (ovSessionId && entry.ovSessionId === ovSessionId && now - (entry.cachedAt || 0) <= SESSION_RECENT_CACHE_TTL_MS) {
+        if (!bestSessionRecent || (entry.cachedAt || 0) > (bestSessionRecent.cachedAt || 0)) {
+          bestSessionRecent = entry;
+        }
+      }
+    }
+
+    if (bestSimilar) return { entry: bestSimilar, kind: 'similar' };
+    if (bestSessionRecent) return { entry: bestSessionRecent, kind: 'session-recent' };
+    return null;
+  }
+
+  warmSearchCacheInBackground(cfg, searchBody, peerId, cacheKey, meta) {
+    if (!cacheKey || this.bgWarmInFlight.has(cacheKey)) return;
+    if (cfg?.isCurrent && !cfg.isCurrent()) return;
+    this.bgWarmInFlight.add(cacheKey);
+    void searchContext(cfg, searchBody, peerId, 6000)
+      .then((res) => {
+        if (cfg?.isCurrent && !cfg.isCurrent()) return;
+        if (this.invalidateOnAuthError(cfg, res)) return;
+        if (!res?.ok || !res.result) return;
+        const r = res.result;
+        const rw = String(r.stats?.rewrite || '').toLowerCase();
+        if (rw === 'no_relevant') return;
+        const rendered = String(r.digest || '').trim() || String(r.rendered || '').trim();
+        const list = Array.isArray(r.entries) ? r.entries : [];
+        if (rendered || list.length > 0) {
+          this.putCache(cacheKey, list, rendered, meta);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.bgWarmInFlight.delete(cacheKey);
+      });
   }
 
   buildSearchCacheKey(cfg, ovSessionId, peerId, query) {
@@ -481,11 +566,14 @@ class RecallManager {
     const prewarmChars = prewarmEntry && prewarmEntry.blockText ? prewarmEntry.blockText.length : 0;
     const recallCharCap = Math.max(1500, hardLimit - prewarmChars - 300);
 
-    const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1500, Number(budgetMs) || 1500));
+    const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1750, Number(budgetMs) || 1750));
     const cacheKey = this.buildSearchCacheKey(cfg, ovSessionId, peerId, query);
+    const scope = connectionScope(cfg);
+    const cacheMeta = { scope, peerId, ovSessionId, keywords: extractRecallKeywords(query) };
 
     let source = 'none';
     let fallbackUsed = '';
+    let cacheMatchKind = '';
     let renderedText = '';
     let items = [];
     let errorMsg = '';
@@ -505,7 +593,7 @@ class RecallManager {
         ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
       };
 
-      const primaryBudget = Math.max(350, reqTimeout - 200);
+      const primaryBudget = Math.max(350, reqTimeout - 40);
       const res = await searchContext(cfg, searchBody, peerId, primaryBudget);
       if (this.invalidateOnAuthError(cfg, res)) return { action: 'allow', blocks: [], audit: null };
       if (res.ok && res.result) {
@@ -518,13 +606,14 @@ class RecallManager {
           items = Array.isArray(r.entries) ? r.entries : [];
         }
         if (renderedText || items.length > 0) {
-          this.putCache(cacheKey, items, renderedText);
+          this.putCache(cacheKey, items, renderedText, { ...cacheMeta, keywords: extractRecallKeywords(query, serverStats) });
         }
       } else {
         errorMsg = res.error?.message || `HTTP ${res.status || 0}`;
+        const timedOut = /timeout|超时|abort/i.test(errorMsg);
         const elapsed = Date.now() - startedAt;
         const leftMs = reqTimeout - elapsed;
-        if (leftMs >= 420 && (!res.status || res.status === 404 || res.status === 405 || res.status === 422 || res.status >= 500)) {
+        if (!timedOut && leftMs >= 420 && (!res.status || res.status === 404 || res.status === 405 || res.status === 422 || res.status >= 500)) {
           const recRes = await recallContext(
             cfg,
             { query: query.slice(0, 2000), max_chars: recallCharCap, min_score: 0.35, render: true },
@@ -537,10 +626,10 @@ class RecallManager {
             fallbackUsed = 'recall';
             renderedText = String(recRes.result.rendered || '').trim();
             items = Array.isArray(recRes.result.entries) ? recRes.result.entries : [];
-            if (renderedText || items.length > 0) this.putCache(cacheKey, items, renderedText);
+            if (renderedText || items.length > 0) this.putCache(cacheKey, items, renderedText, cacheMeta);
           }
         }
-        if (source === 'none') {
+        if (source === 'none' && !timedOut) {
           const finalLeft = reqTimeout - (Date.now() - startedAt);
           if (finalLeft >= 400) {
             const findRes = await findMemories(
@@ -555,28 +644,35 @@ class RecallManager {
               fallbackUsed = 'find';
               const list = findRes.result.memories || findRes.result.entries || findRes.result.items || [];
               items = Array.isArray(list) ? list : [];
-              if (items.length > 0) this.putCache(cacheKey, items, '');
+              if (items.length > 0) this.putCache(cacheKey, items, '', cacheMeta);
             }
           }
         }
         if (source === 'none') {
-          const cached = this.getValidCache(cacheKey);
-          if (cached) {
+          const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
+          if (hit) {
             source = 'cache-6h';
             fallbackUsed = 'cache-6h';
-            items = cached.items || [];
-            renderedText = cached.renderedText || '';
+            cacheMatchKind = hit.kind;
+            items = hit.entry.items || [];
+            renderedText = hit.entry.renderedText || '';
+          } else if (timedOut && prewarmEntry?.blockText) {
+            fallbackUsed = 'timeout-profile';
+          }
+          if (timedOut) {
+            this.warmSearchCacheInBackground(cfg, searchBody, peerId, cacheKey, cacheMeta);
           }
         }
       }
     } else {
       fallbackUsed = reqTimeout < 380 ? 'budget-guard' : 'short-query';
       if (fallbackUsed === 'budget-guard' && query.length >= 2) {
-        const cached = this.getValidCache(cacheKey);
-        if (cached) {
+        const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
+        if (hit) {
           source = 'cache-6h';
-          items = cached.items || [];
-          renderedText = cached.renderedText || '';
+          cacheMatchKind = hit.kind;
+          items = hit.entry.items || [];
+          renderedText = hit.entry.renderedText || '';
         }
       }
     }
@@ -601,6 +697,7 @@ class RecallManager {
     const triggerReason = buildTriggerReason({
       source,
       fallbackUsed,
+      cacheMatchKind,
       rewriteState,
       hasProfile: Boolean(prewarmEntry && prewarmEntry.blockText),
       error: errorMsg,

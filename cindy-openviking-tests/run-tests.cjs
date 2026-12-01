@@ -394,12 +394,21 @@ async function main() {
       const prewarm = new PrewarmManager();
       const recall = new RecallManager(prewarm);
       await prewarm.refresh(cfg);
-      const params = { sessionId: 's-isolation', text: 'same cache query', budgetMs: 1500 };
+      const params = { sessionId: 's-isolation', ovSessionId: 'cd-s-isolation', text: 'same cache query', budgetMs: 1500 };
       assert.equal((await recall.recallForContext({ ...params, cfg })).action, 'context');
       try {
         mock.setSearchMode('offline');
         const same = await recall.recallForContext({ ...params, cfg });
         assert.equal(same.audit.source, 'cache-6h');
+        // Different phrasing sharing keyword hits similar cache within same scope/peer
+        const similar = await recall.recallForContext({ ...params, sessionId: 's-other', ovSessionId: 'cd-s-other', text: 'different phrasing about cache lookup', cfg });
+        assert.equal(similar.audit.source, 'cache-6h');
+        assert.match(similar.audit.triggerReason, /近邻/);
+        // Unrelated follow-up in same session reuses recent 30m session cache
+        const recentSess = await recall.recallForContext({ ...params, text: '能不能通过会话匹配的方式让本机插件进行渲染', cfg });
+        assert.equal(recentSess.audit.source, 'cache-6h');
+        assert.match(recentSess.audit.triggerReason, /近 30 分钟/);
+        assert.ok(recentSess.audit.keywords.every((kw) => kw.length <= 10), 'CJK keyword chips must stay compact');
         const switched = await recall.recallForContext({ ...params, cfg: other });
         assert.equal(switched.action, 'allow');
         assert.equal(switched.blocks.length, 0);

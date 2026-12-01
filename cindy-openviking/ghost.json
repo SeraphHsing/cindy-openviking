@@ -500,7 +500,7 @@
           "id": "recall_timeout_ms",
           "title": "召回阶段网络预算 (ms)",
           "type": "number",
-          "default": 1500,
+          "default": 1750,
           "min": 500,
           "max": 1900
         },

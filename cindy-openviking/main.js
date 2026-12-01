@@ -1674,10 +1674,10 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
   const execute = async () => {
     before = await syncConfigToWorker();
     const remaining = expiresAt - Date.now();
-    if (!allowsAutoRecall(before) || remaining <= 150) return null;
+    if (!allowsAutoRecall(before) || remaining <= 120) return null;
     const response = await cindy.node.request({
       method,
-      params: { ...params, budgetMs: Math.max(150, remaining - 240), configRevision: before.revision },
+      params: { ...params, budgetMs: Math.max(150, remaining - 90), configRevision: before.revision },
       timeoutMs: Math.max(1000, remaining + 100),
     });
     if (!response?.ok || expiresAt <= Date.now()) return null;
@@ -1717,7 +1717,7 @@ async function handleHookEvent(msg) {
   }
 
   if (msg.name === 'will-compose-context') {
-    const hardBudgetMs = msg.deadline ? Math.max(180, msg.deadline - Date.now() - 180) : 1650;
+    const hardBudgetMs = msg.deadline ? Math.max(200, msg.deadline - Date.now() - 100) : 1850;
     const sid = String(msg.data?.sessionId || '');
     const workdir = sid ? sessionWorkdirs.get(sid) || '' : '';
     const checked = await requestAutoRecall('ov/recall-context', {

@@ -109,7 +109,7 @@ function buildTurnFooterTitle(audit, usage, replyText = '') {
       sections.push(`注入 ${deliveredCount} 条`);
     }
   } else if (hasAudit) {
-    if (audit.fallbackUsed === 'budget-guard') {
+    if (audit.fallbackUsed === 'budget-guard' || audit.fallbackUsed === 'timeout-profile') {
       sections.push(audit.hasProfile ? '超时降级 · 仅画像' : '超时跳过');
     } else if (audit.fallbackUsed === 'short-query') {
       sections.push(audit.hasProfile ? '短词跳过 · 仅画像' : '短词跳过');
