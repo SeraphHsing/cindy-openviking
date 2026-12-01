@@ -1,6 +1,6 @@
-# OpenViking Memory
+# OpenViking (Third-Party Adapter)
 
-**OpenViking Memory (`openviking-memory`)** is a third-party [Cindy](https://github.com/makecindy/cindy) plugin developed independently by SeraphHsing. It is unaffiliated with the OpenViking project. It provides automatic pre-turn memory recall, continuous conversation capture and commit, `viking://` virtual filesystem and skill/rule tools, multi-device status monitoring, and an interactive memory workbench.
+**OpenViking (Third-Party Adapter)** (`openviking-memory`) is a third-party [Cindy](https://github.com/makecindy/cindy) plugin developed independently by SeraphHsing. It is unaffiliated with the OpenViking project. It provides automatic pre-turn memory recall, continuous conversation capture and commit, `viking://` virtual filesystem and skill/rule tools, multi-device status monitoring, and an interactive memory workbench.
 
 > Source & issues: [SeraphHsing/cindy-openviking](https://github.com/SeraphHsing/cindy-openviking)
 
@@ -31,7 +31,7 @@ Before using this plugin, you need an accessible OpenViking server. Three connec
 
 > **Requirement**: Cindy `>= 0.1.149`.
 
-- **Marketplace**: Cindy → Plugin Marketplace → search **OpenViking Memory** (`openviking-memory`) → Install.
+- **Marketplace**: Cindy → Plugin Marketplace → search **OpenViking (Third-Party Adapter)** (`openviking-memory`) → Install.
 - **Local package**: In the plugin manager choose **Install from local file** and import `openviking-memory-<version>.cindy`.
 - If the legacy `cindy-openviking` plugin is installed, uninstall it first to avoid a `/openviking` command conflict.
 
@@ -44,7 +44,7 @@ On first install, Cindy lists every permission the plugin requests (network host
 1. **Configure Connection**: Open the plugin settings page:
    - For cloud or custom HTTPS connections, enter the API key manually and save it to Cindy Vault. For a local instance, set the endpoint to `http://127.0.0.1:1933` (local).
 2. **Verify Connectivity**: Click **Test Connection (`/health`)** at the bottom of the settings page.
-3. **Enable in a Task**: Turn on **OpenViking Memory** for your Cindy task (`showTaskPreferences` is enabled for per-task control).
+3. **Enable in a Task**: Turn on **OpenViking (Third-Party Adapter)** for your Cindy task (`showTaskPreferences` is enabled for per-task control).
 4. **Start Chatting**: The plugin automatically recalls relevant memories before each turn and captures/commits conversations in the background.
 
 ---

@@ -1,6 +1,6 @@
 {
-  "name": "OpenViking 记忆",
-  "description": "为 Cindy 开发的 OpenViking 第三方插件，与 OpenViking 官方无隶属关系。连接你的 OpenViking 服务后，可在对话前找回相关偏好和项目决策，将启用采集的对话提交给服务端提炼记忆，并在工作台检索和编辑资料。支持云端、本地及自建 HTTPS 实例。需要鉴权时，在插件设置中手动填写或主动选择配置文件导入，密钥仅保存到 Cindy Vault。",
+  "name": "OpenViking（第三方适配）",
+  "description": "为 Cindy 开发的 OpenViking 第三方插件，与 OpenViking 官方无隶属关系。连接你的 OpenViking 服务后，可在对话前找回相关偏好和项目决策，将启用采集的对话提交给服务端提炼记忆，并在工作台检索和编辑资料。支持云端、本地及自建 HTTPS 实例。需要鉴权时，在插件设置中手动填写密钥，密钥仅保存到 Cindy Vault。",
   "whenToUse": "需要跨会话回忆用户偏好与历史决策、检索 OpenViking 长期记忆或虚拟文件 (viking://)、查找或保存技能经验与规范规则，或将当前对话经验写入长期记忆时使用。",
   "tools": {
     "ov_search": {

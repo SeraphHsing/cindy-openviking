@@ -1,6 +1,6 @@
-# OpenViking 记忆
+# OpenViking（第三方适配）
 
-**OpenViking 记忆（`openviking-memory`）** 由 SeraphHsing 独立开发，是适配 OpenViking 的 [Cindy](https://github.com/makecindy/cindy) 第三方插件，与 OpenViking 官方无隶属关系。插件在启用该插件的任务中自动召回长期记忆、持续采集与归档对话、提供 `viking://` 虚拟文件系统与技能/规则检索工具，并支持多设备实时状态监控与存储库管理。
+**OpenViking（第三方适配）**（`openviking-memory`）由 SeraphHsing 独立开发，是适配 OpenViking 的 [Cindy](https://github.com/makecindy/cindy) 第三方插件，与 OpenViking 官方无隶属关系。插件在启用该插件的任务中自动召回长期记忆、持续采集与归档对话、提供 `viking://` 虚拟文件系统与技能/规则检索工具，并支持多设备实时状态监控与存储库管理。
 
 > 源码与问题反馈：[SeraphHsing/cindy-openviking](https://github.com/SeraphHsing/cindy-openviking)
 
@@ -31,7 +31,7 @@
 
 > **环境要求**：Cindy `>= 0.1.149`。
 
-- **公开市场**：Cindy → 插件市场 → 搜索 **OpenViking 记忆**（`openviking-memory`）→ 安装。
+- **公开市场**：Cindy → 插件市场 → 搜索 **OpenViking（第三方适配）**（`openviking-memory`）→ 安装。
 - **本地安装包**：在插件管理页选择「从本地文件安装插件」，导入 `openviking-memory-<版本>.cindy`。
 - 若曾安装旧版 `cindy-openviking`，请先卸载，避免 `/openviking` 命令冲突。
 
@@ -44,7 +44,7 @@
 1. **配置连接**：打开插件设置页：
    - 云端和自建 HTTPS 实例请手动填写 API Key 并保存到 Cindy Vault。本地实例可将服务地址设为 `http://127.0.0.1:1933`。
 2. **测试连通**：点击设置页底部的 **测试连通 (`/health`)** 确认服务端健康。
-3. **在任务中启用**：在 Cindy 任务中勾选启用 **OpenViking 记忆** 插件（插件开启了 `showTaskPreferences`，支持按任务开关）。
+3. **在任务中启用**：在 Cindy 任务中勾选启用 **OpenViking（第三方适配）** 插件（插件开启了 `showTaskPreferences`，支持按任务开关）。
 4. **开始对话**：发送消息时插件会自动完成召回，对话结束后自动采集并在达到阈值时提交归档。
 
 ---

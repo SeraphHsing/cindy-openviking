@@ -1,6 +1,6 @@
 {
-  "name": "OpenViking Memory",
-  "description": "A third-party OpenViking plugin developed for Cindy, unaffiliated with OpenViking. Recall past decisions, capture chats for memory extraction, and browse resources across tasks. Supports cloud, local, or self-hosted servers. Enter API keys manually or import a selected config file into Cindy Vault.",
+  "name": "OpenViking (Third-Party Adapter)",
+  "description": "A third-party OpenViking plugin developed for Cindy, unaffiliated with OpenViking. Recall past decisions, capture chats for memory extraction, and browse resources across tasks. Supports cloud, local, or self-hosted servers. Enter API keys manually in settings to save to Cindy Vault.",
   "whenToUse": "Use when recalling user preferences or past decisions across sessions, searching OpenViking memories or virtual files (viking://), storing experience skills or project rules, or saving insights from the current conversation.",
   "tools": {
     "ov_search": {

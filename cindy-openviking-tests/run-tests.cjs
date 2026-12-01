@@ -2858,7 +2858,9 @@ async function main() {
       vm.runInNewContext(settingsCode, sandbox, { filename: 'settings.js' });
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(broadcasts.some((message) => message.type === 'env-hint-request'), false);
-      assert.equal(elements.has('ovcli-file'), true);
+      assert.equal(elements.has('ovcli-file'), false);
+      assert.equal(elements.has('import-ovcli-btn'), false);
+      assert.equal(elements.has('copy-ovcli-path'), false);
       broadcasts.length = 0;
 
       const el = (id) => sandbox.document.getElementById(id);
@@ -2884,14 +2886,36 @@ async function main() {
       vm.runInNewContext(settingsCode, sandbox, { filename: 'settings.js' });
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(broadcasts.some((message) => message.type === 'env-hint-request'), false);
-      assert.equal(elements.has('ovcli-file'), true);
+      assert.equal(elements.has('ovcli-file'), false);
+      assert.equal(elements.has('import-ovcli-btn'), false);
+      assert.equal(elements.has('copy-ovcli-path'), false);
       assert.equal(fallbackRadios.find((r) => r.checked)?.value, 'mcp-only', 'settings.js should load recall_fallback_mode from /kv');
 
       fallbackRadios.forEach((r) => { r.checked = r.value === 'cache'; });
       await el('save-kv').onclick();
       assert.equal(kvStore.recall_fallback_mode, 'cache', 'settings.js should persist recall_fallback_mode to /kv');
 
+      const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
+      assert.doesNotMatch(settingsHtml, /ovcli|import-ovcli|copy-ovcli|type="file"/i);
+      assert.doesNotMatch(settingsCode, /ovcli|import-ovcli|copy-ovcli|parsed\.api_key|parsed\.apiKey|file\.text\(/i);
+
       const ghost = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
+      assert.equal(ghost.version, '1.0.2');
+      assert.equal(ghost.name, 'OpenViking（第三方适配）');
+      assert.equal(ghost.releaseNotes, undefined);
+      assert.ok(ghost.description.length <= 300);
+      assert.equal(ghost.description.includes('配置文件导入'), false);
+
+      const localeZh = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'locales', 'zh-CN.json'), 'utf8'));
+      assert.equal(localeZh.name, 'OpenViking（第三方适配）');
+      assert.ok(localeZh.description.length <= 300);
+      assert.equal(localeZh.description.includes('配置文件导入'), false);
+
+      const localeEn = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'locales', 'en.json'), 'utf8'));
+      assert.equal(localeEn.name, 'OpenViking (Third-Party Adapter)');
+      assert.ok(localeEn.description.length <= 300);
+      assert.equal(localeEn.description.includes('import a selected config file'), false);
+
       const fallbackSchema = (ghost.mcpApps?.host?.settings || []).find((f) => f.id === 'recall_fallback_mode');
       assert.ok(fallbackSchema, 'ghost.json must declare recall_fallback_mode');
       assert.equal(fallbackSchema.default, 'mcp');
