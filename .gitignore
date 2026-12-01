@@ -1,5 +1,7 @@
 /*
 !/.gitignore
+!/README.md
+!/README.en.md
 !/cindy-openviking/
 !/cindy-openviking-tests/
 
