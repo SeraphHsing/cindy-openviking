@@ -190,20 +190,6 @@ body {
       try { return JSON.parse(txt); } catch { return {}; }
     }
 
-    function describeDeviceState(summary) {
-      const s = summary || {};
-      const attention = (Number(s.heldMessages) || 0) + (Number(s.pausedMessages) || 0);
-      const pending = Number(s.activePendingMessages ?? s.pendingMessages) || 0;
-      if (s.working) return { dot: 'warn', cls: 'warn', text: '工作中 ⏳' };
-      if (s.connected === false) return { dot: 'fail', cls: 'fail', text: '未连通' };
-      if (s.connected === true) {
-        if (attention > 0) return { dot: 'warn', cls: 'warn', text: `待处理 ${attention}` };
-        if (pending > 0) return { dot: 'ok', cls: 'ok', text: `待传 ${pending}` };
-        return { dot: 'ok', cls: 'ok', text: '已连接' };
-      }
-      return { dot: 'pending', cls: '', text: '待检测' };
-    }
-
     function render(data) {
       const list = $('device-list');
       list.innerHTML = '';
@@ -213,7 +199,7 @@ body {
           peerId: '',
           icon: '💻',
           name: data.local.name || '本机',
-          summary: data.local.summary,
+          status: data.local.status || { dot: 'pending', cls: '', text: '待检测' },
           activeHint: data.local.activeHint,
         });
       }
@@ -222,13 +208,13 @@ body {
           peerId: peer.deviceId || '',
           icon: '🖥️',
           name: peer.deviceName || (peer.deviceId || '').slice(0, 8),
-          summary: peer.summary,
+          status: peer.status || { dot: 'pending', cls: '', text: '待检测' },
           activeHint: peer.activeHint,
         });
       }
       $('summary-label').textContent = entries.length > 1 ? `已连接 ${entries.length} 台设备` : '本机状态';
       for (const item of entries) {
-        const st = describeDeviceState(item.summary);
+        const st = item.status;
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'dev';
@@ -277,8 +263,8 @@ body {
       try {
         const data = await callTool('ui_memory_action', {
           action: 'multi_device_summary',
-          subscribe: true,
-          ...(forcePeers ? { recursive: true } : {}),
+          subscribe: Boolean(forcePeers),
+          ...(forcePeers ? { forceRefresh: true } : {}),
         });
         if (!lifetime.signal.aborted) render(data);
       } catch (err) {

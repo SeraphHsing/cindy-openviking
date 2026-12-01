@@ -230,6 +230,7 @@
           "mode": { "type": "string" },
           "revision": { "type": "string", "maxLength": 64 },
           "recursive": { "type": "boolean" },
+          "forceRefresh": { "type": "boolean" },
           "recallEnabled": { "type": ["boolean", "null"] },
           "captureEnabled": { "type": ["boolean", "null"] },
           "subscribe": { "type": "boolean" },

@@ -630,7 +630,7 @@ class RecallManager {
     let serverStats = null;
     let rewriteState = '';
 
-    if (query.length >= 2 && reqTimeout >= 380) {
+    if (query.length >= 2 && reqTimeout > 250) {
       const searchBody = {
         query: query.slice(0, 2000),
         mode: 'context',
@@ -643,7 +643,7 @@ class RecallManager {
         ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
       };
 
-      const primaryBudget = Math.max(300, reqTimeout - 40);
+      const primaryBudget = Math.max(200, reqTimeout - 40);
       const searchPromise = searchContext(cfg, searchBody, peerId, Math.max(6000, primaryBudget + 2000));
       const raced = await raceLocalTimeout(searchPromise, primaryBudget);
       const res = raced.timedOut
@@ -731,7 +731,7 @@ class RecallManager {
         }
       }
     } else {
-      fallbackUsed = reqTimeout < 380 ? 'budget-guard' : 'short-query';
+      fallbackUsed = reqTimeout <= 250 ? 'budget-guard' : 'short-query';
       if (fallbackUsed === 'budget-guard' && query.length >= 2) {
         const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
         if (hit) {
@@ -771,6 +771,7 @@ class RecallManager {
 
     const fullMemory = this.formatContextBlock(renderedText, items, Infinity);
     const sentMemory = blocks.find((block) => block.id === 'openviking-memory')?.text || '';
+    const memoryTruncated = Boolean(fullMemory && sentMemory && sentMemory.length < fullMemory.length);
     const normalizedItems = items.slice(0, 25).map((it) => {
       const uri = String(it.uri || '');
       const preview = String(it.text || it.content || it.abstract || it.overview || uri || '').slice(0, 160);
@@ -780,9 +781,20 @@ class RecallManager {
       const matchedKeywords = keywords.filter((kw) => haystack.includes(kw.toLowerCase()));
       const reason = [it.match_reason, it.reason]
         .find((value) => typeof value === 'string' && value.trim())?.trim() || '';
-      const injection = mentionsUri(sentMemory, uri) ? 'submitted'
-        : mentionsUri(fullMemory, uri) ? 'budget'
-          : 'unknown';
+      let injection = 'unknown';
+      if (mentionsUri(sentMemory, uri)) {
+        injection = 'submitted';
+      } else if (mentionsUri(fullMemory, uri)) {
+        injection = 'budget';
+      } else if (sentMemory) {
+        const snippet = String(it.abstract || it.overview || it.text || it.content || '').trim().slice(0, 32);
+        const basename = uri.split('/').filter(Boolean).pop() || '';
+        if (!memoryTruncated || (snippet.length >= 6 && sentMemory.includes(snippet)) || (basename.length >= 4 && sentMemory.includes(basename))) {
+          injection = 'submitted';
+        } else {
+          injection = 'budget';
+        }
+      }
       return {
         uri,
         category: String(it.category || it.type || 'memory'),

@@ -8,7 +8,7 @@ const STATUS_PAGE_REQUEST_KEY = 'ov-status-dashboard';
 const STATUS_PAGE_VIEW_ID = 'ov-status-page';
 const REMOTE_TEXT_LIMIT_BYTES = 48 * 1024;
 const DEVICE_SYNC_MAX_BYTES = 58 * 1024;
-const REMOTE_SUBSCRIBE_TTL_MS = 65000;
+const REMOTE_SUBSCRIBE_TTL_MS = 60000;
 const REMOTE_PUSH_DEBOUNCE_MS = 800;
 const AUTO_FOLLOW_WINDOW_MS = 5 * 60 * 1000;
 const REMOTE_FOOTER_LOOKUP_TTL_MS = 30000;
@@ -88,27 +88,41 @@ function publishTurnFooter(target) {
   }), { sessionId: target.sessionId, clientId: target.clientId });
 }
 
-function describeSummaryDot(summary = {}) {
-  if (summary.working) return '⏳';
-  if (summary.connected === false) return '🔴';
-  if (summary.connected === true) {
-    const attention = (Number(summary.heldMessages) || 0) + (Number(summary.pausedMessages) || 0);
-    return attention > 0 ? '🟡' : '🟢';
+function describeDeviceStatus(summary = {}) {
+  const s = summary || {};
+  const attention = (Number(s.heldMessages) || 0) + (Number(s.pausedMessages) || 0);
+  const rawPending = Number(s.pendingMessages) || 0;
+  const activePending = s.activePendingMessages !== undefined && s.activePendingMessages !== null
+    ? (Number(s.activePendingMessages) || 0)
+    : Math.max(0, rawPending - attention);
+  const queueCount = Math.max(rawPending, attention + activePending);
+  if (s.working) return { dot: 'warn', cls: 'warn', emoji: '⏳', text: '工作中', pending: activePending, attention, queueCount };
+  if (s.connected === false) return { dot: 'fail', cls: 'fail', emoji: '🔴', text: '未连通', pending: activePending, attention, queueCount };
+  if (s.connected === true) {
+    if (attention > 0) return { dot: 'warn', cls: 'warn', emoji: '🟡', text: `待处理 ${attention} 条`, pending: activePending, attention, queueCount };
+    if (activePending > 0) return { dot: 'ok', cls: 'ok', emoji: '🟢', text: `待传 ${activePending} 条`, pending: activePending, attention, queueCount };
+    return { dot: 'ok', cls: 'ok', emoji: '🟢', text: '已连接', pending: activePending, attention, queueCount };
   }
-  return '⚪';
+  return { dot: 'pending', cls: '', emoji: '⚪', text: '待检测', pending: activePending, attention, queueCount };
 }
 
-function describeSummaryText(summary = {}) {
-  if (summary.working) return '工作中';
-  if (summary.connected === false) return '未连通';
-  if (summary.connected === true) {
-    const attention = (Number(summary.heldMessages) || 0) + (Number(summary.pausedMessages) || 0);
-    const pending = Number(summary.activePendingMessages ?? summary.pendingMessages) || 0;
-    if (attention > 0) return `待处理 ${attention} 条`;
-    if (pending > 0) return `待传 ${pending} 条`;
-    return '已连接';
-  }
-  return '待检测';
+function buildDeviceSyncSnapshot(syncStatus) {
+  const localEffective = {
+    ...statusSummary,
+    working: Boolean(statusSummary.working || localBusyCount > 0),
+  };
+  return {
+    supported: syncStatus.supported,
+    online: syncStatus.online,
+    localStatus: describeDeviceStatus(localEffective),
+    peers: (syncStatus.peers || []).map((peer) => {
+      const cached = remotePeerSummaries.get(peer.deviceId)?.summary || null;
+      return {
+        ...peer,
+        status: describeDeviceStatus(cached || {}),
+      };
+    }),
+  };
 }
 
 function computeGlobalIndicatorMeta() {
@@ -122,20 +136,20 @@ function computeGlobalIndicatorMeta() {
     if (!entry || (now - (entry.updatedAt || 0) > 180000)) continue;
     peerList.push({ peerId, ...entry });
   }
-  const allSummaries = [localEffective, ...peerList.map((p) => p.summary || {})];
-  let combinedDot = describeSummaryDot(localEffective);
-  if (allSummaries.some((s) => s.working)) {
+  const allStatuses = [localEffective, ...peerList.map((p) => p.summary || {})].map((s) => describeDeviceStatus(s));
+  let combinedDot = allStatuses[0].emoji;
+  if (allStatuses.some((s) => s.emoji === '⏳')) {
     combinedDot = '⏳';
-  } else if (allSummaries.some((s) => s.connected === false)) {
+  } else if (allStatuses.some((s) => s.emoji === '🔴')) {
     combinedDot = '🔴';
-  } else if (allSummaries.some((s) => (Number(s.heldMessages) || 0) + (Number(s.pausedMessages) || 0) > 0)) {
+  } else if (allStatuses.some((s) => s.emoji === '🟡')) {
     combinedDot = '🟡';
-  } else if (allSummaries.some((s) => s.connected === true)) {
+  } else if (allStatuses.some((s) => s.emoji === '🟢')) {
     combinedDot = '🟢';
   }
-  const tooltipParts = [`本机 ${describeSummaryText(localEffective)}`];
+  const tooltipParts = [`本机 ${allStatuses[0].text}`];
   for (const p of peerList.slice(0, 3)) {
-    tooltipParts.push(`${p.peerName || p.peerId.slice(0, 8)} ${describeSummaryText(p.summary)}`);
+    tooltipParts.push(`${p.peerName || p.peerId.slice(0, 8)} ${describeDeviceStatus(p.summary).text}`);
   }
   return {
     combinedDot,
@@ -219,7 +233,12 @@ function syncWorkingBlink() {
 
 function applyStatusSummary(patch = {}) {
   const connected = typeof patch.connected === 'boolean' ? patch.connected : statusSummary.connected;
-  statusSummary = { ...statusSummary, ...patch, connected };
+  const next = { ...statusSummary, ...patch, connected };
+  if (patch.pendingMessages !== undefined && patch.activePendingMessages === undefined) {
+    const attention = (Number(next.heldMessages) || 0) + (Number(next.pausedMessages) || 0);
+    next.activePendingMessages = Math.max(0, (Number(next.pendingMessages) || 0) - attention);
+  }
+  statusSummary = next;
   syncWorkingBlink();
   void syncStatusPageTask(statusSummary, false);
 }
@@ -688,6 +707,44 @@ function pickBestActiveCandidate(localHint, peers = [], windowMs = AUTO_FOLLOW_W
   return { best: candidates[0] || null, candidates };
 }
 
+async function pollPeerActiveHints(peers, { subscribe = true, maxPeers = Infinity } = {}) {
+  const targets = Array.isArray(peers) ? peers.slice(0, maxPeers) : [];
+  if (targets.length === 0) return;
+  await Promise.all(targets.map(async (peer) => {
+    try {
+      const reply = await raceWithBudget(
+        sendDeviceSyncRequest(peer.deviceId, { op: 'active-hint', subscribe: Boolean(subscribe) }),
+        2500,
+        { ok: false },
+      );
+      if (!reply?.ok || !reply.data?.ok) return;
+      if (reply.data.summary && typeof reply.data.summary === 'object') {
+        remotePeerSummaries.set(peer.deviceId, {
+          peerName: peer.deviceName,
+          summary: reply.data.summary,
+          updatedAt: Date.now(),
+        });
+      }
+      const hint = reply.data.activeHint;
+      if (hint && hint.sessionId) {
+        remoteActiveHints.set(peer.deviceId, {
+          peerId: peer.deviceId,
+          peerName: peer.deviceName,
+          sessionId: String(hint.sessionId).trim(),
+          title: String(hint.title || '').trim(),
+          workdir: String(hint.workdir || '').trim(),
+          at: Number(hint.at) || 0,
+          kind: String(hint.kind || 'activity'),
+          running: Boolean(hint.running),
+        });
+      }
+    } catch {
+      // ignore unreachable peer
+    }
+  }));
+  updateGlobalIndicators(false);
+}
+
 async function discoverActiveTarget({ subscribePeers = true } = {}) {
   const [localHint, syncStatus] = await Promise.all([
     getLocalActiveHint(),
@@ -695,38 +752,7 @@ async function discoverActiveTarget({ subscribePeers = true } = {}) {
   ]);
   const peers = Array.isArray(syncStatus.peers) ? syncStatus.peers : [];
   if (syncStatus.supported && peers.length > 0) {
-    await Promise.all(peers.map(async (peer) => {
-      try {
-        const reply = await raceWithBudget(
-          sendDeviceSyncRequest(peer.deviceId, { op: 'active-hint', subscribe: Boolean(subscribePeers) }),
-          2500,
-          { ok: false },
-        );
-        const hint = reply?.ok && reply.data?.ok ? reply.data.activeHint : null;
-        if (reply?.ok && reply.data?.ok && reply.data.summary && typeof reply.data.summary === 'object') {
-          remotePeerSummaries.set(peer.deviceId, {
-            peerName: peer.deviceName,
-            summary: reply.data.summary,
-            updatedAt: Date.now(),
-          });
-        }
-        if (hint && hint.sessionId) {
-          remoteActiveHints.set(peer.deviceId, {
-            peerId: peer.deviceId,
-            peerName: peer.deviceName,
-            sessionId: String(hint.sessionId).trim(),
-            title: String(hint.title || '').trim(),
-            workdir: String(hint.workdir || '').trim(),
-            at: Number(hint.at) || 0,
-            kind: String(hint.kind || 'activity'),
-            running: Boolean(hint.running),
-          });
-        }
-      } catch {
-        // ignore unreachable peer
-      }
-    }));
-    updateGlobalIndicators(false);
+    await pollPeerActiveHints(peers, { subscribe: subscribePeers });
   }
   const { best, candidates } = pickBestActiveCandidate(localHint, peers, AUTO_FOLLOW_WINDOW_MS);
   return { ok: true, best, candidates, peers };
@@ -742,59 +768,32 @@ async function getMultiDeviceSummary({ refreshPeers = false, subscribe = true } 
   const shouldPollPeers = syncStatus.supported && peers.length > 0 && (refreshPeers || now - lastPeerSummaryPollAt > 20000);
   if (shouldPollPeers) {
     lastPeerSummaryPollAt = now;
-    await Promise.all(peers.slice(0, 4).map(async (peer) => {
-      try {
-        const reply = await raceWithBudget(
-          sendDeviceSyncRequest(peer.deviceId, { op: 'active-hint', subscribe: Boolean(subscribe) }),
-          2500,
-          { ok: false },
-        );
-        if (reply?.ok && reply.data?.ok) {
-          if (reply.data.summary && typeof reply.data.summary === 'object') {
-            remotePeerSummaries.set(peer.deviceId, {
-              peerName: peer.deviceName,
-              summary: reply.data.summary,
-              updatedAt: Date.now(),
-            });
-          }
-          const hint = reply.data.activeHint;
-          if (hint && hint.sessionId) {
-            remoteActiveHints.set(peer.deviceId, {
-              peerId: peer.deviceId,
-              peerName: peer.deviceName,
-              sessionId: String(hint.sessionId).trim(),
-              title: String(hint.title || '').trim(),
-              workdir: String(hint.workdir || '').trim(),
-              at: Number(hint.at) || 0,
-              kind: String(hint.kind || 'activity'),
-              running: Boolean(hint.running),
-            });
-          }
-        }
-      } catch {
-        // keep cached peer summary
-      }
-    }));
-    updateGlobalIndicators(false);
+    await pollPeerActiveHints(peers, { subscribe, maxPeers: 4 });
   }
+  const localSummary = {
+    ...statusSummary,
+    working: Boolean(statusSummary.working || localBusyCount > 0),
+  };
   return {
     ok: true,
     updatedAt: Date.now(),
     local: {
       name: '本机',
-      summary: {
-        ...statusSummary,
-        working: Boolean(statusSummary.working || localBusyCount > 0),
-      },
+      summary: localSummary,
+      status: describeDeviceStatus(localSummary),
       activeHint: localHint,
     },
-    peers: peers.map((peer) => ({
-      deviceId: peer.deviceId,
-      deviceName: peer.deviceName,
-      online: true,
-      summary: remotePeerSummaries.get(peer.deviceId)?.summary || { connected: null, pendingMessages: 0, heldMessages: 0, pausedMessages: 0, working: false },
-      activeHint: remoteActiveHints.get(peer.deviceId) || null,
-    })),
+    peers: peers.map((peer) => {
+      const peerSummary = remotePeerSummaries.get(peer.deviceId)?.summary || { connected: null, pendingMessages: 0, heldMessages: 0, pausedMessages: 0, working: false };
+      return {
+        deviceId: peer.deviceId,
+        deviceName: peer.deviceName,
+        online: true,
+        summary: peerSummary,
+        status: describeDeviceStatus(peerSummary),
+        activeHint: remoteActiveHints.get(peer.deviceId) || null,
+      };
+    }),
   };
 }
 
@@ -1719,9 +1718,9 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
     before = await syncConfigToWorker();
     diag.syncBeforeMs = Date.now() - startedAt;
     const remaining = expiresAt - Date.now();
-    if (!allowsAutoRecall(before) || remaining <= 100) return null;
+    if (!allowsAutoRecall(before) || remaining <= 40) return null;
     const postWorkerReserveMs = Math.max(280, Math.min(550, Math.round(diag.syncBeforeMs * 1.6) + 160));
-    const workerBudgetMs = Math.max(150, remaining - postWorkerReserveMs);
+    const workerBudgetMs = Math.max(80, remaining - postWorkerReserveMs);
     diag.stage = 'worker';
     diag.workerBudgetMs = workerBudgetMs;
     const rpcStartedAt = Date.now();
@@ -2198,7 +2197,7 @@ async function runLocalUiGetState(params, snapshot) {
     sc.activeHint = enrichActiveHint(sc.activeHint, targets, historyById);
     if (sc.activeHint) lastLocalInteractiveHint = sc.activeHint;
     sc.latestCrossDeviceActive = pickBestActiveCandidate(sc.activeHint, syncStatus.peers, AUTO_FOLLOW_WINDOW_MS).best;
-    sc.deviceSync = { supported: syncStatus.supported, online: syncStatus.online, peers: syncStatus.peers };
+    sc.deviceSync = buildDeviceSyncSnapshot(syncStatus);
     sc.capabilities = {
       deviceSync: syncStatus.supported,
       targets: hasTargetsApi(),
@@ -2225,24 +2224,6 @@ async function handleRemoteUiGetState(cleanArgs) {
   const peerName = peerInfo?.deviceName || peerId.slice(0, 8);
   const watchEntry = getRemoteWatchEntry(peerId);
 
-  if (cleanArgs.fast && cleanArgs.waitAfter) {
-    const expected = `remote:${peerId}:${watchEntry.revision}`;
-    if (cleanArgs.waitAfter === expected) {
-      const woken = await waitForRemotePeerChange(peerId, 25000);
-      if (!woken) {
-        if (cleanArgs.followActive) {
-          for (const peer of syncStatus.peers.slice(0, 4)) {
-            void sendDeviceSyncRequest(peer.deviceId, { op: 'subscribe' });
-          }
-        } else if (peerInfo) {
-          void sendDeviceSyncRequest(peerId, { op: 'subscribe' });
-        }
-        const payload = { revision: `remote:${peerId}:${watchEntry.revision}`, unchanged: true };
-        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
-      }
-    }
-  }
-
   if (!syncStatus.supported) {
     return { isError: true, content: [{ type: 'text', text: '当前 Cindy 版本不支持跨设备同步。' }] };
   }
@@ -2254,9 +2235,27 @@ async function handleRemoteUiGetState(cleanArgs) {
         offline: true,
         errorCode: 'SYNC_OFFLINE',
         targetPeer: { deviceId: peerId, deviceName: peerName },
-        deviceSync: { supported: syncStatus.supported, online: syncStatus.online, peers: syncStatus.peers },
+        deviceSync: buildDeviceSyncSnapshot(syncStatus),
       },
     };
+  }
+
+  if (cleanArgs.fast && cleanArgs.waitAfter) {
+    const expected = `remote:${peerId}:${watchEntry.revision}`;
+    if (cleanArgs.waitAfter === expected) {
+      const woken = await waitForRemotePeerChange(peerId, 25000);
+      if (!woken) {
+        if (cleanArgs.followActive) {
+          for (const peer of syncStatus.peers.slice(0, 4)) {
+            void sendDeviceSyncRequest(peer.deviceId, { op: 'subscribe' });
+          }
+        } else {
+          void sendDeviceSyncRequest(peerId, { op: 'subscribe' });
+        }
+        const payload = { revision: `remote:${peerId}:${watchEntry.revision}`, unchanged: true };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+    }
   }
 
   const reply = await sendDeviceSyncRequest(peerId, {
@@ -2312,7 +2311,7 @@ async function handleRemoteUiGetState(cleanArgs) {
     sc.revision = `remote:${peerId}:${watchEntry.revision}`;
     sc.targetPeer = { deviceId: peerId, deviceName: peerName };
     sc.latestCrossDeviceActive = pickBestActiveCandidate(lastLocalInteractiveHint, syncStatus.peers, AUTO_FOLLOW_WINDOW_MS).best;
-    sc.deviceSync = { supported: syncStatus.supported, online: syncStatus.online, peers: syncStatus.peers };
+    sc.deviceSync = buildDeviceSyncSnapshot(syncStatus);
     remoteResult.content = [{ type: 'text', text: JSON.stringify(sc) }];
   }
   return remoteResult;
@@ -2540,7 +2539,7 @@ async function handleToolCall(msg) {
 
     if (msg.tool === 'ui_memory_action' && cleanArgs.action === 'multi_device_summary') {
       const summary = await getMultiDeviceSummary({
-        refreshPeers: Boolean(cleanArgs.recursive),
+        refreshPeers: Boolean(cleanArgs.forceRefresh ?? cleanArgs.recursive),
         subscribe: cleanArgs.subscribe !== false,
       });
       await cindy.send({

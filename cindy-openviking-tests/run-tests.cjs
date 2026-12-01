@@ -351,7 +351,7 @@ async function main() {
       assert.ok(r1.audit.triggerReason && r1.audit.triggerReason.length > 0);
       assert.ok(Array.isArray(r1.audit.keywords) && r1.audit.keywords.includes('NAS'));
       assert.equal(r1.audit.items[0].reason, '');
-      assert.equal(r1.audit.items[0].injection, 'unknown');
+      assert.equal(r1.audit.items[0].injection, 'submitted');
       assert.ok(r1.audit.items[0].matchedKeywords.includes('NAS'));
       assert.equal(rm.getAudit('another-session'), null);
 
@@ -789,6 +789,9 @@ async function main() {
         const local = await rpc('ov/ui-state', { fast: true, workingDir: localDirectory, workdirIsLocal: true });
         const remote = await rpc('ov/ui-state', { fast: true, workingDir: localDirectory, workdirIsLocal: false });
         assert.equal(local.structuredContent.workspace.peerId, 'matched-local-directory');
+        assert.equal(local.structuredContent.workspace.source.includes('file:'), false);
+        assert.equal(local.structuredContent.workspace.source.includes(localDirectory), false);
+        assert.equal('root' in local.structuredContent.workspace, false);
         assert.equal(remote.structuredContent.workspace.peerId, '');
         assert.equal(remote.structuredContent.workspace.source, 'remote-skipped');
       } finally {
@@ -955,13 +958,18 @@ async function main() {
       assert.equal(afterMetaState.structuredContent.sessionsOverview.find((s) => s.sessionId === 'abc').title, 'Archived Title From History');
       assert.equal(afterMetaState.structuredContent.recentSessions.find((s) => s.sessionId === 'abc').title, 'Archived Title From History');
 
-      // Active hint tracking + local-only panel waiter wakeup (must not broadcast ov/panel-changed)
-      const activeHintRes = await rpc('ov/active-hint', {});
-      assert.equal(activeHintRes.ok, true);
-      assert.equal(activeHintRes.activeHint.sessionId, 'policy-sess');
-      assert.equal(typeof activeHintRes.summary, 'object');
+      // Active hint tracking: did-task-state-changed object { status } must transition running true -> false (not [object Object])
+      await rpc('ov/host-event', { name: 'did-task-state-changed', data: { sessionId: 'state-obj-sess', state: { status: 'running' }, title: 'Object State Task' } });
+      const runningHintRes = await rpc('ov/active-hint', {});
+      assert.equal(runningHintRes.ok, true);
+      assert.equal(runningHintRes.activeHint.sessionId, 'state-obj-sess');
+      assert.equal(runningHintRes.activeHint.running, true);
+      assert.equal(typeof runningHintRes.summary, 'object');
+      await rpc('ov/host-event', { name: 'did-task-state-changed', data: { sessionId: 'state-obj-sess', state: { status: 'completed' } } });
+      const completedHintRes = await rpc('ov/active-hint', {});
+      assert.equal(completedHintRes.activeHint.running, false);
 
-      // Dual-track assistant footer formatting: delivered recall (even if injection==='unknown'), short-query status, and silent when untouched
+      // Assistant footer formatting: delivered recall formats count; short-query & 0-hit-no-tool stay silent
       const deliveredRecall = await rpc('ov/recall-context', { sessionId: 'footer-sess-1', text: 'How did we configure NAS Cindy?', budgetMs: 1400 });
       await rpc('ov/record-recall-audit', { audit: deliveredRecall.audit });
       const footer1 = await rpc('ov/format-assistant-footer', { sessionId: 'footer-sess-1', replyText: 'Normal answer.' });
@@ -972,7 +980,7 @@ async function main() {
       await rpc('ov/record-recall-audit', { audit: shortRecall.audit });
       const footerShort = await rpc('ov/format-assistant-footer', { sessionId: 'footer-sess-short', replyText: 'Done.' });
       assert.equal(footerShort.ok, true);
-      assert.match(footerShort.title, /^OpenViking · 短词跳过/);
+      assert.equal(footerShort.title, '');
 
       const footerUntouched = await rpc('ov/format-assistant-footer', { sessionId: 'never-touched-sess', replyText: 'Hi.' });
       assert.equal(footerUntouched.ok, true);
@@ -2192,17 +2200,32 @@ async function main() {
         type: 'tool-call',
         callId: 'multi-summary-1',
         tool: 'ui_memory_action',
-        args: { action: 'multi_device_summary', recursive: true },
+        args: { action: 'multi_device_summary', forceRefresh: true },
       });
       const multiRes = localNode.sent.find((m) => m.callId === 'multi-summary-1').result.structuredContent;
       assert.equal(multiRes.ok, true);
       assert.equal(multiRes.peers.length, 1);
       assert.equal(multiRes.peers[0].summary.connected, true);
       assert.equal(multiRes.peers[0].summary.working, true);
+      assert.equal(multiRes.peers[0].status.emoji, '⏳');
+      assert.equal(multiRes.peers[0].status.queueCount, 2);
       const navLatest = localNode.contributions.filter((c) => c.id === 'nav-ov').at(-1);
       assert.equal(navLatest.value.title, 'OpenViking ⏳');
       const titlebarLatest = localNode.contributions.filter((c) => c.id === 'titlebar-ov').at(-1);
       assert.match(titlebarLatest.value.title, /Remote-Workstation 工作中/);
+
+      // 9. Offline remote peer with waitAfter must return SYNC_OFFLINE immediately (never block 25s)
+      localNode.state.peers = [];
+      const offlineStart = Date.now();
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-offline-wait',
+        tool: 'ui_get_state',
+        args: { peerId: 'dev-remote', fast: true, waitAfter: 'remote:dev-remote:0' },
+      });
+      assert.ok(Date.now() - offlineStart < 500, 'offline remote waitAfter should return immediately');
+      const offlineRes = localNode.sent.find((m) => m.callId === 'remote-offline-wait').result;
+      assert.equal(offlineRes.structuredContent.errorCode, 'SYNC_OFFLINE');
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

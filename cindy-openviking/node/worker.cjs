@@ -108,18 +108,6 @@ function buildTurnFooterTitle(audit, usage, replyText = '') {
     } else {
       sections.push(`注入 ${deliveredCount} 条`);
     }
-  } else if (hasAudit) {
-    if (audit.fallbackUsed === 'budget-guard' || audit.fallbackUsed === 'timeout-profile') {
-      sections.push(audit.hasProfile ? '超时降级 · 仅画像' : '超时跳过');
-    } else if (audit.fallbackUsed === 'short-query') {
-      sections.push(audit.hasProfile ? '短词跳过 · 仅画像' : '短词跳过');
-    } else if (audit.error) {
-      sections.push(audit.hasProfile ? '检索失败 · 仅画像' : '检索失败');
-    } else if (audit.hasProfile) {
-      sections.push('仅画像');
-    } else {
-      sections.push('无相关记忆');
-    }
   }
 
   if (usage?.reads) sections.push(`读取 ${usage.reads} 次`);
@@ -335,14 +323,24 @@ function schedulePersist(patch = {}) {
   return changed;
 }
 
+function extractTaskStateStatus(data = {}) {
+  const stateObj = data && typeof data.state === 'object' && data.state !== null ? data.state : null;
+  const raw = stateObj
+    ? (stateObj.status || stateObj.state || '')
+    : (data?.status || (typeof data?.state === 'string' ? data.state : ''));
+  return String(raw || '').trim().toLowerCase();
+}
+
 function shouldFlushHostEventImmediately(eventName, data = {}) {
   if (eventName === 'did-turn-end' || eventName === 'did-native-recovery' || eventName === 'did-session-archived') {
     return true;
   }
   if (eventName === 'did-task-state-changed') {
-    const status = String(data.status || data.state || '').trim().toLowerCase();
+    const stateObj = data && typeof data.state === 'object' && data.state !== null ? data.state : null;
+    const status = extractTaskStateStatus(data);
     return Boolean(
       data.archived === true ||
+      stateObj?.archived === true ||
       status === 'archived' ||
       status === 'completed' ||
       status === 'done' ||
@@ -1689,10 +1687,10 @@ async function handleRequest(request) {
         } else if (params.name === 'did-turn-end') {
           recordInteractiveActivity(data.sessionId, 'turn-end', { running: false, workdir: data.workdir || '', title: data.title || '' });
         } else if (params.name === 'did-task-state-changed') {
-          const stName = String(data.state || data.status || '').toLowerCase();
+          const stName = extractTaskStateStatus(data);
           if (stName === 'running' || stName === 'working' || stName === 'streaming') {
             recordInteractiveActivity(data.sessionId, 'task-running', { running: true, workdir: data.workdir || '', title: data.title || '' });
-          } else if (lastInteractiveActivity.sessionId === data.sessionId && ['completed', 'done', 'idle', 'error', 'failed', 'cancelled', 'canceled', 'aborted', 'archived'].includes(stName)) {
+          } else if (lastInteractiveActivity.sessionId === data.sessionId && ['completed', 'done', 'idle', 'error', 'failed', 'cancelled', 'canceled', 'aborted', 'stopped', 'terminated', 'archived'].includes(stName)) {
             lastInteractiveActivity = { ...lastInteractiveActivity, running: false };
           }
         }

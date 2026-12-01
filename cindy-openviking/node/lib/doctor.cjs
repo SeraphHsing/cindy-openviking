@@ -5,6 +5,17 @@ const { getSystemStatus, getSession } = require('./ov-http.cjs');
 
 const WORKSPACE_PEER_HINT = '{"version": 1, "peer": {"id": "my-project"}}';
 
+function sanitizePeerSource(source) {
+  const raw = String(source || '').trim();
+  if (!raw) return 'none';
+  if (raw.startsWith('file:')) {
+    const normalized = raw.slice(5).replace(/\\/g, '/');
+    const tail = normalized.split('/').filter(Boolean).slice(-2).join('/');
+    return tail ? `workspace-config (${tail})` : 'workspace-config';
+  }
+  return raw;
+}
+
 async function buildDoctorReport({
   cfg,
   peerInfo,
@@ -90,17 +101,18 @@ async function buildDoctorReport({
     });
   }
 
+  const safePeerSource = sanitizePeerSource(peerInfo?.source);
   if (peerInfo && peerInfo.peerId) {
     findings.push({
       level: 'ok',
       area: 'workspace',
-      message: `工作区 peerId="${peerInfo.peerId}"（来源：${peerInfo.source}）。`,
+      message: `工作区 peerId="${peerInfo.peerId}"（来源：${safePeerSource}）。`,
     });
   } else {
     findings.push({
       level: 'info',
       area: 'workspace',
-      message: `当前未解析到工作区 peerId（来源：${peerInfo?.source || 'none'}），记忆落在用户级全局空间。如需固定项目标识可创建 .openviking/config.json：${WORKSPACE_PEER_HINT}`,
+      message: `当前未解析到工作区 peerId（来源：${safePeerSource}），记忆落在用户级全局空间。如需固定项目标识可创建 .openviking/config.json：${WORKSPACE_PEER_HINT}`,
     });
   }
 
@@ -169,7 +181,9 @@ async function buildDoctorReport({
       sendIdentityHeaders: cfg.sendIdentityHeaders,
       resolvedSpace: prewarm?.space || '',
     },
-    workspace: peerInfo || { peerId: '', source: 'none', root: '' },
+    workspace: peerInfo
+      ? { peerId: peerInfo.peerId || '', source: safePeerSource }
+      : { peerId: '', source: 'none' },
     config: {
       endpoint: cfg.endpoint,
       recallEnabled: cfg.recallEnabled,

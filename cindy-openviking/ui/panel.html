@@ -1157,12 +1157,25 @@ pre.viewer {
       pill.append(dot, label);
     }
 
+    function setRemoteSubscription(peerId, subscribe) {
+      const target = String(peerId || '').trim();
+      if (!target) return;
+      void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: target, subscribe: Boolean(subscribe) }).catch(() => {});
+    }
+
+    function formatDevicePillLabel(icon, name, status) {
+      const emoji = status?.emoji || '';
+      const queueCount = Number(status?.queueCount) || 0;
+      const suffix = (emoji ? ` ${emoji}` : '') + (queueCount > 0 ? ` · ${queueCount}` : '');
+      return `${icon} ${name}${suffix}`;
+    }
+
     function renderDeviceBar() {
       const bar = $('#device-bar');
       const peers = Array.isArray(state?.deviceSync?.peers) ? state.deviceSync.peers : knownPeers;
       if (Array.isArray(state?.deviceSync?.peers)) knownPeers = state.deviceSync.peers;
       const showFollowControl = !getBoundTaskSessionId();
-      if (!selectedPeerId && peers.length === 0 && !showFollowControl) {
+      if (!selectedPeerId && peers.length === 0) {
         bar.classList.add('hidden');
         bar.innerHTML = '';
         return;
@@ -1171,12 +1184,14 @@ pre.viewer {
       bar.innerHTML = '';
 
       if (peers.length > 0 || selectedPeerId) {
+        const localStatus = state?.deviceSync?.localStatus || null;
         const localBtn = document.createElement('button');
         localBtn.type = 'button';
         localBtn.role = 'tab';
         localBtn.setAttribute('aria-selected', String(!selectedPeerId));
         localBtn.className = 'device-pill' + (!selectedPeerId ? ' active' : '');
-        localBtn.textContent = '💻 本机';
+        localBtn.textContent = formatDevicePillLabel('💻', '本机', localStatus);
+        if (localStatus?.text) localBtn.title = `本机 · ${localStatus.text}`;
         localBtn.onclick = () => {
           browsePaused = true;
           void selectPeer('', '');
@@ -1192,7 +1207,8 @@ pre.viewer {
           btn.role = 'tab';
           btn.setAttribute('aria-selected', String(isCurrent));
           btn.className = 'device-pill' + (isCurrent ? ' active' : '');
-          btn.textContent = `🖥️ ${p.deviceName}`;
+          btn.textContent = formatDevicePillLabel('🖥️', p.deviceName, p.status);
+          if (p.status?.text) btn.title = `${p.deviceName} · ${p.status.text}`;
           btn.onclick = () => {
             browsePaused = true;
             void selectPeer(p.deviceId, p.deviceName);
@@ -1419,14 +1435,14 @@ pre.viewer {
       const peerChanged = nextPeerId !== selectedPeerId;
       if (peerChanged) {
         cancelWatchPanelState();
+        const prevPeerId = selectedPeerId;
+        if (prevPeerId) setRemoteSubscription(prevPeerId, false);
         selectedPeerId = nextPeerId;
         selectedPeerName = nextPeerName;
         panelRevision = '';
         repoLoadedOnce = false;
         lastKnownHealth = null;
-        if (selectedPeerId) {
-          void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
-        }
+        if (selectedPeerId) setRemoteSubscription(selectedPeerId, true);
       }
       selectedSessionId = nextSessionId;
       selectedSessionTitle = candidate.title || nextSessionId;
@@ -1476,9 +1492,7 @@ pre.viewer {
       if (peerId === selectedPeerId) return;
       cancelWatchPanelState();
       const prevPeerId = selectedPeerId;
-      if (prevPeerId) {
-        void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: prevPeerId, subscribe: false }).catch(() => {});
-      }
+      if (prevPeerId) setRemoteSubscription(prevPeerId, false);
       selectedPeerId = peerId || '';
       selectedPeerName = peerName || '';
       selectedSessionId = '';
@@ -1492,7 +1506,7 @@ pre.viewer {
       updateScopeLine(app.getHostContext() ?? {});
       renderDeviceBar();
       if (selectedPeerId) {
-        void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
+        setRemoteSubscription(selectedPeerId, true);
         switchTab('sessions');
       } else if (isDashboardMode()) {
         switchTab('sessions');
@@ -2891,14 +2905,14 @@ pre.viewer {
           const peerChanged = targetPeerId !== selectedPeerId;
           if (peerChanged) {
             cancelWatchPanelState();
+            const prevPeerId = selectedPeerId;
+            if (prevPeerId) setRemoteSubscription(prevPeerId, false);
             selectedPeerId = targetPeerId;
             selectedPeerName = targetPeerName;
             panelRevision = '';
             repoLoadedOnce = false;
             lastKnownHealth = null;
-            if (selectedPeerId) {
-              void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
-            }
+            if (selectedPeerId) setRemoteSubscription(selectedPeerId, true);
           }
           selectedSessionId = targetSid;
           selectedSessionTitle = targetSid;
@@ -2934,9 +2948,7 @@ pre.viewer {
       void watchPanelState();
     }, { signal: lifetime.signal });
     app.onteardown = async () => {
-      if (selectedPeerId) {
-        void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: false }).catch(() => {});
-      }
+      if (selectedPeerId) setRemoteSubscription(selectedPeerId, false);
       lifetime.abort();
       return {};
     };
@@ -2979,9 +2991,7 @@ pre.viewer {
           selectedSessionTitle = selectedSessionId;
           selectedSessionWorkdir = '';
           clearSessionScopedState({ clearHealth: Boolean(selectedPeerId) });
-          if (selectedPeerId) {
-            void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
-          }
+          if (selectedPeerId) setRemoteSubscription(selectedPeerId, true);
           autoFocused = Boolean(selectedSessionId || selectedPeerId);
         }
         if (!autoFocused && autoFollow) {
@@ -3014,9 +3024,7 @@ pre.viewer {
               selectedSessionTitle = String(savedSel.sessionTitle || selectedSessionId).trim();
               selectedSessionWorkdir = String(savedSel.sessionWorkdir || '').trim();
               clearSessionScopedState({ clearHealth: Boolean(selectedPeerId) });
-              if (selectedPeerId) {
-                void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
-              }
+              if (selectedPeerId) setRemoteSubscription(selectedPeerId, true);
               autoFocused = true;
             }
           }
