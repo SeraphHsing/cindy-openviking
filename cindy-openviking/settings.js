@@ -133,7 +133,17 @@
       $('user').value = typeof cfg.user === 'string' ? cfg.user : '';
       $('send-identity').checked = (cfg.send_identity_headers ?? cfg.sendIdentityHeaders) === true;
       $('recall-rewrite').checked = (cfg.recall_rewrite ?? cfg.recallRewrite) === true;
-      $('native-footer').checked = cfg.native_footer !== false;
+      const mode = typeof cfg.footer_mode === 'string' && ['inline', 'native', 'off'].includes(cfg.footer_mode)
+        ? cfg.footer_mode
+        : (cfg.native_footer === false ? 'off' : 'inline');
+      if (typeof document.querySelectorAll === 'function') {
+        for (const radio of document.querySelectorAll('input[name="footer-mode"]')) {
+          radio.checked = radio.value === mode;
+        }
+      }
+      if ($('show-nav-status')) $('show-nav-status').checked = cfg.show_nav_status !== false;
+      if ($('show-sidebar-status')) $('show-sidebar-status').checked = cfg.show_sidebar_status !== false;
+      if ($('show-titlebar-button')) $('show-titlebar-button').checked = cfg.show_titlebar_button !== false;
       $('prompt-disclosure').checked = cfg.prompt_disclosure === true;
       return cfg;
     } catch {
@@ -499,13 +509,21 @@
     const btn = $('save-kv');
     btn.disabled = true;
     try {
+      const checkedFooterRadio = typeof document.querySelector === 'function'
+        ? document.querySelector('input[name="footer-mode"]:checked')
+        : null;
+      const footerMode = checkedFooterRadio?.value || 'inline';
       await saveKvPatch({
         endpoint: $('endpoint').value.trim() || DEFAULT_ENDPOINT,
         account: $('account').value.trim(),
         user: $('user').value.trim(),
         send_identity_headers: $('send-identity').checked,
         recall_rewrite: $('recall-rewrite').checked,
-        native_footer: $('native-footer').checked,
+        footer_mode: footerMode,
+        native_footer: footerMode === 'native',
+        show_nav_status: $('show-nav-status') ? $('show-nav-status').checked : true,
+        show_sidebar_status: $('show-sidebar-status') ? $('show-sidebar-status').checked : true,
+        show_titlebar_button: $('show-titlebar-button') ? $('show-titlebar-button').checked : true,
         prompt_disclosure: $('prompt-disclosure').checked,
       });
       setStatus('✓ 服务地址与配置参数已保存。', 'ok');

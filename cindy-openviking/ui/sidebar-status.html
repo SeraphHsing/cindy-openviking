@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenViking 多设备状态</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --ov-fg: rgba(15, 23, 42, 0.92);
+  --ov-muted: rgba(15, 23, 42, 0.60);
+  --ov-card: rgba(255, 255, 255, 0.56);
+  --ov-card-hover: rgba(15, 23, 42, 0.06);
+  --ov-border: rgba(15, 23, 42, 0.11);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ov-fg: rgba(244, 244, 245, 0.92);
+    --ov-muted: rgba(244, 244, 245, 0.62);
+    --ov-card: rgba(255, 255, 255, 0.04);
+    --ov-card-hover: rgba(255, 255, 255, 0.09);
+    --ov-border: rgba(255, 255, 255, 0.11);
+  }
+}
+:root[data-theme="light"] {
+  --ov-fg: rgba(15, 23, 42, 0.92);
+  --ov-muted: rgba(15, 23, 42, 0.60);
+  --ov-card: rgba(255, 255, 255, 0.56);
+  --ov-card-hover: rgba(15, 23, 42, 0.06);
+  --ov-border: rgba(15, 23, 42, 0.11);
+}
+:root[data-theme="dark"] {
+  --ov-fg: rgba(244, 244, 245, 0.92);
+  --ov-muted: rgba(244, 244, 245, 0.62);
+  --ov-card: rgba(255, 255, 255, 0.04);
+  --ov-card-hover: rgba(255, 255, 255, 0.09);
+  --ov-border: rgba(255, 255, 255, 0.11);
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  background: transparent;
+}
+body {
+  padding: 6px 8px 8px;
+  font: 12px/1.4 var(--font-sans, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
+  color: var(--ov-fg);
+  -webkit-font-smoothing: antialiased;
+}
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.top-label {
+  font-size: 11px;
+  color: var(--ov-muted);
+}
+.mini-btn {
+  font: inherit;
+  font-size: 11px;
+  color: var(--ov-muted);
+  background: transparent;
+  border: 1px solid var(--ov-border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+.mini-btn:hover { color: var(--ov-fg); background: var(--ov-card-hover); }
+.mini-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.dev {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--ov-fg);
+  background: var(--ov-card);
+  border: 1px solid var(--ov-border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.dev:hover { background: var(--ov-card-hover); }
+.dev-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dev-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dev-state {
+  font-size: 11px;
+  color: var(--ov-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dev-state.ok { color: #22c55e; }
+.dev-state.warn { color: #f59e0b; }
+.dev-state.fail { color: #f87171; }
+.dev-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ov-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot.ok { background: #22c55e; }
+.dot.warn { background: #f59e0b; }
+.dot.fail { background: #ef4444; }
+.dot.pending { background: #9ca3af; }
+</style>
+<body>
+  <div class="top">
+    <span id="summary-label" class="top-label">多设备实时状态</span>
+    <button id="refresh-btn" class="mini-btn" type="button">刷新</button>
+  </div>
+  <div id="device-list" class="list"></div>
+
+  <script type="module">
+    import { App } from '@modelcontextprotocol/ext-apps';
+    const app = new App({ name: 'OpenViking 多设备状态', version: '1.0.0' }, {}, { autoResize: true });
+    const lifetime = new AbortController();
+    const $ = (id) => document.getElementById(id);
+
+    function detectDarkFromVar(bg) {
+      if (!bg || typeof bg !== 'string') return null;
+      const hex = bg.trim().match(/^#([0-9a-f]{6})$/i);
+      if (hex) {
+        const v = parseInt(hex[1], 16);
+        return (0.299 * ((v >> 16) & 255) + 0.587 * ((v >> 8) & 255) + 0.114 * (v & 255)) < 140;
+      }
+      const rgb = bg.trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+      if (rgb) return (0.299 * Number(rgb[1]) + 0.587 * Number(rgb[2]) + 0.114 * Number(rgb[3])) < 140;
+      return null;
+    }
+
+    function applyTheme(ctx) {
+      let dark = null;
+      if (ctx?.theme === 'dark') dark = true;
+      else if (ctx?.theme === 'light') dark = false;
+      const vars = ctx?.styles?.variables;
+      if (vars && typeof vars === 'object') {
+        for (const [k, v] of Object.entries(vars)) {
+          if (typeof v === 'string' && k.startsWith('--')) {
+            document.documentElement.style.setProperty(k, v);
+          }
+        }
+        if (dark === null) dark = detectDarkFromVar(vars['--color-background-primary'] || vars['--surface']);
+      }
+      if (dark === null) dark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+      const resolved = dark ? 'dark' : 'light';
+      document.documentElement.dataset.theme = resolved;
+      document.documentElement.style.colorScheme = resolved;
+    }
+
+    async function callTool(name, args) {
+      const res = await app.callServerTool(
+        { name, arguments: args },
+        { timeout: 15000, maxTotalTimeout: 15000, signal: lifetime.signal },
+      );
+      if (res?.isError) {
+        const txt = res.content?.find((b) => b.type === 'text')?.text || '加载失败';
+        throw new Error(txt);
+      }
+      if (res?.structuredContent !== undefined) return res.structuredContent;
+      const txt = res?.content?.find((b) => b.type === 'text')?.text || '{}';
+      try { return JSON.parse(txt); } catch { return {}; }
+    }
+
+    function describeDeviceState(summary) {
+      const s = summary || {};
+      const attention = (Number(s.heldMessages) || 0) + (Number(s.pausedMessages) || 0);
+      const pending = Number(s.activePendingMessages ?? s.pendingMessages) || 0;
+      if (s.working) return { dot: 'warn', cls: 'warn', text: '工作中 ⏳' };
+      if (s.connected === false) return { dot: 'fail', cls: 'fail', text: '未连通' };
+      if (s.connected === true) {
+        if (attention > 0) return { dot: 'warn', cls: 'warn', text: `待处理 ${attention}` };
+        if (pending > 0) return { dot: 'ok', cls: 'ok', text: `待传 ${pending}` };
+        return { dot: 'ok', cls: 'ok', text: '已连接' };
+      }
+      return { dot: 'pending', cls: '', text: '待检测' };
+    }
+
+    function render(data) {
+      const list = $('device-list');
+      list.innerHTML = '';
+      const entries = [];
+      if (data?.local) {
+        entries.push({
+          peerId: '',
+          icon: '💻',
+          name: data.local.name || '本机',
+          summary: data.local.summary,
+          activeHint: data.local.activeHint,
+        });
+      }
+      for (const peer of data?.peers || []) {
+        entries.push({
+          peerId: peer.deviceId || '',
+          icon: '🖥️',
+          name: peer.deviceName || (peer.deviceId || '').slice(0, 8),
+          summary: peer.summary,
+          activeHint: peer.activeHint,
+        });
+      }
+      $('summary-label').textContent = entries.length > 1 ? `已连接 ${entries.length} 台设备` : '本机状态';
+      for (const item of entries) {
+        const st = describeDeviceState(item.summary);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'dev';
+        const head = document.createElement('div');
+        head.className = 'dev-head';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'dev-name';
+        const dot = document.createElement('span');
+        dot.className = 'dot ' + st.dot;
+        const label = document.createElement('span');
+        label.textContent = `${item.icon} ${item.name}`;
+        nameEl.append(dot, label);
+        const stateEl = document.createElement('span');
+        stateEl.className = 'dev-state ' + st.cls;
+        stateEl.textContent = st.text;
+        head.append(nameEl, stateEl);
+        btn.appendChild(head);
+
+        const activeTitle = String(item.activeHint?.title || '').trim();
+        if (activeTitle) {
+          const sub = document.createElement('div');
+          sub.className = 'dev-sub';
+          sub.textContent = (item.activeHint?.running ? '▶ ' : '最近：') + activeTitle;
+          btn.appendChild(sub);
+        }
+
+        btn.onclick = () => {
+          void callTool('cindy.ui.open', {
+            viewId: 'ov-global',
+            input: {
+              peerId: item.peerId || '',
+              peerName: item.name || '',
+              sessionId: item.activeHint?.sessionId || '',
+            },
+          }).catch(() => {});
+        };
+        list.appendChild(btn);
+      }
+    }
+
+    let refreshInFlight = false;
+    async function refresh(forcePeers = false) {
+      if (refreshInFlight || lifetime.signal.aborted) return;
+      refreshInFlight = true;
+      $('refresh-btn').disabled = true;
+      try {
+        const data = await callTool('ui_memory_action', {
+          action: 'multi_device_summary',
+          subscribe: true,
+          ...(forcePeers ? { recursive: true } : {}),
+        });
+        if (!lifetime.signal.aborted) render(data);
+      } catch (err) {
+        $('summary-label').textContent = '刷新失败：' + (err?.message || '未知错误');
+      } finally {
+        refreshInFlight = false;
+        if (!lifetime.signal.aborted) $('refresh-btn').disabled = false;
+      }
+    }
+
+    $('refresh-btn').onclick = () => void refresh(true);
+    app.onhostcontextchanged = () => applyTheme(app.getHostContext() ?? {});
+    app.onteardown = async () => {
+      lifetime.abort();
+      return {};
+    };
+
+    try {
+      await app.connect();
+      applyTheme(app.getHostContext() ?? {});
+      await refresh(true);
+      const timer = setInterval(() => {
+        if (!document.hidden && !lifetime.signal.aborted) void refresh(false);
+      }, 25000);
+      lifetime.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+    } catch {}
+  </script>
+</body>
+</html>

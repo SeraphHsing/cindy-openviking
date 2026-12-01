@@ -505,7 +505,8 @@ class RecallManager {
         ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
       };
 
-      const res = await searchContext(cfg, searchBody, peerId, Math.max(350, reqTimeout));
+      const primaryBudget = Math.max(350, reqTimeout - 200);
+      const res = await searchContext(cfg, searchBody, peerId, primaryBudget);
       if (this.invalidateOnAuthError(cfg, res)) return { action: 'allow', blocks: [], audit: null };
       if (res.ok && res.result) {
         source = 'search';
@@ -570,6 +571,14 @@ class RecallManager {
       }
     } else {
       fallbackUsed = reqTimeout < 380 ? 'budget-guard' : 'short-query';
+      if (fallbackUsed === 'budget-guard' && query.length >= 2) {
+        const cached = this.getValidCache(cacheKey);
+        if (cached) {
+          source = 'cache-6h';
+          items = cached.items || [];
+          renderedText = cached.renderedText || '';
+        }
+      }
     }
 
     const blocks = [];
@@ -642,6 +651,7 @@ class RecallManager {
       blockChars: totalChars,
       estimatedTokens: estimateTokens(blocks.map((b) => b.text).join('\n')),
       hasProfile: Boolean(prewarmEntry && prewarmEntry.blockText),
+      memoryDelivered: Boolean(sentMemory),
       queryPreview: query.slice(0, 140),
       items: normalizedItems,
     };

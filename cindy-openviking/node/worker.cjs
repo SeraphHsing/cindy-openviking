@@ -85,53 +85,148 @@ function recordToolUsage(params, result) {
   if (turnToolUsage.size > 500) turnToolUsage.delete(turnToolUsage.keys().next().value);
 }
 
-async function findFinalReply(data, createdAt) {
-  if (!data.messageId || !Number.isFinite(createdAt) || typeof globalThis.cindy?.host?.call !== 'function') return null;
+const pendingAssistantFooterMsg = new Map();
+const inlineFooterAuditTs = new Map();
+const lastComputedFooterBySession = new Map();
+
+function buildTurnFooterTitle(audit, usage, replyText = '') {
+  const hasAudit = Boolean(audit);
+  const hasToolUsage = Boolean(usage && (usage.reads > 0 || usage.writes > 0));
+  if (!hasAudit && !hasToolUsage) return '';
+
+  const sections = [];
+  const items = Array.isArray(audit?.items) ? audit.items : [];
+  const submittedCount = items.filter((item) => item.injection === 'submitted').length;
+  const deliveredCount = submittedCount > 0
+    ? submittedCount
+    : (audit?.memoryDelivered ? (items.filter((item) => item.injection !== 'budget').length || Number(audit.count) || 0) : 0);
+  const cited = items.filter((item) => mentionsUri(replyText, item.uri)).length;
+
+  if (deliveredCount > 0) {
+    if (audit?.fallbackUsed === 'cache-6h' || audit?.source === 'cache-6h') {
+      sections.push(`缓存兜底 ${deliveredCount} 条`);
+    } else {
+      sections.push(`注入 ${deliveredCount} 条`);
+    }
+  } else if (hasAudit) {
+    if (audit.fallbackUsed === 'budget-guard') {
+      sections.push(audit.hasProfile ? '超时降级 · 仅画像' : '超时跳过');
+    } else if (audit.fallbackUsed === 'short-query') {
+      sections.push(audit.hasProfile ? '短词跳过 · 仅画像' : '短词跳过');
+    } else if (audit.error) {
+      sections.push(audit.hasProfile ? '检索失败 · 仅画像' : '检索失败');
+    } else if (audit.hasProfile) {
+      sections.push('仅画像');
+    } else {
+      sections.push('无相关记忆');
+    }
+  }
+
+  if (usage?.reads) sections.push(`读取 ${usage.reads} 次`);
+  if (cited) sections.push(`明确引用 ${cited} 条`);
+  if (usage?.writes) sections.push(`写入 ${usage.writes} 次`);
+
+  return sections.length > 0 ? 'OpenViking · ' + sections.join(' · ') : '';
+}
+
+async function findFinalReply(data, createdAt, { allowLatestFallback = false } = {}) {
+  if (!data?.sessionId || typeof globalThis.cindy?.host?.call !== 'function') return null;
   try {
-    const result = await globalThis.cindy.host.call('cindy_helper', 'get_chat_history', {
+    if (data.messageId && Number.isFinite(createdAt)) {
+      const result = await globalThis.cindy.host.call('cindy_helper', 'get_chat_history', {
+        session_ids: [data.sessionId], roles: ['assistant'],
+        from: new Date(createdAt).toISOString(), to: new Date(createdAt + 1).toISOString(), limit: 20, order: 'desc',
+        include_rewound: false, include_full_history: false,
+      });
+      if (result && !result.isError) {
+        const raw = result?.content?.find((block) => block.type === 'text')?.text;
+        const payload = result?.structuredContent || JSON.parse(raw || '{}');
+        const row = payload.messages?.find((entry) => entry.id === data.messageId);
+        if (row) {
+          const phase = row?.agentMeta?.assistantPhase;
+          const isFinal = phase ? phase === 'final_answer' : (row?.agentMeta?.turnCompleted === true || allowLatestFallback);
+          if (isFinal) return row;
+        }
+      }
+    }
+    if (!allowLatestFallback) return null;
+    const recent = await globalThis.cindy.host.call('cindy_helper', 'get_chat_history', {
       session_ids: [data.sessionId], roles: ['assistant'],
-      from: new Date(createdAt).toISOString(), to: new Date(createdAt + 1).toISOString(), limit: 20, order: 'desc',
+      limit: 3, order: 'desc',
       include_rewound: false, include_full_history: false,
     });
-    if (result?.isError) return null;
-    const raw = result?.content?.find((block) => block.type === 'text')?.text;
-    const payload = result?.structuredContent || JSON.parse(raw || '{}');
-    const row = payload.messages?.find((entry) => entry.id === data.messageId);
-    const phase = row?.agentMeta?.assistantPhase;
-    const isFinal = phase ? phase === 'final_answer' : row?.agentMeta?.turnCompleted === true;
-    return isFinal ? row : null;
+    if (!recent || recent.isError) return null;
+    const raw = recent?.content?.find((block) => block.type === 'text')?.text;
+    const payload = recent?.structuredContent || JSON.parse(raw || '{}');
+    const list = Array.isArray(payload.messages) ? payload.messages : [];
+    const matched = (data.messageId && list.find((entry) => entry.id === data.messageId)) || list[0];
+    if (!matched) return null;
+    const phase = matched?.agentMeta?.assistantPhase;
+    const isFinal = phase ? phase === 'final_answer' : (matched?.agentMeta?.turnCompleted !== false);
+    return isFinal ? matched : null;
   } catch {
     return null;
   }
 }
 
-async function finalizeReplyEvidence(data) {
+async function finalizeReplyEvidence(data, { fromTurnEnd = false } = {}) {
+  if (!data?.sessionId) return;
+  const sid = String(data.sessionId).trim();
   const createdAt = typeof data.createdAt === 'number' ? data.createdAt : Date.parse(data.createdAt);
-  const audit = recallManager.getAudit(data.sessionId);
-  const sameTurn = audit && !audit.replyObserved && createdAt >= (audit.startedAt || audit.ts);
-  const usage = turnToolUsage.get(data.sessionId);
-  if (!sameTurn && !usage) return;
-  const reply = await findFinalReply(data, createdAt);
+  if (!fromTurnEnd && data.messageId) {
+    pendingAssistantFooterMsg.set(sid, {
+      sessionId: sid,
+      messageId: data.messageId,
+      createdAt,
+      content: data.content,
+    });
+    if (pendingAssistantFooterMsg.size > 200) pendingAssistantFooterMsg.delete(pendingAssistantFooterMsg.keys().next().value);
+  }
+  const audit = recallManager.getAudit(sid);
+  const auditStamp = audit ? (audit.startedAt || audit.ts || 0) : 0;
+  const sameTurn = Boolean(audit && !audit.replyObserved && (!Number.isFinite(createdAt) || createdAt >= auditStamp));
+  const usage = turnToolUsage.get(sid);
+  const cachedFooter = lastComputedFooterBySession.get(sid);
+  const hasCachedFooter = Boolean(cachedFooter && cachedFooter.title && Date.now() - cachedFooter.at < 30000);
+  if (!sameTurn && !usage && !hasCachedFooter) return;
+
+  const reply = await findFinalReply(data, createdAt, { allowLatestFallback: fromTurnEnd });
   if (!reply) return;
 
+  pendingAssistantFooterMsg.delete(sid);
   // A new turn may have started while the history lookup was in flight.
-  if (usage && turnToolUsage.get(data.sessionId) === usage) turnToolUsage.delete(data.sessionId);
+  if (usage && turnToolUsage.get(sid) === usage) turnToolUsage.delete(sid);
   const replyText = extractTextFromCindyContent(reply.content ?? data.content);
   if (sameTurn) observeRecallReferences(audit, 'reply', [], replyText);
   if (!reply.clientId) return;
 
-  reportTurnFooter(data.sessionId, reply.clientId, sameTurn ? audit : null, usage, replyText);
+  const title = buildTurnFooterTitle(sameTurn ? audit : null, usage, replyText) || (hasCachedFooter ? cachedFooter.title : '');
+  if (title) {
+    lastComputedFooterBySession.delete(sid);
+    notifyHost('ov/turn-footer', { sessionId: sid, clientId: reply.clientId, title });
+  }
 }
 
-function reportTurnFooter(sessionId, clientId, audit, usage, replyText) {
-  const sections = [];
-  const injected = audit?.items.filter((item) => item.injection === 'submitted').length || 0;
-  const cited = audit?.items.filter((item) => mentionsUri(replyText, item.uri)).length || 0;
-  if (injected) sections.push(`注入 ${injected} 条`);
-  if (usage?.reads) sections.push(`读取 ${usage.reads} 次`);
-  if (cited) sections.push(`明确引用 ${cited} 条`);
-  if (usage?.writes) sections.push(`写入 ${usage.writes} 次`);
-  if (sections.length) notifyHost('ov/turn-footer', { sessionId, clientId, title: 'OpenViking · ' + sections.join(' · ') });
+function formatAssistantInlineFooter(sessionId, replyText = '') {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return '';
+  const audit = recallManager.getAudit(sid);
+  const auditStamp = audit ? (audit.startedAt || audit.ts || 0) : 0;
+  const freshAudit = audit && inlineFooterAuditTs.get(sid) !== auditStamp ? audit : null;
+  const usage = turnToolUsage.get(sid);
+  if (!freshAudit && !usage) return '';
+  if (freshAudit && !freshAudit.replyObserved) {
+    observeRecallReferences(freshAudit, 'reply', [], replyText);
+  }
+  const title = buildTurnFooterTitle(freshAudit, usage, replyText);
+  if (freshAudit) inlineFooterAuditTs.set(sid, auditStamp);
+  if (usage) turnToolUsage.delete(sid);
+  if (inlineFooterAuditTs.size > 500) inlineFooterAuditTs.delete(inlineFooterAuditTs.keys().next().value);
+  if (title) {
+    lastComputedFooterBySession.set(sid, { title, at: Date.now() });
+    if (lastComputedFooterBySession.size > 500) lastComputedFooterBySession.delete(lastComputedFooterBySession.keys().next().value);
+  }
+  return title;
 }
 
 let persistBuffer = {
@@ -1481,6 +1576,8 @@ async function handleRequest(request) {
       const cfg = currentConfig;
       const sessionId = String(params.sessionId || '').trim();
       turnToolUsage.delete(sessionId);
+      pendingAssistantFooterMsg.delete(sessionId);
+      lastComputedFooterBySession.delete(sessionId);
       if (sessionId) {
         recordInteractiveActivity(sessionId, 'recall', { running: true, workdir: params.workdir || '' });
       }
@@ -1566,8 +1663,10 @@ async function handleRequest(request) {
       const data = params.data || {};
       const persistCountBefore = persistMutationSeq;
       const replyEvidence = params.name === 'did-message-created' && data.role === 'assistant' && data.sessionId
-        ? finalizeReplyEvidence(data)
-        : null;
+        ? finalizeReplyEvidence(data, { fromTurnEnd: false })
+        : (params.name === 'did-turn-end' && data.sessionId && pendingAssistantFooterMsg.has(String(data.sessionId).trim())
+          ? finalizeReplyEvidence(pendingAssistantFooterMsg.get(String(data.sessionId).trim()), { fromTurnEnd: true })
+          : null);
       const sessionPolicy = data.sessionId ? getSessionPolicy(data.sessionId) : null;
       if (data.sessionId) {
         if (params.name === 'did-message-created' && String(data.role || '').toLowerCase() === 'user') {
@@ -1641,8 +1740,17 @@ async function handleRequest(request) {
     return { ok: true, updated };
   }
 
+  if (method === 'ov/format-assistant-footer') {
+    const title = formatAssistantInlineFooter(params.sessionId, params.replyText || '');
+    return { ok: true, title };
+  }
+
   if (method === 'ov/active-hint') {
-    return { ok: true, activeHint: getActiveHint(currentConfig) };
+    return {
+      ok: true,
+      activeHint: getActiveHint(currentConfig),
+      summary: buildStatusSummaryPayload(lastHealthSnapshot),
+    };
   }
 
   if (method === 'ov/wake-panel-waiters') {

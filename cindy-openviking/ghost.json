@@ -215,7 +215,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "assign_pending", "discard_pending", "set_session_policy", "create_status_page", "remote_subscribe", "discover_active"]
+            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "assign_pending", "discard_pending", "set_session_policy", "create_status_page", "remote_subscribe", "discover_active", "multi_device_summary"]
           },
           "sessionId": { "type": "string" },
           "workingDir": { "type": "string" },
@@ -243,7 +243,7 @@
   ],
   "subscribe": {
     "topics": ["message", "task-state", "turn", "session", "native-recovery"],
-    "hooks": ["will-compose-context", "will-search-memory", "will-tool-call", "did-tool-result"]
+    "hooks": ["will-compose-context", "will-search-memory", "will-tool-call", "did-tool-result", "will-assistant-message"]
   },
   "systemPrompt": [
     {
@@ -308,6 +308,17 @@
             "connectDomains": [],
             "resourceDomains": []
           }
+        },
+        {
+          "uri": "ui://cindy-openviking/sidebar-status",
+          "file": "ui/sidebar-status.html",
+          "initialHeight": 132,
+          "prefersBorder": false,
+          "hostFullscreenButton": false,
+          "csp": {
+            "connectDomains": [],
+            "resourceDomains": []
+          }
         }
       ],
       "tools": {
@@ -346,6 +357,12 @@
           "title": "OpenViking 状态",
           "resourceUri": "ui://cindy-openviking/popover",
           "scope": "task"
+        },
+        {
+          "id": "ov-sidebar-status",
+          "title": "OpenViking 多设备状态",
+          "resourceUri": "ui://cindy-openviking/sidebar-status",
+          "scope": "global"
         }
       ],
       "contributions": [
@@ -371,6 +388,19 @@
           "position": "sidebar.navigation",
           "view": "ov-global",
           "icon": "puzzle"
+        },
+        {
+          "id": "sidebar-status-ov",
+          "title": "OpenViking 状态",
+          "position": "sidebar.section",
+          "view": "ov-sidebar-status"
+        },
+        {
+          "id": "titlebar-ov",
+          "title": "OpenViking 状态",
+          "position": "window.titlebar",
+          "view": "ov-global",
+          "icon": "sparkles"
         },
         {
           "id": "settings-ov",
@@ -419,16 +449,42 @@
           "default": true
         },
         {
-          "id": "native_footer",
-          "title": "显示 OpenViking 原生尾注",
-          "description": "在助手回复下方显示本轮注入、读取、引用和写入计数。",
+          "id": "footer_mode",
+          "title": "回复末尾 OpenViking 脚注方式",
+          "description": "三端同步尾注会自动追加轻量尾注到回复末尾（NAS/Windows/手机同步可见）；仅本机原生脚注不改写正文，仅在本机任务显示。",
+          "type": "string",
+          "default": "inline",
+          "options": [
+            { "label": "三端同步尾注（推荐）", "value": "inline" },
+            { "label": "仅本机原生脚注", "value": "native" },
+            { "label": "关闭", "value": "off" }
+          ]
+        },
+        {
+          "id": "show_nav_status",
+          "title": "左侧导航显示 OpenViking 实时状态灯",
+          "description": "在左侧导航栏 OpenViking 入口上实时显示本机与在线远端节点的综合状态灯。",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "id": "show_sidebar_status",
+          "title": "左侧栏显示可折叠多设备状态区",
+          "description": "在左侧栏提供可折叠的迷你多设备状态区，展开查看本机与在线远端设备的各自状态。",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "id": "show_titlebar_button",
+          "title": "窗口顶栏显示 OpenViking 快捷图标",
+          "description": "在主窗与分离侧栏顶部标题栏显示常驻快捷按钮（悬停可看状态，点击打开全局面板）。",
           "type": "boolean",
           "default": true
         },
         {
           "id": "prompt_disclosure",
           "title": "在回复正文中请求披露 OpenViking 使用情况",
-          "description": "通过提示词请助手在正文末尾说明 OpenViking 使用情况。可与原生尾注同时开启。",
+          "description": "通过提示词请助手在正文末尾说明 OpenViking 使用情况（开启三端同步尾注时自动抑制以防重复）。",
           "type": "boolean",
           "default": false
         },

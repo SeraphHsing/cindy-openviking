@@ -625,6 +625,7 @@ async function main() {
       const discarded = await rehydratedPoison.discardPendingItem(savedPoison[0].msgKey);
       assert.equal(discarded.ok, true);
       assert.equal(rehydratedPoison.getSessionStats('sessPoison').sessionPendingMessages, 0);
+      assert.equal(sanitizeCapturedText('正文回复\n\n<sub>OpenViking · 注入 3 条 · 读取 1 次</sub>'), '正文回复');
     });
 
     await test('live spawned node/worker.cjs handles JSON-RPC + MCP proxy + UI state', async () => {
@@ -887,6 +888,24 @@ async function main() {
       const activeHintRes = await rpc('ov/active-hint', {});
       assert.equal(activeHintRes.ok, true);
       assert.equal(activeHintRes.activeHint.sessionId, 'policy-sess');
+      assert.equal(typeof activeHintRes.summary, 'object');
+
+      // Dual-track assistant footer formatting: delivered recall (even if injection==='unknown'), short-query status, and silent when untouched
+      const deliveredRecall = await rpc('ov/recall-context', { sessionId: 'footer-sess-1', text: 'How did we configure NAS Cindy?', budgetMs: 1400 });
+      await rpc('ov/record-recall-audit', { audit: deliveredRecall.audit });
+      const footer1 = await rpc('ov/format-assistant-footer', { sessionId: 'footer-sess-1', replyText: 'Normal answer.' });
+      assert.equal(footer1.ok, true);
+      assert.match(footer1.title, /^OpenViking · 注入 \d+ 条/);
+
+      const shortRecall = await rpc('ov/recall-context', { sessionId: 'footer-sess-short', text: '?', budgetMs: 1400 });
+      await rpc('ov/record-recall-audit', { audit: shortRecall.audit });
+      const footerShort = await rpc('ov/format-assistant-footer', { sessionId: 'footer-sess-short', replyText: 'Done.' });
+      assert.equal(footerShort.ok, true);
+      assert.match(footerShort.title, /^OpenViking · 短词跳过/);
+
+      const footerUntouched = await rpc('ov/format-assistant-footer', { sessionId: 'never-touched-sess', replyText: 'Hi.' });
+      assert.equal(footerUntouched.ok, true);
+      assert.equal(footerUntouched.title, '');
       const panelChangedBeforeWake = notifications.filter((n) => n.method === 'ov/panel-changed').length;
       const wakeRes = await rpc('ov/wake-panel-waiters', {});
       assert.equal(wakeRes.ok, true);
@@ -1255,6 +1274,9 @@ async function main() {
                   await new Promise((r) => setTimeout(r, harness.recallDelayMs));
                   return { ok: true, result: { action: 'context', blocks: [{ id: 'late', text: 'late' }] } };
                 }
+                if (method === 'ov/format-assistant-footer') {
+                  return { ok: true, result: { ok: true, title: harness.inlineFooterTitle ?? 'OpenViking · 注入 3 条' } };
+                }
                 if (method === 'ov/tool' || method === 'ov/ui-action') {
                   return { ok: true, result: { content: [{ type: 'text', text: 'ok' }] } };
                 }
@@ -1457,6 +1479,29 @@ async function main() {
       h1.hostSettings = { ...h1.hostSettings, recall_enabled: true };
       h1.recallDelayMs = 2500;
 
+      // Default footer_mode === 'inline': will-assistant-message appends footer, deduplicates, fails open on >15800 chars, and hides duplicate turn-ov
+      await hostHandler({
+        type: 'event', name: 'will-assistant-message', hookId: 'h-am-1',
+        data: { sessionId: 's-fast', text: '这是正文回复。' },
+      });
+      const am1 = sent.find((entry) => entry.hookId === 'h-am-1');
+      assert.equal(am1.action, 'rewrite');
+      assert.equal(am1.text, '这是正文回复。\n\n<sub>OpenViking · 注入 3 条</sub>');
+
+      await hostHandler({
+        type: 'event', name: 'will-assistant-message', hookId: 'h-am-dedup',
+        data: { sessionId: 's-fast', text: '已有尾注\n\n<sub>OpenViking · 注入 1 条</sub>' },
+      });
+      assert.equal(sent.find((entry) => entry.hookId === 'h-am-dedup').action, 'allow');
+
+      await hostHandler({
+        type: 'event', name: 'will-assistant-message', hookId: 'h-am-long',
+        data: { sessionId: 's-fast', text: 'x'.repeat(15850) },
+      });
+      assert.equal(sent.find((entry) => entry.hookId === 'h-am-long').action, 'allow');
+
+      // Switch to footer_mode === 'native' to verify native turn-ov visibility + persistence
+      h1.hostSettings = { ...h1.hostSettings, footer_mode: 'native' };
       await hostHandler({
         type: 'ui-consumers',
         consumers: [{ id: 'turn-ov', sessionId: 's-fast', clientId: 'reply-1' }],
@@ -1470,7 +1515,22 @@ async function main() {
       await new Promise((r) => setTimeout(r, 20));
       assert.ok(footerStore.has(JSON.stringify(['s-fast', 'reply-1'])));
 
-      h1.hostSettings = { ...h1.hostSettings, native_footer: false, prompt_disclosure: true };
+      // In native mode, will-assistant-message does not rewrite
+      await hostHandler({
+        type: 'event', name: 'will-assistant-message', hookId: 'h-am-native',
+        data: { sessionId: 's-fast', text: '原生模式不改写' },
+      });
+      assert.equal(sent.find((entry) => entry.hookId === 'h-am-native').action, 'allow');
+
+      // Global indicators respect show_nav_status / show_sidebar_status / show_titlebar_button toggles
+      h1.hostSettings = { ...h1.hostSettings, show_nav_status: false, show_sidebar_status: false, show_titlebar_button: false };
+      await hostHandler({ type: 'ui-consumers', consumers: [] });
+      assert.equal(badgeTitles.filter((e) => e.id === 'nav-ov').at(-1).title, 'OpenViking');
+      assert.equal(badgeTitles.filter((e) => e.id === 'sidebar-status-ov').at(-1).visible, false);
+      assert.equal(badgeTitles.filter((e) => e.id === 'titlebar-ov').at(-1).visible, false);
+      h1.hostSettings = { ...h1.hostSettings, show_nav_status: true, show_sidebar_status: true, show_titlebar_button: true };
+
+      h1.hostSettings = { ...h1.hostSettings, footer_mode: undefined, native_footer: false, prompt_disclosure: true };
       await hostHandler({
         type: 'ui-consumers',
         consumers: [{ id: 'turn-ov', sessionId: 's-fast', clientId: 'reply-1' }],
@@ -1482,6 +1542,8 @@ async function main() {
       });
       const disclosure = sent.find((entry) => entry.hookId === 'h-disclosure');
       assert.deepEqual(Array.from(disclosure.blocks, (block) => block.id), ['openviking-disclosure']);
+      const timeoutAuditRpc = rpcCalls.findLast((c) => c.method === 'ov/record-recall-audit');
+      assert.equal(timeoutAuditRpc.params.audit.estimatedTokens, 0);
 
       // 3. Cindy delivers node-notification as { type: 'event', name: 'node-notification', method, params }
       const batchesBeforeSession = dbBatches.length;
@@ -1581,6 +1643,7 @@ async function main() {
 
       // 5. Simulated restart hydrates persisted ov_turn_footers & flushes early startup footers
       const h2 = createMainHarness({ execDelayMs: 30 });
+      h2.hostSettings = { ...h2.hostSettings, footer_mode: 'native' };
       await h2.hostHandler({
         type: 'ui-consumers',
         consumers: [{ id: 'turn-ov', sessionId: 's-fast', clientId: 'reply-1' }],
@@ -1695,7 +1758,7 @@ async function main() {
         const contributions = [];
         const wakeCalls = [];
         const kv = { endpoint: mock.baseUrl };
-        const state = { hostHandler: null, peers: peerList, sendSyncToPeer: null };
+        const state = { hostHandler: null, peers: peerList, sendSyncToPeer: null, settings: kv };
         const sandbox = {
           URL,
           TextEncoder,
@@ -2015,7 +2078,9 @@ async function main() {
       await new Promise((r) => setTimeout(r, 950));
       assert.ok(localNode.wakeCalls.length > wakesBefore, 'interactive remote push should wake local panel waiters');
 
-      // 7. Remote turn.footer live push + historical lookup on ui-consumers
+      // 7. Remote turn.footer live push + historical lookup on ui-consumers (native mode) + multi_device_summary global nav dot
+      localNode.state.settings.footer_mode = 'native';
+      await localNode.state.hostHandler({ type: 'ui-consumers', consumers: [] });
       await remoteNode.state.hostHandler({
         type: 'node-notification',
         method: 'ov/turn-footer',
@@ -2043,6 +2108,28 @@ async function main() {
       const lookedUpFooter = localNode.contributions.find((c) => c.id === 'turn-ov' && c.target?.clientId === 'msg-old-1' && c.value.visible);
       assert.ok(lookedUpFooter, 'ui-consumers missing footer should be pulled from remote peer');
       assert.equal(lookedUpFooter.value.title, 'OpenViking · 注入 3 条');
+
+      // 8. multi_device_summary aggregates local + remote status and drives nav-ov / titlebar-ov / sidebar-status-ov
+      await remoteNode.state.hostHandler({
+        type: 'node-notification',
+        method: 'ov/status-summary',
+        params: { connected: true, working: true, pendingMessages: 2, heldMessages: 0, pausedMessages: 0 },
+      });
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'multi-summary-1',
+        tool: 'ui_memory_action',
+        args: { action: 'multi_device_summary', recursive: true },
+      });
+      const multiRes = localNode.sent.find((m) => m.callId === 'multi-summary-1').result.structuredContent;
+      assert.equal(multiRes.ok, true);
+      assert.equal(multiRes.peers.length, 1);
+      assert.equal(multiRes.peers[0].summary.connected, true);
+      assert.equal(multiRes.peers[0].summary.working, true);
+      const navLatest = localNode.contributions.filter((c) => c.id === 'nav-ov').at(-1);
+      assert.equal(navLatest.value.title, 'OpenViking ⏳');
+      const titlebarLatest = localNode.contributions.filter((c) => c.id === 'titlebar-ov').at(-1);
+      assert.match(titlebarLatest.value.title, /Remote-Workstation 工作中/);
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

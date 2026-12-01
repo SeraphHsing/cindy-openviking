@@ -301,6 +301,10 @@ input, select, textarea, button {
   max-width: 100%;
   transition: background-color .15s ease, border-color .15s ease, opacity .15s ease;
 }
+select option {
+  background-color: var(--ov-modal-bg);
+  color: var(--ov-fg);
+}
 input::placeholder, textarea::placeholder { color: var(--ov-muted); opacity: 0.72; }
 textarea { width: 100%; min-height: 68px; resize: vertical; }
 button { cursor: pointer; font-weight: 500; background: var(--ov-btn-bg); }
@@ -1539,7 +1543,7 @@ pre.viewer {
         : ['未触发', '当前对话还没有召回记录。自动召回会在发送用户消息时尝试触发。'];
       const boxes = [
         ['召回模式', modeLabel, modeHint],
-        ['命中 / Token', lr ? `${lr.count} 条 / ~${lr.estimatedTokens} tok` : '0 条'],
+        ['命中 / Token', lr ? `${lr.count} 条 / ~${Number(lr.estimatedTokens) || 0} tok` : '0 条'],
         ['Profile 预热', state.prewarm?.fetchedAt ? `就绪 (${state.prewarm.skillCount} 技能)` : '待预热'],
       ];
       for (const [k, v, hint] of boxes) {
@@ -2872,8 +2876,40 @@ pre.viewer {
     window.addEventListener('scroll', markScrolling, { passive: true, capture: true });
     window.addEventListener('wheel', markScrolling, { passive: true, capture: true });
 
+    let lastLaunchInputKey = '';
     app.onhostcontextchanged = () => {
       applyTheme(app.getHostContext() ?? {});
+      if (panelConnected && !getBoundTaskSessionId()) {
+        const nextInput = app.getHostContext()?.cindy?.input;
+        const inputKey = nextInput && typeof nextInput === 'object' ? JSON.stringify(nextInput) : '';
+        if (inputKey && inputKey !== lastLaunchInputKey && ('peerId' in nextInput || 'sessionId' in nextInput)) {
+          lastLaunchInputKey = inputKey;
+          const targetPeerId = String(nextInput.peerId || '').trim();
+          const targetPeerName = String(nextInput.peerName || (targetPeerId ? targetPeerId.slice(0, 8) : '')).trim();
+          const targetSid = String(nextInput.sessionId || '').trim();
+          const peerChanged = targetPeerId !== selectedPeerId;
+          if (peerChanged) {
+            cancelWatchPanelState();
+            selectedPeerId = targetPeerId;
+            selectedPeerName = targetPeerName;
+            panelRevision = '';
+            repoLoadedOnce = false;
+            lastKnownHealth = null;
+            if (selectedPeerId) {
+              void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
+            }
+          }
+          selectedSessionId = targetSid;
+          selectedSessionTitle = targetSid;
+          selectedSessionWorkdir = '';
+          browsePaused = Boolean(targetSid && !isMatchingActiveTarget(selectedPeerId, targetSid));
+          clearSessionScopedState({ clearHealth: peerChanged });
+          updateScopeLine(app.getHostContext() ?? {});
+          renderDeviceBar();
+          switchTab(targetSid ? 'recall' : 'sessions');
+          void refreshState(peerChanged, { fast: !peerChanged, silent: true });
+        }
+      }
       const scope = getStateScope();
       if (panelConnected && scope !== viewedScope) {
         draftReadSequence++;
@@ -2933,7 +2969,21 @@ pre.viewer {
       applyTheme(app.getHostContext() ?? {});
       let autoFocused = false;
       if (!getBoundTaskSessionId()) {
-        if (autoFollow) {
+        const launchInput = app.getHostContext()?.cindy?.input;
+        if (launchInput && typeof launchInput === 'object' && ('peerId' in launchInput || 'sessionId' in launchInput)) {
+          lastLaunchInputKey = JSON.stringify(launchInput);
+          selectedPeerId = String(launchInput.peerId || '').trim();
+          selectedPeerName = String(launchInput.peerName || (selectedPeerId ? selectedPeerId.slice(0, 8) : '')).trim();
+          selectedSessionId = String(launchInput.sessionId || '').trim();
+          selectedSessionTitle = selectedSessionId;
+          selectedSessionWorkdir = '';
+          clearSessionScopedState({ clearHealth: Boolean(selectedPeerId) });
+          if (selectedPeerId) {
+            void callTool('ui_memory_action', { action: 'remote_subscribe', peerId: selectedPeerId, subscribe: true }).catch(() => {});
+          }
+          autoFocused = Boolean(selectedSessionId || selectedPeerId);
+        }
+        if (!autoFocused && autoFollow) {
           try {
             const discovered = await callTool('ui_memory_action', { action: 'discover_active', subscribe: true });
             if (Array.isArray(discovered?.peers)) knownPeers = discovered.peers;

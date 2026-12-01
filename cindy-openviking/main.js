@@ -52,11 +52,23 @@ const deviceSyncWaitQueue = [];
 const remoteSubscribers = new Map();
 const remoteWatchState = new Map();
 const remoteActiveHints = new Map();
+const remotePeerSummaries = new Map();
 const remoteFooterLookupCache = new Map();
 let lastLocalInteractiveHint = null;
+let lastPublishedNavTitle = '';
+let lastPublishedTitlebarKey = '';
+let lastPublishedSidebarKey = '';
+let lastPeerSummaryPollAt = 0;
 let localEventSeq = 0;
 const turnFooterKey = ({ sessionId, clientId }) => JSON.stringify([sessionId, clientId]);
 const disclosureText = 'If this response actually relies on OpenViking memory or uses OpenViking tools, end with one short disclosure of what you read or used and what you wrote. In Chinese use “OpenViking：读取了什么 / 写入了什么”. Receiving unused recalled context alone does not require disclosure.';
+
+function resolveFooterMode(cfg = configCache) {
+  const explicit = String(cfg?.footer_mode || '').trim().toLowerCase();
+  if (explicit === 'inline' || explicit === 'native' || explicit === 'off') return explicit;
+  if (cfg?.native_footer === false) return 'off';
+  return 'inline';
+}
 
 function setTurnFooterEntry(key, title) {
   if (!key || !title) return;
@@ -72,12 +84,100 @@ function publishTurnFooter(target) {
   const title = turnFooters.get(turnFooterKey(target));
   return cindy.ui.updateContribution('turn-ov', () => ({
     title: title || 'OpenViking',
-    visible: configCache.native_footer !== false && Boolean(title),
+    visible: resolveFooterMode(configCache) === 'native' && Boolean(title),
   }), { sessionId: target.sessionId, clientId: target.clientId });
+}
+
+function describeSummaryDot(summary = {}) {
+  if (summary.working) return '⏳';
+  if (summary.connected === false) return '🔴';
+  if (summary.connected === true) {
+    const attention = (Number(summary.heldMessages) || 0) + (Number(summary.pausedMessages) || 0);
+    return attention > 0 ? '🟡' : '🟢';
+  }
+  return '⚪';
+}
+
+function describeSummaryText(summary = {}) {
+  if (summary.working) return '工作中';
+  if (summary.connected === false) return '未连通';
+  if (summary.connected === true) {
+    const attention = (Number(summary.heldMessages) || 0) + (Number(summary.pausedMessages) || 0);
+    const pending = Number(summary.activePendingMessages ?? summary.pendingMessages) || 0;
+    if (attention > 0) return `待处理 ${attention} 条`;
+    if (pending > 0) return `待传 ${pending} 条`;
+    return '已连接';
+  }
+  return '待检测';
+}
+
+function computeGlobalIndicatorMeta() {
+  const localEffective = {
+    ...statusSummary,
+    working: Boolean(statusSummary.working || localBusyCount > 0),
+  };
+  const now = Date.now();
+  const peerList = [];
+  for (const [peerId, entry] of remotePeerSummaries.entries()) {
+    if (!entry || (now - (entry.updatedAt || 0) > 180000)) continue;
+    peerList.push({ peerId, ...entry });
+  }
+  const allSummaries = [localEffective, ...peerList.map((p) => p.summary || {})];
+  let combinedDot = describeSummaryDot(localEffective);
+  if (allSummaries.some((s) => s.working)) {
+    combinedDot = '⏳';
+  } else if (allSummaries.some((s) => s.connected === false)) {
+    combinedDot = '🔴';
+  } else if (allSummaries.some((s) => (Number(s.heldMessages) || 0) + (Number(s.pausedMessages) || 0) > 0)) {
+    combinedDot = '🟡';
+  } else if (allSummaries.some((s) => s.connected === true)) {
+    combinedDot = '🟢';
+  }
+  const tooltipParts = [`本机 ${describeSummaryText(localEffective)}`];
+  for (const p of peerList.slice(0, 3)) {
+    tooltipParts.push(`${p.peerName || p.peerId.slice(0, 8)} ${describeSummaryText(p.summary)}`);
+  }
+  return {
+    combinedDot,
+    navTitle: configCache.show_nav_status !== false ? `OpenViking ${combinedDot}` : 'OpenViking',
+    titlebarVisible: configCache.show_titlebar_button !== false,
+    titlebarTitle: `OpenViking ${combinedDot} · ${tooltipParts.join(' · ')}`,
+    sidebarVisible: configCache.show_sidebar_status !== false,
+    sidebarTitle: `OpenViking 状态 ${combinedDot}`,
+  };
+}
+
+function updateGlobalIndicators(force = false) {
+  if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') return;
+  const meta = computeGlobalIndicatorMeta();
+  if (force || meta.navTitle !== lastPublishedNavTitle) {
+    lastPublishedNavTitle = meta.navTitle;
+    void cindy.ui.updateContribution('nav-ov', () => ({
+      title: meta.navTitle,
+      visible: true,
+    }));
+  }
+  const tbKey = JSON.stringify([meta.titlebarVisible, meta.titlebarTitle]);
+  if (force || tbKey !== lastPublishedTitlebarKey) {
+    lastPublishedTitlebarKey = tbKey;
+    void cindy.ui.updateContribution('titlebar-ov', () => ({
+      title: meta.titlebarTitle,
+      visible: meta.titlebarVisible,
+    }));
+  }
+  const sbKey = JSON.stringify([meta.sidebarVisible, meta.sidebarTitle]);
+  if (force || sbKey !== lastPublishedSidebarKey) {
+    lastPublishedSidebarKey = sbKey;
+    void cindy.ui.updateContribution('sidebar-status-ov', () => ({
+      title: meta.sidebarTitle,
+      visible: meta.sidebarVisible,
+    }));
+  }
 }
 
 function updateStatusbar(force = false) {
   if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') return;
+  updateGlobalIndicators(force);
   if (!force && statusBadgeTitle === lastPublishedBadgeTitle) return;
   lastPublishedBadgeTitle = statusBadgeTitle;
   return cindy.ui.updateContribution('statusbar-ov', () => ({
@@ -603,6 +703,13 @@ async function discoverActiveTarget({ subscribePeers = true } = {}) {
           { ok: false },
         );
         const hint = reply?.ok && reply.data?.ok ? reply.data.activeHint : null;
+        if (reply?.ok && reply.data?.ok && reply.data.summary && typeof reply.data.summary === 'object') {
+          remotePeerSummaries.set(peer.deviceId, {
+            peerName: peer.deviceName,
+            summary: reply.data.summary,
+            updatedAt: Date.now(),
+          });
+        }
         if (hint && hint.sessionId) {
           remoteActiveHints.set(peer.deviceId, {
             peerId: peer.deviceId,
@@ -619,9 +726,76 @@ async function discoverActiveTarget({ subscribePeers = true } = {}) {
         // ignore unreachable peer
       }
     }));
+    updateGlobalIndicators(false);
   }
   const { best, candidates } = pickBestActiveCandidate(localHint, peers, AUTO_FOLLOW_WINDOW_MS);
   return { ok: true, best, candidates, peers };
+}
+
+async function getMultiDeviceSummary({ refreshPeers = false, subscribe = true } = {}) {
+  const [localHint, syncStatus] = await Promise.all([
+    getLocalActiveHint(),
+    getDeviceSyncStatus(),
+  ]);
+  const peers = Array.isArray(syncStatus.peers) ? syncStatus.peers : [];
+  const now = Date.now();
+  const shouldPollPeers = syncStatus.supported && peers.length > 0 && (refreshPeers || now - lastPeerSummaryPollAt > 20000);
+  if (shouldPollPeers) {
+    lastPeerSummaryPollAt = now;
+    await Promise.all(peers.slice(0, 4).map(async (peer) => {
+      try {
+        const reply = await raceWithBudget(
+          sendDeviceSyncRequest(peer.deviceId, { op: 'active-hint', subscribe: Boolean(subscribe) }),
+          2500,
+          { ok: false },
+        );
+        if (reply?.ok && reply.data?.ok) {
+          if (reply.data.summary && typeof reply.data.summary === 'object') {
+            remotePeerSummaries.set(peer.deviceId, {
+              peerName: peer.deviceName,
+              summary: reply.data.summary,
+              updatedAt: Date.now(),
+            });
+          }
+          const hint = reply.data.activeHint;
+          if (hint && hint.sessionId) {
+            remoteActiveHints.set(peer.deviceId, {
+              peerId: peer.deviceId,
+              peerName: peer.deviceName,
+              sessionId: String(hint.sessionId).trim(),
+              title: String(hint.title || '').trim(),
+              workdir: String(hint.workdir || '').trim(),
+              at: Number(hint.at) || 0,
+              kind: String(hint.kind || 'activity'),
+              running: Boolean(hint.running),
+            });
+          }
+        }
+      } catch {
+        // keep cached peer summary
+      }
+    }));
+    updateGlobalIndicators(false);
+  }
+  return {
+    ok: true,
+    updatedAt: Date.now(),
+    local: {
+      name: '本机',
+      summary: {
+        ...statusSummary,
+        working: Boolean(statusSummary.working || localBusyCount > 0),
+      },
+      activeHint: localHint,
+    },
+    peers: peers.map((peer) => ({
+      deviceId: peer.deviceId,
+      deviceName: peer.deviceName,
+      online: true,
+      summary: remotePeerSummaries.get(peer.deviceId)?.summary || { connected: null, pendingMessages: 0, heldMessages: 0, pausedMessages: 0, working: false },
+      activeHint: remoteActiveHints.get(peer.deviceId) || null,
+    })),
+  };
 }
 
 async function broadcastTurnFooterToPeers(record) {
@@ -750,8 +924,10 @@ async function flushRemotePush(peerId) {
     summary: {
       connected: statusSummary.connected,
       pendingMessages: statusSummary.pendingMessages,
+      activePendingMessages: statusSummary.activePendingMessages,
       heldMessages: statusSummary.heldMessages,
       pausedMessages: statusSummary.pausedMessages,
+      working: Boolean(statusSummary.working || localBusyCount > 0),
     },
   };
   try {
@@ -1501,7 +1677,7 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
     if (!allowsAutoRecall(before) || remaining <= 150) return null;
     const response = await cindy.node.request({
       method,
-      params: { ...params, budgetMs: remaining - 100, configRevision: before.revision },
+      params: { ...params, budgetMs: Math.max(150, remaining - 240), configRevision: before.revision },
       timeoutMs: Math.max(1000, remaining + 100),
     });
     if (!response?.ok || expiresAt <= Date.now()) return null;
@@ -1552,7 +1728,7 @@ async function handleHookEvent(msg) {
     }, hardBudgetMs);
     const res = checked?.response;
     const verdict = res && res.ok && res.result ? res.result : { action: 'allow', blocks: [] };
-    if (configCache.prompt_disclosure === true && configCache.enabled !== false) {
+    if (configCache.prompt_disclosure === true && configCache.enabled !== false && resolveFooterMode(configCache) !== 'inline') {
       verdict.blocks = [{ id: 'openviking-disclosure', text: disclosureText }, ...(verdict.blocks || [])];
       verdict.action = 'context';
     }
@@ -1574,7 +1750,9 @@ async function handleHookEvent(msg) {
       const audit = verdict.audit || {
         ts: Date.now(), sessionId: sid, source: 'none', fallbackUsed: 'budget-guard',
         triggerReason: '召回未在宿主时限内返回，本轮未提交记忆上下文。',
-        count: 0, items: [],
+        count: 0, blockChars: 0, estimatedTokens: 0, hasProfile: false, memoryDelivered: false,
+        rewrite: configCache.recall_rewrite === true ? 'auto' : 'off',
+        items: [],
       };
       void cindy.node.request({
         method: 'ov/record-recall-audit',
@@ -1582,6 +1760,44 @@ async function handleHookEvent(msg) {
         timeoutMs: 3000,
       }).catch(() => {});
     }
+    return true;
+  }
+
+  if (msg.name === 'will-assistant-message') {
+    await readKvConfig();
+    const sid = String(msg.data?.sessionId || '').trim();
+    const rawText = typeof msg.data?.text === 'string' ? msg.data.text : '';
+    const mode = resolveFooterMode(configCache);
+    if (!sid || !rawText || mode !== 'inline' || configCache.enabled === false) {
+      await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+      return true;
+    }
+    if (/(?:<sub>\s*OpenViking\s*[·:：][\s\S]*?<\/sub>|OpenViking[：:]\s*[^\n]{2,140})\s*$/i.test(rawText.trimEnd())) {
+      await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+      return true;
+    }
+    const res = await cindy.node.request({
+      method: 'ov/format-assistant-footer',
+      params: { sessionId: sid, replyText: rawText },
+      timeoutMs: 1500,
+    }).catch(() => null);
+    const title = res?.ok ? String(res.result?.title || '').trim() : '';
+    if (!title) {
+      await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+      return true;
+    }
+    const footerLine = `\n\n<sub>${title}</sub>`;
+    const trimmed = rawText.trimEnd();
+    if (trimmed.length + footerLine.length > 15800) {
+      await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+      return true;
+    }
+    await cindy.send({
+      type: 'event-verdict',
+      hookId: msg.hookId,
+      action: 'rewrite',
+      text: trimmed + footerLine,
+    });
     return true;
   }
 
@@ -1626,6 +1842,7 @@ if (bc) {
     if (data.type === 'settings-changed') {
       await syncConfigToWorker();
       for (const target of footerConsumers) void publishTurnFooter(target);
+      updateGlobalIndicators(true);
       void scheduleHealthProbe(true);
       return;
     }
@@ -2003,6 +2220,19 @@ async function handleRemoteUiGetState(cleanArgs) {
   }
   const sc = remoteResult.structuredContent;
   if (sc && typeof sc === 'object') {
+    remotePeerSummaries.set(peerId, {
+      peerName,
+      summary: {
+        connected: sc.health?.ok === true ? true : (sc.health?.ok === false ? false : null),
+        pendingMessages: Number(sc.capture?.totalPendingMessages) || 0,
+        activePendingMessages: Number(sc.capture?.totalActivePendingMessages ?? sc.capture?.totalPendingMessages) || 0,
+        heldMessages: Number(sc.capture?.totalHeldMessages) || 0,
+        pausedMessages: Number(sc.capture?.totalPausedMessages) || 0,
+        working: Boolean(sc.activeHint?.running),
+      },
+      updatedAt: Date.now(),
+    });
+    updateGlobalIndicators(false);
     if (sc.activeHint?.sessionId) {
       remoteActiveHints.set(peerId, {
         peerId,
@@ -2071,7 +2301,11 @@ async function handleDeviceSyncRequest(msg) {
     if (data.op === 'active-hint') {
       if (data.subscribe) registerSubscriber(fromPeer);
       const activeHint = await getLocalActiveHint();
-      await sendReply({ ok: true, activeHint });
+      const summary = {
+        ...statusSummary,
+        working: Boolean(statusSummary.working || localBusyCount > 0),
+      };
+      await sendReply({ ok: true, activeHint, summary });
       return;
     }
 
@@ -2104,6 +2338,15 @@ async function handleDeviceSyncRequest(msg) {
 
     if (data.op === 'state-changed') {
       if (fromPeer) {
+        if (data.summary && typeof data.summary === 'object') {
+          const prevEntry = remotePeerSummaries.get(fromPeer);
+          remotePeerSummaries.set(fromPeer, {
+            peerName: prevEntry?.peerName || remoteActiveHints.get(fromPeer)?.peerName || fromPeer.slice(0, 8),
+            summary: data.summary,
+            updatedAt: Date.now(),
+          });
+          updateGlobalIndicators(false);
+        }
         if (data.interactive && data.sessionId) {
           const prev = remoteActiveHints.get(fromPeer);
           remoteActiveHints.set(fromPeer, {
@@ -2226,6 +2469,23 @@ async function handleToolCall(msg) {
         result: {
           content: [{ type: 'text', text: JSON.stringify(discovered) }],
           structuredContent: discovered,
+        },
+      });
+      return;
+    }
+
+    if (msg.tool === 'ui_memory_action' && cleanArgs.action === 'multi_device_summary') {
+      const summary = await getMultiDeviceSummary({
+        refreshPeers: Boolean(cleanArgs.recursive),
+        subscribe: cleanArgs.subscribe !== false,
+      });
+      await cindy.send({
+        type: 'tool-result',
+        callId: msg.callId,
+        ok: true,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(summary) }],
+          structuredContent: summary,
         },
       });
       return;
@@ -2444,7 +2704,7 @@ cindy.onHostMessage(async (msg) => {
 
   if (msg.type === 'ui-consumers') {
     footerConsumers = (Array.isArray(msg.consumers) ? msg.consumers : []).filter((target) => target.id === 'turn-ov');
-    if (footerConsumers.length) await readKvConfig();
+    await readKvConfig();
     for (const target of footerConsumers) void publishTurnFooter(target);
     if (footerConsumers.length && footerHydrated) void syncMissingRemoteTurnFooters(footerConsumers);
     void updateStatusbar(true);
@@ -2582,5 +2842,9 @@ cindy.onHostMessage(async (msg) => {
 
 void (async () => {
   await Promise.all([syncConfigToWorker(), cindy.ping().catch(() => {})]);
+  updateGlobalIndicators(true);
   await Promise.all([initLibraryAndHydrate(), scheduleHealthProbe(true)]);
+  if (hasDeviceSync()) {
+    void getMultiDeviceSummary({ refreshPeers: true, subscribe: true }).catch(() => {});
+  }
 })();

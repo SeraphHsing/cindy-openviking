@@ -263,11 +263,24 @@ code.path {
   </div>
 
   <div class="card">
-    <h3>回复末尾的 OpenViking 提示</h3>
-    <label class="check-label"><input id="native-footer" type="checkbox" checked> 原生小字尾注</label>
-    <div class="muted">显示插件能核对的注入、读取、引用和写入。没有相关记录时隐藏。</div>
-    <label class="check-label" style="margin-top:8px"><input id="prompt-disclosure" type="checkbox"> 正文披露提示词</label>
-    <div class="muted">请助手在实际使用 OpenViking 后补一行说明。可以和小字尾注同时开启。</div>
+    <h3>5. 回复尾注与全局状态展示</h3>
+    <div class="field">
+      <label>回复末尾 OpenViking 脚注方式</label>
+      <div id="footer-mode-group" role="radiogroup" aria-label="回复末尾 OpenViking 脚注方式" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;">
+        <label class="check-label"><input type="radio" name="footer-mode" value="inline" checked> 三端同步尾注（推荐 · NAS / Windows / 手机同步可见）</label>
+        <label class="check-label"><input type="radio" name="footer-mode" value="native"> 仅本机原生脚注（不改写正文，仅本机任务可见）</label>
+        <label class="check-label"><input type="radio" name="footer-mode" value="off"> 关闭</label>
+      </div>
+      <div class="muted" style="margin-top:5px">三端同步尾注由插件按真实统计直接写入回复末尾（超 16,000 字自动跳过不截断），并自动隐藏重复的本机原生脚注。</div>
+    </div>
+    <label class="check-label" style="margin-top:8px"><input id="prompt-disclosure" type="checkbox"> 正文披露提示词（仅在非「三端同步尾注」模式生效）</label>
+    <div class="muted">通过提示词请助手在正文末尾口头说明 OpenViking 使用情况。</div>
+    <div class="field" style="margin-top:10px">
+      <label>全局状态展示位置（看远端任务时同样可用）</label>
+      <label class="check-label" style="margin-top:5px"><input id="show-nav-status" type="checkbox" checked> 左侧导航「OpenViking」动态状态灯（🟢 / 🟡 / 🔴 / ⏳）</label>
+      <label class="check-label" style="margin-top:5px"><input id="show-sidebar-status" type="checkbox" checked> 左侧栏可折叠多设备状态区（展开看本机与远端各自绿点）</label>
+      <label class="check-label" style="margin-top:5px"><input id="show-titlebar-button" type="checkbox" checked> 窗口顶栏右上角 OpenViking 快捷图标（悬停看状态，点击开面板）</label>
+    </div>
     <div class="row">
       <button id="save-kv" class="primary" type="button">保存配置</button>
       <button id="test-health" type="button">测试连通 (/health)</button>

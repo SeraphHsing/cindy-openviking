@@ -49,6 +49,7 @@ function sanitizeCapturedText(text) {
     .replace(/<relevant-memor(?:y|ies)\b[^>]*>[\s\S]*?<\/relevant-memor(?:y|ies)>/gi, ' ')
     .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, ' ')
     .replace(/<!--\s*ov:[\s\S]*?-->/gi, ' ')
+    .replace(/\n*<sub>\s*OpenViking\s*[·:：][\s\S]*?<\/sub>\s*$/gim, '')
     .replace(/^[ \t]*\[Subagent Context\][^\n]*$/gim, ' ')
     .replace(/^\s*Sender\s*\([^)]+\)\s*```[\s\S]*?```\s*/gim, ' ')
     .replace(/^\s*Conversation (?:metadata|info):\s*```[\s\S]*?```\s*/gim, ' ')
