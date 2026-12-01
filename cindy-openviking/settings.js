@@ -234,9 +234,8 @@
     });
   }
 
-  function requestEnvHint() {
+  function requestStatusPageInfo() {
     if (!bc) return;
-    bc.postMessage({ type: 'env-hint-request', requestId: 'hint-' + Date.now() });
     bc.postMessage({ type: 'status-page-info-request', requestId: 'page-info-' + Date.now() });
   }
 
@@ -289,15 +288,6 @@
         if (btn) {
           btn.hidden = !data.supported;
           if (data.taskId) btn.textContent = '更新手机/跨端状态台';
-        }
-      } else if (data.type === 'env-hint-result') {
-        const hint = data.hint || {};
-        $('ovcli-path').textContent = hint.path || '~/.openviking/ovcli.conf';
-        if (hint.found) {
-          const tail = hint.keyTail ? `，Key 尾号 ****${hint.keyTail}` : '';
-          $('ovcli-hint').textContent = `已在本机检测到配置文件（地址：${hint.url || '未指定'}${tail}）。点击下方按钮选择该文件即可导入。`;
-        } else {
-          $('ovcli-hint').textContent = '默认路径暂未检测到 ovcli.conf，若存放在其它位置也可直接点击选择文件导入。';
         }
       }
     };
@@ -571,6 +561,6 @@
   }, { passive: true });
   requestAnimationFrame(showScrollbar);
 
-  void ensureAwake().then(requestEnvHint);
+  void ensureAwake().then(requestStatusPageInfo);
   void Promise.all([loadKv(), loadSecrets(), loadConnections()]);
 })();

@@ -12,7 +12,7 @@ const PLUGIN_DIR = path.resolve(__dirname, '..', 'cindy-openviking');
 
 const recallPolicyCode = fs.readFileSync(path.join(PLUGIN_DIR, 'recall-policy.js'), 'utf8');
 
-const { connectionScope, normalizeConfig, resolveOvUrl, buildOvHeaders, detectOvCliConfHint } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'config.cjs'));
+const { connectionScope, normalizeConfig, resolveOvUrl, buildOvHeaders } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'config.cjs'));
 const { sanitizePeerId, normalizeGitRemote, resolveWorkspacePeer } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'workspace.cjs'));
 const { PrewarmManager, RecallManager, estimateTokens, isBypassed } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'recall.cjs'));
 const { sanitizeCapturedText, shouldCaptureSanitizedText, CaptureManager } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'capture.cjs'));
@@ -398,9 +398,6 @@ async function main() {
       assert.equal(hdrs['X-OpenViking-Account'], undefined);
       assert.equal(hdrs['X-OpenViking-Actor-Peer'], 'repo-x');
 
-      const hint = detectOvCliConfHint();
-      assert.equal('apiKey' in hint, false);
-      assert.equal('api_key' in hint, false);
     });
 
     await test('workspace peerId resolves explicit file & git remote without subprocess', async () => {
@@ -2860,6 +2857,8 @@ async function main() {
       };
       vm.runInNewContext(settingsCode, sandbox, { filename: 'settings.js' });
       await new Promise((r) => setTimeout(r, 20));
+      assert.equal(broadcasts.some((message) => message.type === 'env-hint-request'), false);
+      assert.equal(elements.has('ovcli-file'), true);
       broadcasts.length = 0;
 
       const el = (id) => sandbox.document.getElementById(id);
@@ -2884,6 +2883,8 @@ async function main() {
       kvStore.recall_fallback_mode = 'mcp-only';
       vm.runInNewContext(settingsCode, sandbox, { filename: 'settings.js' });
       await new Promise((r) => setTimeout(r, 20));
+      assert.equal(broadcasts.some((message) => message.type === 'env-hint-request'), false);
+      assert.equal(elements.has('ovcli-file'), true);
       assert.equal(fallbackRadios.find((r) => r.checked)?.value, 'mcp-only', 'settings.js should load recall_fallback_mode from /kv');
 
       fallbackRadios.forEach((r) => { r.checked = r.value === 'cache'; });

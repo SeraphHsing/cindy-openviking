@@ -8,13 +8,14 @@
     "en": "README.md",
     "zh-CN": "README.zh-CN.md"
   },
-  "description": "为 Cindy 接入 OpenViking 长期记忆：每轮发消息前按问题自动召回相关记忆、用户画像与技能并注入上下文，超时智能回退；自动采集对话，达到阈值后提交服务端提炼偏好、决策与经验；提供 ov_search / ov_remember / ov_read 等工具读写 viking:// 虚拟文件、技能与规则；记忆工作台可浏览编辑存储库、导入网页/Git/文本；支持云端、本地与自建 HTTPS 实例，一键导入 ovcli.conf，密钥仅存 Vault；多设备状态灯与回复尾注实时展示召回与采集情况。",
+  "description": "为 Cindy 开发的 OpenViking 第三方插件，与 OpenViking 官方无隶属关系。连接你的 OpenViking 服务后，可在对话前找回相关偏好和项目决策，将启用采集的对话提交给服务端提炼记忆，并在工作台检索和编辑资料。支持云端、本地及自建 HTTPS 实例。需要鉴权时，在插件设置中手动填写或主动选择配置文件导入，密钥仅保存到 Cindy Vault。",
   "whenToUse": "需要跨会话回忆用户偏好与历史决策、检索 OpenViking 长期记忆或虚拟文件 (viking://)、查找或保存技能经验与规范规则，或将当前对话经验写入长期记忆时使用。",
   "locales": {
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
+  "releaseNotes": "移除本机凭据文件探测与导入，改为手动填写密钥并保存到 Cindy Vault。更新插件图标，在简介和文档中标明独立开发者身份。",
   "entry": "boot.js",
   "launch": "resident",
   "command": "openviking",
@@ -45,7 +46,7 @@
       {
         "key": "ov_api_key",
         "label": "OpenViking API Key",
-        "hint": "用于云端 OpenViking（api.vikingdb.cn-beijing.volces.com）鉴权；可在设置页通过文件选择器一键导入 ~/.openviking/ovcli.conf",
+        "hint": "在插件设置中手动填写云端 API Key，并保存到 Cindy Vault。",
         "inject": {
           "header": "Authorization",
           "format": "Bearer {value}",

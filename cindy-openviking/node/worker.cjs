@@ -2,7 +2,7 @@
 
 const readline = require('node:readline');
 const { randomUUID } = require('node:crypto');
-const { connectionScope, normalizeConfig, normalizeEndpoint, detectOvCliConfHint } = require('./lib/config.cjs');
+const { connectionScope, normalizeConfig, normalizeEndpoint } = require('./lib/config.cjs');
 const { getHealth, getSystemStatus, setRemoteActivityListener } = require('./lib/ov-http.cjs');
 const { repositoryAction } = require('./lib/repository.cjs');
 const {
@@ -1608,10 +1608,6 @@ async function handleRequest(request) {
 
   if (params.configRevision !== undefined && params.configRevision !== configRevision) {
     throw new Error('OpenViking 配置已变更，请重试。');
-  }
-
-  if (method === 'ov/env-hints') {
-    return { ok: true, hint: detectOvCliConfHint() };
   }
 
   if (method === 'ov/probe-health') {

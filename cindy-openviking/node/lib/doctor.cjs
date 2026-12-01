@@ -1,6 +1,6 @@
 'use strict';
 
-const { connectionScope, detectOvCliConfHint } = require('./config.cjs');
+const { connectionScope } = require('./config.cjs');
 const { getSystemStatus, getSession } = require('./ov-http.cjs');
 
 const WORKSPACE_PEER_HINT = '{"version": 1, "peer": {"id": "my-project"}}';
@@ -55,7 +55,6 @@ async function buildDoctorReport({
   const prewarm = prewarmManager ? prewarmManager.getSnapshot(cfg, peerInfo?.peerId || '') : null;
   const lastRecall = recallManager ? recallManager.getAudit(sessionId) : null;
   const captureStats = captureManager ? captureManager.getSessionStats(sessionId, cfg) : null;
-  const ovcliHint = detectOvCliConfHint();
 
   const findings = [];
 
@@ -204,7 +203,6 @@ async function buildDoctorReport({
     lastRecall: lastRecall || null,
     capture: captureStats,
     sessionServerMeta: sessionMeta?.ok ? sessionMeta.result : null,
-    ovcliHint,
     engineMatrix: [
       { engine: 'Antigravity ACP', tools: '3 startup + 2-stage MCP + Manual', recall: 'will-compose-context / will-search-memory (需在任务插件开启)', capture: '消息入队，轮次结束上传，归档时提交' },
       { engine: 'Pi', tools: 'startup + MCP + 4 Skills', recall: 'Hooks + static systemPrompt', capture: '轮次结束上传，收到 compaction_start 时补齐并提交' },

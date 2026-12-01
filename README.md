@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [English](./README.en.md)
 
-**OpenViking 记忆（`openviking-memory`）** 是面向 [Cindy](https://github.com/makecindy/cindy) 的 OpenViking 官方协议集成插件：在启用该插件的任务中自动召回长期记忆、持续采集与归档对话、提供 `viking://` 虚拟文件系统与技能/规则检索工具，并支持多设备实时状态监控与存储库管理。
+**OpenViking 记忆（`openviking-memory`）** 由 SeraphHsing 独立开发，是适配 OpenViking 的 [Cindy](https://github.com/makecindy/cindy) 第三方插件，与 OpenViking 官方无隶属关系。插件在启用该插件的任务中自动召回长期记忆、持续采集与归档对话、提供 `viking://` 虚拟文件系统与技能/规则检索工具，并支持多设备实时状态监控与存储库管理。
 
 ---
 
@@ -19,11 +19,11 @@
 
 使用本插件前，你需要一个可用的 OpenViking 服务端，支持以下三种接入形态：
 
-1. **云端托管服务（默认）**：使用火山引擎托管的 OpenViking 服务（默认地址 `https://api.vikingdb.cn-beijing.volces.com/openviking`），获取 API Key 后即可在插件设置页填入或导入 `~/.openviking/ovcli.conf`。
+1. **云端托管服务（默认）**：使用火山引擎托管的 OpenViking 服务（默认地址 `https://api.vikingdb.cn-beijing.volces.com/openviking`），获取 API Key 后即可在插件设置中手动填写并保存到 Cindy Vault。
 2. **本地部署实例**：在本机运行 OpenViking 服务端（默认监听 `http://127.0.0.1:1933` 或 `http://localhost:1933`），本地实例通常可免凭证直连。
 3. **自建 HTTPS 私有实例**：通过反向代理对外暴露自托管 OpenViking 域名（例如 `https://ov.example.com`），在插件设置页的「自定义 HTTPS OpenViking 实例」中配置域名与 API Key。
 
-> OpenViking 服务端安装、启动与 `ovcli.conf` 生成方式请参考官方文档与仓库：[volcengine/OpenViking](https://github.com/volcengine/OpenViking)。
+> OpenViking 服务端安装与启动方法请参考官方文档与仓库：[volcengine/OpenViking](https://github.com/volcengine/OpenViking)。
 
 ---
 
@@ -39,7 +39,7 @@
 
 ### 方式 2：导入 `.cindy` 插件包手动安装
 
-1. 从本仓库 Release 或 `cindy-openviking/openviking-memory-1.0.0.cindy` 获取 `.cindy` 安装包。
+1. 从本仓库 Release 或 `cindy-openviking/openviking-memory-1.0.1.cindy` 获取 `.cindy` 安装包。
 2. 在 Cindy 插件管理页选择「从本地文件安装插件」，选中该 `.cindy` 文件即可完成安装。
 
 ### 方式 3：源码克隆（开发与测试）
@@ -57,8 +57,7 @@ node cindy-openviking-tests/run-tests.cjs
 ## 三、快速上手
 
 1. **配置连接**：打开插件设置页：
-   - 若本机已有 `~/.openviking/ovcli.conf`，点击 **选择并导入 ovcli.conf**，插件会在本地内存解析并将密钥直接存入 Cindy 安全保险库（Vault）。
-   - 或手动填写云端 `ov_api_key`、自定义 HTTPS 实例连接，或将服务地址改为本地 `http://127.0.0.1:1933`。
+   - 云端和自建 HTTPS 实例请手动填写 API Key 并保存到 Cindy Vault。本地实例可将服务地址设为 `http://127.0.0.1:1933`。
 2. **测试连通**：点击设置页底部的 **测试连通 (`/health`)** 确认服务端健康。
 3. **在任务中启用**：在 Cindy 任务中勾选启用 **OpenViking 记忆** 插件（插件开启了 `showTaskPreferences`，支持按任务开关）。
 4. **开始对话**：发送消息时插件会自动完成召回，对话结束后自动采集并在达到阈值时提交归档。
@@ -118,7 +117,6 @@ node cindy-openviking-tests/run-tests.cjs
 
 | 配置项 / 区域 | 存储位置 | 含义与用法 |
 | --- | --- | --- |
-| **一键导入 `ovcli.conf`** | 仅内存解析，密钥入 Vault | 选择本机 `~/.openviking/ovcli.conf`（支持 `.conf` / `.json`）自动解析服务端地址与 API Key。密钥直接写入 Cindy Vault（`/secrets` 或 `/connections`），永不进入 `/kv`、广播频道或日志。 |
 | **云端默认凭证（`ov_api_key`）** | Cindy Vault (`/secrets`) | 用于默认云端域名 `api.vikingdb.cn-beijing.volces.com` 的鉴权，仅通过 HTTPS 以 `Authorization: Bearer <token>` 注入；保存后仅显示末 4 位指纹，不可回显。 |
 | **自定义 HTTPS 实例（`ov_custom`）** | Cindy Vault (`/connections`) | 最多配置 4 组自建 HTTPS 域名（裸域小写，如 `ov.example.com`）、备注名与对应 API Key；首次添加新域名时会触发 Cindy 受信确认。 |
 | **OpenViking 服务端地址（`endpoint`）** | `/kv`（默认 `https://api.vikingdb.cn-beijing.volces.com/openviking`） | 填写接口基础 URL：云端默认地址、带路径前缀的自建域名（如 `https://ov.example.com/openviking`）或本地地址 `http://127.0.0.1:1933`。 |
@@ -176,7 +174,7 @@ node cindy-openviking-tests/run-tests.cjs
 - `cindy-openviking/ghost.json`：插件清单、网络白名单、Vault 密钥/连接声明、工具与设置定义。
 - `cindy-openviking/boot.js` / `main.js` / `recall-policy.js`：插件入口、钩子编排与召回回退策略。
 - `cindy-openviking/node/`：常驻 Node Worker（JSON-RPC over stdio），负责 OpenViking API 通信、本地队列与跨端状态同步。
-- `cindy-openviking/settings.html` / `settings.js`：插件专属设置页（`ovcli.conf` 导入、Vault/Connections 管理与健康检查）。
+- `cindy-openviking/settings.html` / `settings.js`：插件专属设置页（手动配置密钥、Vault/Connections 管理与健康检查）。
 - `cindy-openviking/ui/`：记忆工作台面板（`panel.html`）、状态栏浮层（`popover.html`）与侧边栏多设备状态区（`sidebar-status.html`）。
 - `cindy-openviking/manual/` 与 `cindy-openviking/skills/`：内置跨引擎手册与捆绑 Skill。
 - `cindy-openviking-tests/`：自动化测试套件。

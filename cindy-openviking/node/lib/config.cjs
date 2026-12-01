@@ -2,9 +2,6 @@
 
 const { normalizeRecallFallbackMode } = require('../../recall-policy.js');
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const { createHash } = require('node:crypto');
 
 const DEFAULT_ENDPOINT = 'https://api.vikingdb.cn-beijing.volces.com/openviking';
@@ -113,7 +110,7 @@ function buildOvHeaders(cfg, { actorPeerId = '', contentType = 'application/json
     if (cfg.user) headers['X-OpenViking-User'] = cfg.user;
   }
   if (actorPeerId) headers['X-OpenViking-Actor-Peer'] = actorPeerId;
-  headers['User-Agent'] = 'cindy-openviking/1.0.0';
+  headers['User-Agent'] = 'openviking-memory/1.0.1';
   return headers;
 }
 
@@ -122,47 +119,6 @@ function parseListSetting(raw) {
     .split(/[\n,;]+/)
     .map((item) => item.trim())
     .filter(Boolean);
-}
-
-/**
- * Inspect local ~/.openviking/ovcli.conf metadata WITHOUT ever returning secret plaintext.
- */
-function detectOvCliConfHint() {
-  const home = os.homedir();
-  const candidates = [
-    path.join(home, '.openviking', 'ovcli.conf'),
-    path.join(home, '.openviking', 'ov.conf'),
-  ];
-  for (const filePath of candidates) {
-    try {
-      if (!fs.existsSync(filePath)) continue;
-      const raw = fs.readFileSync(filePath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') continue;
-      const key = trimString(parsed.api_key || parsed.apiKey || '');
-      const keyTail = key.length >= 12 ? key.slice(-4) : '';
-      return {
-        found: true,
-        path: filePath,
-        url: trimString(parsed.url || parsed.endpoint || parsed.baseUrl || ''),
-        account: trimString(parsed.account || ''),
-        user: trimString(parsed.user || ''),
-        hasApiKey: Boolean(key),
-        keyTail,
-      };
-    } catch {
-      // ignore unreadable or invalid local file
-    }
-  }
-  return {
-    found: false,
-    path: candidates[0],
-    url: '',
-    account: '',
-    user: '',
-    hasApiKey: false,
-    keyTail: '',
-  };
 }
 
 module.exports = {
@@ -174,5 +130,4 @@ module.exports = {
   resolveOvUrl,
   buildOvHeaders,
   parseListSetting,
-  detectOvCliConfHint,
 };

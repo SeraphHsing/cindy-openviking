@@ -2136,15 +2136,6 @@ if (bc) {
       void scheduleHealthProbe(true);
       return;
     }
-    if (data.type === 'env-hint-request') {
-      const res = await cindy.node.request({ method: 'ov/env-hints', params: {}, timeoutMs: 3000 });
-      bc.postMessage({
-        type: 'env-hint-result',
-        requestId: data.requestId,
-        hint: res && res.ok ? res.result.hint : { found: false },
-      });
-      return;
-    }
     if (data.type === 'create-status-page-request') {
       try {
         const res = await createOrFocusStatusPage();

@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [English](./README.en.md)
 
-**OpenViking Memory (`openviking-memory`)** is the OpenViking integration plugin for [Cindy](https://github.com/makecindy/cindy). It provides automatic pre-turn memory recall, continuous conversation capture and commit, `viking://` virtual filesystem and skill/rule tools, multi-device status monitoring, and an interactive memory workbench.
+**OpenViking Memory (`openviking-memory`)** is a third-party [Cindy](https://github.com/makecindy/cindy) plugin developed independently by SeraphHsing. It is unaffiliated with the OpenViking project. It provides automatic pre-turn memory recall, continuous conversation capture and commit, `viking://` virtual filesystem and skill/rule tools, multi-device status monitoring, and an interactive memory workbench.
 
 ---
 
@@ -19,11 +19,11 @@
 
 Before using this plugin, you need an accessible OpenViking server. Three connection modes are supported:
 
-1. **Managed Cloud Service (Default)**: Uses the hosted OpenViking endpoint (`https://api.vikingdb.cn-beijing.volces.com/openviking`). Obtain an API Key and paste it in plugin settings or import `~/.openviking/ovcli.conf`.
+1. **Managed Cloud Service (Default)**: Uses the hosted OpenViking endpoint (`https://api.vikingdb.cn-beijing.volces.com/openviking`). Obtain an API Key and enter it manually in plugin settings to save it to Cindy Vault.
 2. **Local Instance**: Run OpenViking locally (default `http://127.0.0.1:1933` or `http://localhost:1933`). Local instances typically work without credentials.
 3. **Self-Hosted HTTPS Instance**: Expose your own OpenViking server behind HTTPS (e.g., `https://ov.example.com`) and pair the domain with its API Key under **Custom OpenViking Server (HTTPS)** in plugin settings.
 
-> For OpenViking server installation, startup, and `ovcli.conf` generation, see the official repository: [volcengine/OpenViking](https://github.com/volcengine/OpenViking).
+> For OpenViking server installation and startup, see the official repository: [volcengine/OpenViking](https://github.com/volcengine/OpenViking).
 
 ---
 
@@ -39,7 +39,7 @@ Before using this plugin, you need an accessible OpenViking server. Three connec
 
 ### Option 2: Manual `.cindy` Package Import
 
-1. Download the `.cindy` package from Releases or use `cindy-openviking/openviking-memory-1.0.0.cindy`.
+1. Download the `.cindy` package from Releases or use `cindy-openviking/openviking-memory-1.0.1.cindy`.
 2. In Cindy's plugin manager, choose **Install from local file** and select the `.cindy` archive.
 
 ### Option 3: Clone from Source (Development & Testing)
@@ -57,8 +57,7 @@ In Cindy Developer Mode, you can load the `cindy-openviking/` directory directly
 ## 3. Quick Start
 
 1. **Configure Connection**: Open the plugin settings page:
-   - If you already have `~/.openviking/ovcli.conf`, click **Select and import ovcli.conf**. The file is parsed locally in memory and keys go straight into Cindy's secure Vault.
-   - Or manually save `ov_api_key` (cloud), add a custom HTTPS connection (`ov_custom`), or set the endpoint to `http://127.0.0.1:1933` (local).
+   - For cloud or custom HTTPS connections, enter the API key manually and save it to Cindy Vault. For a local instance, set the endpoint to `http://127.0.0.1:1933` (local).
 2. **Verify Connectivity**: Click **Test Connection (`/health`)** at the bottom of the settings page.
 3. **Enable in a Task**: Turn on **OpenViking Memory** for your Cindy task (`showTaskPreferences` is enabled for per-task control).
 4. **Start Chatting**: The plugin automatically recalls relevant memories before each turn and captures/commits conversations in the background.
@@ -118,7 +117,6 @@ Settings are organized into **Credentials & Connection (Plugin Settings UI)** an
 
 | Setting / Section | Storage | Meaning & Usage |
 | --- | --- | --- |
-| **One-Click Import `ovcli.conf`** | In-memory parse → Vault | Select `~/.openviking/ovcli.conf` (`.conf` / `.json`) to import endpoint and API Key. Secrets go directly to Cindy Vault (`/secrets` or `/connections`) and never touch `/kv`, broadcast channels, or logs. |
 | **Cloud Default Secret (`ov_api_key`)** | Cindy Vault (`/secrets`) | API Key for `api.vikingdb.cn-beijing.volces.com`, injected over HTTPS as `Authorization: Bearer <token>`. Only the last 4 characters are shown after saving. |
 | **Custom HTTPS Instance (`ov_custom`)** | Cindy Vault (`/connections`) | Up to 4 self-hosted HTTPS domains (bare lowercase host, e.g. `ov.example.com`) with labels and API Keys. Adding a new domain triggers a Cindy trust prompt. |
 | **Server Endpoint (`endpoint`)** | `/kv` (default `https://api.vikingdb.cn-beijing.volces.com/openviking`) | Base API URL: default cloud URL, self-hosted URL with optional path prefix (e.g. `https://ov.example.com/openviking`), or local `http://127.0.0.1:1933`. |
@@ -176,7 +174,7 @@ Repository layout:
 - `cindy-openviking/ghost.json`: Plugin manifest, network allowlist, Vault secret/connection declarations, tools, and settings schema.
 - `cindy-openviking/boot.js` / `main.js` / `recall-policy.js`: Plugin entry point, hook orchestration, and recall fallback policy.
 - `cindy-openviking/node/`: Resident Node worker (JSON-RPC over stdio) handling OpenViking API calls, local queue, and multi-device sync.
-- `cindy-openviking/settings.html` / `settings.js`: Custom settings UI (`ovcli.conf` import, Vault/Connections management, health check).
+- `cindy-openviking/settings.html` / `settings.js`: Custom settings UI (manual key entry, Vault/Connections management, health check).
 - `cindy-openviking/ui/`: Memory workbench (`panel.html`), statusbar popover (`popover.html`), and sidebar multi-device status (`sidebar-status.html`).
 - `cindy-openviking/manual/` & `cindy-openviking/skills/`: Bundled cross-engine manual and agent skills.
 - `cindy-openviking-tests/`: Automated test suite.
