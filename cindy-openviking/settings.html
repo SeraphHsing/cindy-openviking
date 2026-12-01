@@ -260,6 +260,14 @@ code.path {
         <input id="recall-rewrite" type="checkbox"> 启用服务端 Query Rewrite（可能增加耗时，默认建议关闭）
       </label>
     </div>
+    <div class="field" style="margin-top:10px">
+      <label>自动召回回退策略</label>
+      <div id="recall-fallback-mode-group" role="radiogroup" aria-label="自动召回回退策略" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;">
+        <label class="check-label"><input type="radio" name="recall-fallback-mode" value="mcp" checked> 超时/失败时提示模型调用 MCP（推荐 · 保留预热清单，不灌陈旧缓存）</label>
+        <label class="check-label"><input type="radio" name="recall-fallback-mode" value="cache"> 6 小时本地缓存兜底（超时或离线时使用近邻/历史缓存）</label>
+        <label class="check-label"><input type="radio" name="recall-fallback-mode" value="mcp-only"> 纯 MCP 按需模式（跳过 2 秒钩子远端检索，仅注入预热清单与按需提示）</label>
+      </div>
+    </div>
   </div>
 
   <div class="card">
@@ -289,6 +297,7 @@ code.path {
     <div id="status" class="status-bar" role="status"></div>
   </div>
   </main>
+  <script src="/recall-policy.js"></script>
   <script src="/settings.js"></script>
 </body>
 </html>

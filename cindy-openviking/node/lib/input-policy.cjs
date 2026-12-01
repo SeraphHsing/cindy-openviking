@@ -24,16 +24,7 @@ const FILTER_OPS = new Set(['s', 'd', 'k']);
 const FILTER_SCOPES = ['user', 'assistant'];
 const ALLOWED_FILTER_FLAGS = 'imsug';
 
-function estimateTokens(text) {
-  if (!text) return 0;
-  let cjk = 0;
-  const s = String(text);
-  for (let i = 0; i < s.length; i++) {
-    if (s.charCodeAt(i) >= 0x3000) cjk++;
-  }
-  const other = s.length - cjk;
-  return Math.ceil(cjk * 1.5 + other / 4);
-}
+const { estimateTokens } = require('../../recall-policy.js');
 
 function tokensToCharsBudget(content, maxTokens) {
   const s = String(content || '');

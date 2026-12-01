@@ -133,6 +133,12 @@
       $('user').value = typeof cfg.user === 'string' ? cfg.user : '';
       $('send-identity').checked = (cfg.send_identity_headers ?? cfg.sendIdentityHeaders) === true;
       $('recall-rewrite').checked = (cfg.recall_rewrite ?? cfg.recallRewrite) === true;
+      const fallbackMode = normalizeRecallFallbackMode(cfg.recall_fallback_mode ?? cfg.recallFallbackMode);
+      if (typeof document.querySelectorAll === 'function') {
+        for (const radio of document.querySelectorAll('input[name="recall-fallback-mode"]')) {
+          radio.checked = radio.value === fallbackMode;
+        }
+      }
       const mode = typeof cfg.footer_mode === 'string' && ['inline', 'native', 'off'].includes(cfg.footer_mode)
         ? cfg.footer_mode
         : (cfg.native_footer === false ? 'off' : 'inline');
@@ -513,12 +519,17 @@
         ? document.querySelector('input[name="footer-mode"]:checked')
         : null;
       const footerMode = checkedFooterRadio?.value || 'inline';
+      const checkedFallbackRadio = typeof document.querySelector === 'function'
+        ? document.querySelector('input[name="recall-fallback-mode"]:checked')
+        : null;
+      const recallFallbackMode = normalizeRecallFallbackMode(checkedFallbackRadio?.value);
       await saveKvPatch({
         endpoint: $('endpoint').value.trim() || DEFAULT_ENDPOINT,
         account: $('account').value.trim(),
         user: $('user').value.trim(),
         send_identity_headers: $('send-identity').checked,
         recall_rewrite: $('recall-rewrite').checked,
+        recall_fallback_mode: recallFallbackMode,
         footer_mode: footerMode,
         native_footer: footerMode === 'native',
         show_nav_status: $('show-nav-status') ? $('show-nav-status').checked : true,

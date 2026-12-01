@@ -10,6 +10,8 @@ const vm = require('node:vm');
 
 const PLUGIN_DIR = path.resolve(__dirname, '..', 'cindy-openviking');
 
+const recallPolicyCode = fs.readFileSync(path.join(PLUGIN_DIR, 'recall-policy.js'), 'utf8');
+
 const { connectionScope, normalizeConfig, resolveOvUrl, buildOvHeaders, detectOvCliConfHint } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'config.cjs'));
 const { sanitizePeerId, normalizeGitRemote, resolveWorkspacePeer } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'workspace.cjs'));
 const { PrewarmManager, RecallManager, estimateTokens, isBypassed } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'recall.cjs'));
@@ -182,6 +184,12 @@ async function runMockOpenVikingServer() {
       }
       if (searchMode === 'fail' || searchMode === 'offline') {
         return json(500, { status: 'error', error: { message: 'boom' } });
+      }
+      if (searchMode === 'no-relevant') {
+        return json(200, {
+          status: 'ok',
+          result: { rendered: '', entries: [], stats: { rewrite: 'no_relevant', used_tokens: 0 } },
+        });
       }
       return json(200, {
         status: 'ok',
@@ -380,6 +388,10 @@ async function main() {
       assert.equal(c1.endpoint, 'https://example.com');
       assert.equal(c1.recallTimeoutMs, 1900);
       assert.equal(c1.recallRewrite, true);
+      assert.equal(c1.recallFallbackMode, 'mcp');
+      assert.equal(normalizeConfig({ recall_fallback_mode: 'cache' }).recallFallbackMode, 'cache');
+      assert.equal(normalizeConfig({ recallFallbackMode: 'MCP-ONLY' }).recallFallbackMode, 'mcp-only');
+      assert.equal(normalizeConfig({ recall_fallback_mode: 'unknown-mode' }).recallFallbackMode, 'mcp');
       assert.equal(resolveOvUrl(c1, 'health'), 'https://example.com/health');
 
       const hdrs = buildOvHeaders({ account: 'a1', user: 'u1', sendIdentityHeaders: false }, { actorPeerId: 'repo-x' });
@@ -421,7 +433,7 @@ async function main() {
     });
 
     await test('recall prewarm, fast search, fallback to find, 6h cache, and budget guard', async () => {
-      const cfg = normalizeConfig({ endpoint: mock.baseUrl, recall_timeout_ms: 1400 });
+      const cfg = normalizeConfig({ endpoint: mock.baseUrl, recall_timeout_ms: 1400, recall_fallback_mode: 'cache' });
       const pm = new PrewarmManager();
       await pm.refresh(cfg, 'peer1');
       assert.equal(pm.getSnapshot(cfg, 'peer1').hasProfile, true);
@@ -694,7 +706,7 @@ async function main() {
     });
 
     await test('recall isolates caches and omits cached context after permission errors', async () => {
-      const cfg = normalizeConfig({ endpoint: mock.baseUrl, account: 'first', send_identity_headers: true });
+      const cfg = normalizeConfig({ endpoint: mock.baseUrl, account: 'first', send_identity_headers: true, recall_fallback_mode: 'cache' });
       const other = { ...cfg, account: 'second' };
       const prewarm = new PrewarmManager();
       const recall = new RecallManager(prewarm);
@@ -789,6 +801,197 @@ async function main() {
       } finally {
         globalThis.cindy.fetch = savedFetch;
       }
+    });
+
+    await test('recall mcp fallback guides model on timeout, budget-guard, and remote errors without stale cache or noise', async () => {
+      const cfg = normalizeConfig({
+        endpoint: mock.baseUrl,
+        account: 'mcp-acc',
+        send_identity_headers: true,
+        recall_query_filters: ['d:ignore-me'],
+      });
+      assert.equal(cfg.recallFallbackMode, 'mcp');
+      const prewarm = new PrewarmManager();
+      await prewarm.refresh(cfg, 'peer-mcp');
+      const recall = new RecallManager(prewarm);
+
+      // Seed a prior live search so cache would exist if cache fallback were wrongly used
+      const warmHit = await recall.recallForContext({
+        cfg,
+        sessionId: 's-mcp',
+        ovSessionId: 'cd-s-mcp',
+        text: 'How did we configure OpenViking fallback?',
+        peerId: 'peer-mcp',
+        budgetMs: 1400,
+      });
+      assert.equal(warmHit.audit.source, 'search');
+      assert.equal(warmHit.blocks.some((b) => b.id === 'openviking-mcp-fallback'), false);
+
+      try {
+        // 1. Timeout falls back to MCP hint (not cache-6h, not timeout-profile) and keeps prewarm profile
+        mock.setSearchMode('slow-700');
+        const timedOut = await recall.recallForContext({
+          cfg,
+          sessionId: 's-mcp',
+          ovSessionId: 'cd-s-mcp',
+          text: 'How did we configure OpenViking fallback?',
+          peerId: 'peer-mcp',
+          budgetMs: 360,
+        });
+        assert.equal(timedOut.action, 'context');
+        assert.equal(timedOut.audit.source, 'none');
+        assert.equal(timedOut.audit.fallbackUsed, 'mcp-fallback');
+        assert.equal(timedOut.audit.memoryDelivered, false);
+        assert.equal(timedOut.audit.count, 0);
+        assert.match(timedOut.audit.triggerReason, /MCP/);
+        assert.ok(timedOut.blocks.some((b) => b.id === 'openviking-profile'), 'prewarm profile should remain');
+        const mcpBlock = timedOut.blocks.find((b) => b.id === 'openviking-mcp-fallback');
+        assert.ok(mcpBlock, 'expected openviking-mcp-fallback block on timeout');
+        assert.match(mcpBlock.text, /source="mcp-fallback"/);
+        assert.match(mcpBlock.text, /ov_search/);
+        assert.match(mcpBlock.text, /ov_read/);
+        assert.equal(timedOut.blocks.some((b) => b.id === 'openviking-memory'), false, 'must not inject stale cache memory in mcp mode');
+
+        // 2. Budget-guard falls back to MCP hint instead of serving cached memory
+        mock.setSearchMode('ok');
+        const budgetOut = await recall.recallForContext({
+          cfg,
+          sessionId: 's-mcp',
+          ovSessionId: 'cd-s-mcp',
+          text: 'How did we configure OpenViking fallback?',
+          peerId: 'peer-mcp',
+          budgetMs: 180,
+        });
+        assert.equal(budgetOut.action, 'context');
+        assert.equal(budgetOut.audit.source, 'none');
+        assert.equal(budgetOut.audit.fallbackUsed, 'mcp-fallback');
+        assert.equal(budgetOut.audit.memoryDelivered, false);
+        assert.ok(budgetOut.blocks.some((b) => b.id === 'openviking-mcp-fallback'));
+        assert.equal(budgetOut.blocks.some((b) => b.id === 'openviking-memory'), false);
+
+        // 3. Remote offline error (after /search + /recall + /find all fail) falls back to MCP hint
+        mock.setSearchMode('offline');
+        const offlineOut = await recall.recallForContext({
+          cfg,
+          sessionId: 's-mcp',
+          ovSessionId: 'cd-s-mcp',
+          text: 'Investigate remote outage fallback',
+          peerId: 'peer-mcp',
+          budgetMs: 1400,
+        });
+        assert.equal(offlineOut.action, 'context');
+        assert.equal(offlineOut.audit.source, 'none');
+        assert.equal(offlineOut.audit.fallbackUsed, 'mcp-fallback');
+        assert.equal(offlineOut.audit.memoryDelivered, false);
+        assert.ok(offlineOut.blocks.some((b) => b.id === 'openviking-mcp-fallback'));
+        assert.equal(offlineOut.blocks.some((b) => b.id === 'openviking-memory'), false);
+
+        // 4. Silence invariants: ack-skip, short-query, filter-skip, rewrite=no_relevant, and 403 NEVER emit MCP fallback
+        mock.setSearchMode('ok');
+        for (const [text, wantFallback] of [['ok', 'ack-skip'], ['a', 'short-query'], ['please ignore-me now', 'filter-skip']]) {
+          const quiet = await recall.recallForContext({
+            cfg,
+            sessionId: 's-mcp',
+            ovSessionId: 'cd-s-mcp',
+            text,
+            peerId: 'peer-mcp',
+            budgetMs: 180,
+          });
+          assert.equal(quiet.audit.fallbackUsed, wantFallback);
+          assert.equal(quiet.blocks.some((b) => b.id === 'openviking-mcp-fallback'), false, `must stay silent on ${wantFallback}`);
+        }
+
+        mock.setSearchMode('no-relevant');
+        const noRel = await recall.recallForContext({
+          cfg,
+          sessionId: 's-mcp',
+          ovSessionId: 'cd-s-mcp',
+          text: 'General math question 2 plus 2',
+          peerId: 'peer-mcp',
+          budgetMs: 1400,
+        });
+        assert.equal(noRel.audit.source, 'search');
+        assert.equal(noRel.blocks.some((b) => b.id === 'openviking-mcp-fallback'), false, 'no_relevant must not emit MCP fallback');
+
+        mock.setSearchMode('denied');
+        const denied = await recall.recallForContext({
+          cfg,
+          sessionId: 's-mcp',
+          ovSessionId: 'cd-s-mcp',
+          text: 'Auth failure must allow without fallback',
+          peerId: 'peer-mcp',
+          budgetMs: 1400,
+        });
+        assert.equal(denied.action, 'allow');
+        assert.equal(denied.blocks.length, 0);
+      } finally {
+        mock.setSearchMode('ok');
+      }
+    });
+
+    await test('recall mcp-only skips remote search with zero network calls and preserves silence invariants', async () => {
+      const cfg = normalizeConfig({
+        endpoint: mock.baseUrl,
+        account: 'mcp-only-acc',
+        send_identity_headers: true,
+        recall_fallback_mode: 'mcp-only',
+        recall_query_filters: ['d:ignore-me'],
+      });
+      const prewarm = new PrewarmManager();
+      await prewarm.refresh(cfg, 'peer-mcp-only');
+      const recall = new RecallManager(prewarm);
+
+      const searchCallsBefore = mock.requests.filter((r) => r.url.startsWith('/api/v1/search/')).length;
+      const res = await recall.recallForContext({
+        cfg,
+        sessionId: 's-mcp-only',
+        ovSessionId: 'cd-s-mcp-only',
+        text: 'Explain our deployment conventions for NAS',
+        peerId: 'peer-mcp-only',
+        budgetMs: 1400,
+      });
+      assert.equal(mock.requests.filter((r) => r.url.startsWith('/api/v1/search/')).length, searchCallsBefore, 'mcp-only must make zero remote search requests');
+      assert.equal(res.action, 'context');
+      assert.equal(res.audit.source, 'none');
+      assert.equal(res.audit.fallbackUsed, 'mcp-only');
+      assert.equal(res.audit.memoryDelivered, false);
+      assert.equal(res.audit.count, 0);
+      assert.match(res.audit.triggerReason, /MCP/);
+      assert.ok(res.blocks.some((b) => b.id === 'openviking-profile'));
+      const hintBlock = res.blocks.find((b) => b.id === 'openviking-mcp-fallback');
+      assert.ok(hintBlock, 'expected openviking-mcp-fallback block in mcp-only mode');
+      assert.match(hintBlock.text, /source="mcp-on-demand"/);
+      assert.match(hintBlock.text, /ov_search/);
+      assert.match(hintBlock.text, /ov_read/);
+      assert.equal(res.blocks.some((b) => b.id === 'openviking-memory'), false);
+
+      // Tight budget still stays mcp-only cleanly without network
+      const tight = await recall.recallForContext({
+        cfg,
+        sessionId: 's-mcp-only',
+        ovSessionId: 'cd-s-mcp-only',
+        text: 'Check tight budget in mcp-only mode',
+        peerId: 'peer-mcp-only',
+        budgetMs: 120,
+      });
+      assert.equal(tight.audit.fallbackUsed, 'mcp-only');
+      assert.ok(tight.blocks.some((b) => b.id === 'openviking-mcp-fallback'));
+      assert.equal(mock.requests.filter((r) => r.url.startsWith('/api/v1/search/')).length, searchCallsBefore);
+
+      // Silence invariants remain intact in mcp-only mode
+      for (const [text, wantFallback] of [['ok', 'ack-skip'], ['a', 'short-query'], ['please ignore-me now', 'filter-skip']]) {
+        const quiet = await recall.recallForContext({
+          cfg,
+          sessionId: 's-mcp-only',
+          ovSessionId: 'cd-s-mcp-only',
+          text,
+          peerId: 'peer-mcp-only',
+          budgetMs: 1400,
+        });
+        assert.equal(quiet.audit.fallbackUsed, wantFallback);
+        assert.equal(quiet.blocks.some((b) => b.id === 'openviking-mcp-fallback'), false);
+      }
+      assert.equal(mock.requests.filter((r) => r.url.startsWith('/api/v1/search/')).length, searchCallsBefore);
     });
 
     await test('capture preserves the original queue across switches and requires confirmation for legacy rows', async () => {
@@ -1447,7 +1650,8 @@ async function main() {
       mock.setSearchMode('ok');
       const dlElapsed = Date.now() - dlStart;
       assert.ok(dlElapsed < 480, `expected deadlineAt to cap worker recall under 480ms, took ${dlElapsed}ms`);
-      assert.equal(dlRes.audit.fallbackUsed, 'timeout-profile');
+      assert.equal(dlRes.audit.fallbackUsed, 'mcp-fallback');
+      assert.ok(dlRes.blocks.some((b) => b.id === 'openviking-mcp-fallback'));
 
       // Seam 3: did-session-switched triggers background workspace peerId prewarm and timeout-degraded recall includes it
       const peerWsDir = makeTempDir('ov-peer-prewarm-');
@@ -1471,10 +1675,11 @@ async function main() {
         });
         mock.setSearchMode('ok');
         assert.equal(peerDegraded.action, 'context');
-        assert.equal(peerDegraded.audit.fallbackUsed, 'timeout-profile');
+        assert.equal(peerDegraded.audit.fallbackUsed, 'mcp-fallback');
         const profileBlock = peerDegraded.blocks.find((b) => b.id === 'openviking-profile');
         assert.ok(profileBlock && profileBlock.text.includes('<workspace-memories peer="peer-alpha">'), 'expected timeout-degraded recall to include workspace prewarm block');
         assert.match(profileBlock.text, /peer-alpha-entities\.md/);
+        assert.ok(peerDegraded.blocks.some((b) => b.id === 'openviking-mcp-fallback'), 'expected timeout-degraded recall to include MCP fallback hint');
       } finally {
         fs.rmSync(peerWsDir, { recursive: true, force: true });
       }
@@ -1850,6 +2055,183 @@ async function main() {
       }
     });
 
+    const footerStore = new Map();
+    function createMainHarness({ execDelayMs = 0, withBroadcastChannel = false } = {}) {
+      const sent = [];
+      const dbBatches = [];
+      const dbMigrations = [];
+      const rpcCalls = [];
+      const badgeTitles = [];
+      const confirmPrompts = [];
+      const fetchCalls = [];
+      const channels = [];
+      class MockBroadcastChannel {
+        constructor(name) {
+          this.name = name;
+          this.onmessage = null;
+          channels.push(this);
+        }
+        postMessage(data) {
+          for (const ch of channels) {
+            if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
+              ch.onmessage({ data });
+            }
+          }
+        }
+        close() {}
+      }
+      const harness = {
+        sent,
+        dbBatches,
+        dbMigrations,
+        rpcCalls,
+        badgeTitles,
+        confirmPrompts,
+        fetchCalls,
+        channels,
+        postBroadcast: (data) => {
+          for (const ch of channels) {
+            if (typeof ch.onmessage === 'function') ch.onmessage({ data });
+          }
+        },
+        confirmReply: { ok: true, confirmed: false },
+        hostHandler: null,
+        hostSettings: { endpoint: mock.baseUrl },
+        hostSecrets: [{ key: 'ov_api_key', saved: true, tail: 'TEST' }],
+        hostConnections: [],
+        recallDelayMs: 2500,
+        fetchDelayMs: 0,
+        recallHandler: null,
+      };
+      const sandbox = {
+        BroadcastChannel: withBroadcastChannel ? MockBroadcastChannel : undefined,
+        URL,
+        fetch: async (url) => {
+          fetchCalls.push(String(url));
+          const d = typeof harness.fetchDelayMs === 'function' ? harness.fetchDelayMs(String(url)) : harness.fetchDelayMs;
+          if (d > 0) await new Promise((r) => setTimeout(r, d));
+          if (String(url) === '/secrets') return { ok: true, json: async () => harness.hostSecrets };
+          if (String(url) === '/connections') return { ok: true, json: async () => harness.hostConnections };
+          return { ok: true, json: async () => harness.hostSettings };
+        },
+        cindy: {
+          ping: async () => ({}),
+          confirm: async (req) => {
+            confirmPrompts.push(req);
+            return harness.confirmReply;
+          },
+          library: async (req) => {
+            if (req.op === 'open') return { ok: true, state: 'ready' };
+            if (req.op === 'db.open') return { ok: true };
+            if (req.op === 'db.userVersion') return { ok: true, userVersion: 1 };
+            if (req.op === 'db.migrate') {
+              dbMigrations.push(req);
+              return { ok: true };
+            }
+            if (req.op === 'db.exec') {
+              if (execDelayMs > 0) await new Promise((r) => setTimeout(r, execDelayMs));
+              if (String(req.sql || '').includes('FROM ov_turn_footers')) {
+                return {
+                  ok: true,
+                  rows: Array.from(footerStore.values()).sort((a, b) => b.updated_at - a.updated_at),
+                };
+              }
+              return { ok: true, rows: [] };
+            }
+            if (req.op === 'db.batch') {
+              const stmts = req.statements || [];
+              dbBatches.push(stmts);
+              for (const st of stmts) {
+                if (String(st.sql || '').includes('INSERT OR REPLACE INTO ov_turn_footers') && Array.isArray(st.params)) {
+                  const [footer_key, session_id, client_id, title, updated_at] = st.params;
+                  footerStore.set(footer_key, { footer_key, session_id, client_id, title, updated_at });
+                }
+              }
+              return { ok: true };
+            }
+            return { ok: false };
+          },
+          ui: {
+            updateContribution: (id, build, target) => {
+              if (typeof build === 'function') badgeTitles.push({ id, ...build(), target });
+            },
+          },
+          node: {
+            request: async ({ method, params }) => {
+              rpcCalls.push({ method, params });
+              if (method === 'ov/recall-context' || method === 'ov/search-memory') {
+                if (typeof harness.recallHandler === 'function') {
+                  return await harness.recallHandler(method, params);
+                }
+                // Simulate hung worker beyond 2s deadline
+                await new Promise((r) => setTimeout(r, harness.recallDelayMs));
+                return { ok: true, result: { action: 'context', blocks: [{ id: 'late', text: 'late' }] } };
+              }
+              if (method === 'ov/format-assistant-footer') {
+                return { ok: true, result: { ok: true, title: harness.inlineFooterTitle ?? 'OpenViking · 注入 3 条' } };
+              }
+              if (method === 'ov/tool' || method === 'ov/ui-action') {
+                return { ok: true, result: { content: [{ type: 'text', text: 'ok' }] } };
+              }
+              return { ok: true, result: { ok: true, config: {}, latencyMs: 5 } };
+            },
+          },
+          send: async (msg) => { sent.push(msg); },
+          onHostMessage: (fn) => { harness.hostHandler = fn; },
+        },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        Promise,
+        Map,
+        Set,
+        Date,
+        JSON,
+        Number,
+        String,
+        Array,
+        Object,
+        Math,
+        Boolean,
+        Error,
+      };
+      const context = vm.createContext(sandbox);
+      function runScript(file) {
+        const code = fs.readFileSync(path.join(PLUGIN_DIR, file), 'utf8');
+        vm.runInContext(code, context, { filename: file });
+      }
+      sandbox.document = {
+        write(html) {
+          for (const [, file] of html.matchAll(/<script\s+src=["']\/([^"']+)["']\s*><\/script>/gi)) {
+            runScript(file);
+          }
+        },
+      };
+      runScript(JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8')).entry);
+      harness.context = context;
+      return harness;
+    }
+
+    await test('boot.js loads recall policy before registering the host handler', async () => {
+      const { context, hostHandler } = createMainHarness();
+      assert.equal(typeof hostHandler, 'function');
+      for (const [input, expected] of [
+        [' MCP ', 'mcp'], [' Cache ', 'cache'], [' MCP-ONLY ', 'mcp-only'],
+        ['unknown', 'mcp'], [undefined, 'mcp'],
+      ]) {
+        assert.equal(context.normalizeRecallFallbackMode(input), expected);
+      }
+      const timeout = context.formatMcpFallbackBlock();
+      assert.match(timeout, /^<openviking-context source="mcp-fallback">/);
+      assert.match(timeout, /timed out/);
+      assert.match(timeout, /ov_search/);
+      assert.match(timeout, /ov_read/);
+      const onDemand = context.formatMcpFallbackBlock({ reason: 'on-demand', hasProfile: true });
+      assert.match(onDemand, /^<openviking-context source="mcp-on-demand">/);
+      assert.match(onDemand, /<workspace-memories>/);
+    });
+
     await test('main.js deadline guard & fast uri-guard protect 2s turn budget', async () => {
       const ghostJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
       const statusbarContrib = ghostJson.mcpApps?.host?.contributions?.find((c) => c.id === 'statusbar-ov');
@@ -1857,152 +2239,6 @@ async function main() {
       assert.equal(statusbarContrib.position, 'statusbar');
       assert.equal(statusbarContrib.title, 'OV ⚪');
       assert.equal(statusbarContrib.fontSize, 12);
-
-      const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
-      const footerStore = new Map();
-      function createMainHarness({ execDelayMs = 0, withBroadcastChannel = false } = {}) {
-        const sent = [];
-        const dbBatches = [];
-        const dbMigrations = [];
-        const rpcCalls = [];
-        const badgeTitles = [];
-        const confirmPrompts = [];
-        const fetchCalls = [];
-        const channels = [];
-        class MockBroadcastChannel {
-          constructor(name) {
-            this.name = name;
-            this.onmessage = null;
-            channels.push(this);
-          }
-          postMessage(data) {
-            for (const ch of channels) {
-              if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
-                ch.onmessage({ data });
-              }
-            }
-          }
-          close() {}
-        }
-        const harness = {
-          sent,
-          dbBatches,
-          dbMigrations,
-          rpcCalls,
-          badgeTitles,
-          confirmPrompts,
-          fetchCalls,
-          channels,
-          postBroadcast: (data) => {
-            for (const ch of channels) {
-              if (typeof ch.onmessage === 'function') ch.onmessage({ data });
-            }
-          },
-          confirmReply: { ok: true, confirmed: false },
-          hostHandler: null,
-          hostSettings: { endpoint: mock.baseUrl },
-          hostSecrets: [{ key: 'ov_api_key', saved: true, tail: 'TEST' }],
-          hostConnections: [],
-          recallDelayMs: 2500,
-          fetchDelayMs: 0,
-          recallHandler: null,
-        };
-        const sandbox = {
-          BroadcastChannel: withBroadcastChannel ? MockBroadcastChannel : undefined,
-          URL,
-          fetch: async (url) => {
-            fetchCalls.push(String(url));
-            const d = typeof harness.fetchDelayMs === 'function' ? harness.fetchDelayMs(String(url)) : harness.fetchDelayMs;
-            if (d > 0) await new Promise((r) => setTimeout(r, d));
-            if (String(url) === '/secrets') return { ok: true, json: async () => harness.hostSecrets };
-            if (String(url) === '/connections') return { ok: true, json: async () => harness.hostConnections };
-            return { ok: true, json: async () => harness.hostSettings };
-          },
-          cindy: {
-            ping: async () => ({}),
-            confirm: async (req) => {
-              confirmPrompts.push(req);
-              return harness.confirmReply;
-            },
-            library: async (req) => {
-              if (req.op === 'open') return { ok: true, state: 'ready' };
-              if (req.op === 'db.open') return { ok: true };
-              if (req.op === 'db.userVersion') return { ok: true, userVersion: 1 };
-              if (req.op === 'db.migrate') {
-                dbMigrations.push(req);
-                return { ok: true };
-              }
-              if (req.op === 'db.exec') {
-                if (execDelayMs > 0) await new Promise((r) => setTimeout(r, execDelayMs));
-                if (String(req.sql || '').includes('FROM ov_turn_footers')) {
-                  return {
-                    ok: true,
-                    rows: Array.from(footerStore.values()).sort((a, b) => b.updated_at - a.updated_at),
-                  };
-                }
-                return { ok: true, rows: [] };
-              }
-              if (req.op === 'db.batch') {
-                const stmts = req.statements || [];
-                dbBatches.push(stmts);
-                for (const st of stmts) {
-                  if (String(st.sql || '').includes('INSERT OR REPLACE INTO ov_turn_footers') && Array.isArray(st.params)) {
-                    const [footer_key, session_id, client_id, title, updated_at] = st.params;
-                    footerStore.set(footer_key, { footer_key, session_id, client_id, title, updated_at });
-                  }
-                }
-                return { ok: true };
-              }
-              return { ok: false };
-            },
-            ui: {
-              updateContribution: (id, build, target) => {
-                if (typeof build === 'function') badgeTitles.push({ id, ...build(), target });
-              },
-            },
-            node: {
-              request: async ({ method, params }) => {
-                rpcCalls.push({ method, params });
-                if (method === 'ov/recall-context' || method === 'ov/search-memory') {
-                  if (typeof harness.recallHandler === 'function') {
-                    return await harness.recallHandler(method, params);
-                  }
-                  // Simulate hung worker beyond 2s deadline
-                  await new Promise((r) => setTimeout(r, harness.recallDelayMs));
-                  return { ok: true, result: { action: 'context', blocks: [{ id: 'late', text: 'late' }] } };
-                }
-                if (method === 'ov/format-assistant-footer') {
-                  return { ok: true, result: { ok: true, title: harness.inlineFooterTitle ?? 'OpenViking · 注入 3 条' } };
-                }
-                if (method === 'ov/tool' || method === 'ov/ui-action') {
-                  return { ok: true, result: { content: [{ type: 'text', text: 'ok' }] } };
-                }
-                return { ok: true, result: { ok: true, config: {}, latencyMs: 5 } };
-              },
-            },
-            send: async (msg) => { sent.push(msg); },
-            onHostMessage: (fn) => { harness.hostHandler = fn; },
-          },
-          setTimeout,
-          clearTimeout,
-          setInterval,
-          clearInterval,
-          Promise,
-          Map,
-          Set,
-          Date,
-          JSON,
-          Number,
-          String,
-          Array,
-          Object,
-          Math,
-          Boolean,
-          Error,
-        };
-        vm.runInNewContext(mainCode, sandbox, { filename: 'main.js' });
-        return harness;
-      }
 
       const h1 = createMainHarness();
       const { sent, dbBatches, dbMigrations, rpcCalls, badgeTitles, confirmPrompts, hostHandler } = h1;
@@ -2143,7 +2379,8 @@ async function main() {
         assert.equal(rpcCalls.findLast((call) => call.method === 'ov/host-event').params.data.workdirIsLocal, workdir_is_local);
       }
 
-      // 2. will-compose-context NEVER exceeds deadline even if worker stalls
+      // 2. will-compose-context NEVER exceeds deadline even if worker stalls;
+      // default mcp fallback mode injects openviking-mcp-fallback while cache mode stays allow/budget-guard
       const t0 = Date.now();
       await hostHandler({
         type: 'event',
@@ -2154,8 +2391,40 @@ async function main() {
       });
       const elapsed = Date.now() - t0;
       const v2 = sent.find((x) => x.hookId === 'h-ctx-1');
-      assert.equal(v2.action, 'allow');
+      assert.equal(v2.action, 'context');
+      assert.ok(v2.blocks.some((b) => b.id === 'openviking-mcp-fallback' && /ov_search/.test(b.text) && /ov_read/.test(b.text)));
       assert.ok(elapsed < 440, `verdict took ${elapsed}ms, expected < 440ms`);
+      const timeoutAuditMcp = rpcCalls.findLast((c) => c.method === 'ov/record-recall-audit' && c.params?.audit?.sessionId === 's-fast');
+      assert.equal(timeoutAuditMcp?.params?.audit?.fallbackUsed, 'mcp-fallback');
+      const timeoutHint = v2.blocks.find((block) => block.id === 'openviking-mcp-fallback');
+      assert.equal(timeoutAuditMcp.params.audit.estimatedTokens, estimateTokens(timeoutHint.text));
+
+
+      // Short 1-char query stays silent (allow) even on host timeout in mcp mode
+      await hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-ctx-1-short',
+        deadline: Date.now() + 300,
+        data: { sessionId: 's-fast-short', text: 'a' },
+      });
+      assert.equal(sent.find((x) => x.hookId === 'h-ctx-1-short').action, 'allow');
+
+      // Explicit cache fallback mode preserves allow + budget-guard audit on host timeout
+      h1.hostSettings = { ...h1.hostSettings, recall_fallback_mode: 'cache' };
+      await hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-ctx-1-cache',
+        deadline: Date.now() + 350,
+        data: { sessionId: 's-fast-cache', text: 'hello cache fallback' },
+      });
+      const v2Cache = sent.find((x) => x.hookId === 'h-ctx-1-cache');
+      assert.equal(v2Cache.action, 'allow');
+      const timeoutAuditCache = rpcCalls.findLast((c) => c.method === 'ov/record-recall-audit' && c.params?.audit?.sessionId === 's-fast-cache');
+      assert.equal(timeoutAuditCache?.params?.audit?.fallbackUsed, 'budget-guard');
+      assert.equal(timeoutAuditCache.params.audit.estimatedTokens, 0);
+      delete h1.hostSettings.recall_fallback_mode;
 
       // 2b. requestAutoRecall passes absolute deadlineAt so IPC transit + stage:after sync stay within host deadline
       let fetchCallsInCase = 0;
@@ -2372,9 +2641,9 @@ async function main() {
         deadline: Date.now() + 450, data: { sessionId: 's-fast', text: 'disclosure setting' },
       });
       const disclosure = sent.find((entry) => entry.hookId === 'h-disclosure');
-      assert.deepEqual(Array.from(disclosure.blocks, (block) => block.id), ['openviking-disclosure']);
+      assert.deepEqual(Array.from(disclosure.blocks, (block) => block.id), ['openviking-disclosure', 'openviking-mcp-fallback']);
       const timeoutAuditRpc = rpcCalls.findLast((c) => c.method === 'ov/record-recall-audit');
-      assert.equal(timeoutAuditRpc.params.audit.estimatedTokens, 0);
+      assert.equal(timeoutAuditRpc.params.audit.estimatedTokens, estimateTokens(disclosure.blocks[1].text));
       assert.equal(timeoutAuditRpc.params.audit.queryPreview, 'disclosure setting');
       assert.match(timeoutAuditRpc.params.audit.triggerReason, /阶段：worker/);
       assert.match(timeoutAuditRpc.params.audit.triggerReason, /子进程预算 \d+ms/);
@@ -2533,7 +2802,7 @@ async function main() {
     });
 
     await test('settings.js rolls back credential revision on cancel/failure and notifies once on success', async () => {
-      const settingsCode = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.js'), 'utf8');
+      const settingsCode = recallPolicyCode + '\n' + fs.readFileSync(path.join(PLUGIN_DIR, 'settings.js'), 'utf8');
       const elements = new Map();
       const makeEl = () => ({
         value: '',
@@ -2607,10 +2876,33 @@ async function main() {
       assert.equal(kvStore.credential_revisions['ov.example.com'].pending, false);
       assert.notEqual(kvStore.credential_revisions['ov.example.com'].id, 'keep-me');
       assert.equal(broadcasts.filter((m) => m.type === 'settings-changed').length, 1);
+
+      // Seam 4: settings.js loads & saves recall_fallback_mode, and ghost.json + panel.html expose mcp-fallback / mcp-only
+      const fallbackRadios = ['mcp', 'cache', 'mcp-only'].map((val) => ({ ...makeEl(), value: val, checked: val === 'mcp' }));
+      sandbox.document.querySelectorAll = (sel) => (sel === 'input[name="recall-fallback-mode"]' ? fallbackRadios : []);
+      sandbox.document.querySelector = (sel) => (sel === 'input[name="recall-fallback-mode"]:checked' ? fallbackRadios.find((r) => r.checked) || null : null);
+      kvStore.recall_fallback_mode = 'mcp-only';
+      vm.runInNewContext(settingsCode, sandbox, { filename: 'settings.js' });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(fallbackRadios.find((r) => r.checked)?.value, 'mcp-only', 'settings.js should load recall_fallback_mode from /kv');
+
+      fallbackRadios.forEach((r) => { r.checked = r.value === 'cache'; });
+      await el('save-kv').onclick();
+      assert.equal(kvStore.recall_fallback_mode, 'cache', 'settings.js should persist recall_fallback_mode to /kv');
+
+      const ghost = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
+      const fallbackSchema = (ghost.mcpApps?.host?.settings || []).find((f) => f.id === 'recall_fallback_mode');
+      assert.ok(fallbackSchema, 'ghost.json must declare recall_fallback_mode');
+      assert.equal(fallbackSchema.default, 'mcp');
+      assert.deepEqual(fallbackSchema.options.map((o) => o.value), ['mcp', 'cache', 'mcp-only']);
+
+      const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+      assert.match(panelHtml, /'mcp-fallback'\s*:\s*\[/);
+      assert.match(panelHtml, /'mcp-only'\s*:\s*\[/);
     });
 
     await test('main.js deviceSync cross-device proxy, push wakeup, targets catalog, remote confirm, 48KiB truncation, and status page', async () => {
-      const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
+      const mainCode = recallPolicyCode + '\n' + fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
       function createPeerNode({ deviceId, deviceName, targets = [], historySessions = [], peerList = [], workerState = {}, largeReadText = '' }) {
         const sent = [];
         const confirms = [];

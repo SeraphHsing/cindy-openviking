@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeRecallFallbackMode } = require('../../recall-policy.js');
+
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -17,6 +19,7 @@ const DEFAULT_CONFIG = Object.freeze({
   recallMaxContentChars: 12000,
   recallMaxTokens: 1600,
   recallPeerScope: 'all',
+  recallFallbackMode: 'mcp',
   recallRewrite: false,
   recallQueryFilters: [],
   captureFilters: [],
@@ -62,6 +65,7 @@ function normalizeConfig(raw = {}) {
   const sendIdentityVal = src.send_identity_headers ?? src.sendIdentityHeaders;
   const rawPeerScope = trimString(src.recall_peer_scope ?? src.recallPeerScope, DEFAULT_CONFIG.recallPeerScope).toLowerCase();
   const recallPeerScope = rawPeerScope === 'actor' ? 'actor' : 'all';
+  const recallFallbackMode = normalizeRecallFallbackMode(src.recall_fallback_mode ?? src.recallFallbackMode);
   return {
     enabled: src.enabled !== false,
     endpoint: normalizeEndpoint(src.endpoint),
@@ -72,6 +76,7 @@ function normalizeConfig(raw = {}) {
     recallMaxContentChars: clampInt(src.recall_max_content_chars ?? src.recallMaxContentChars, DEFAULT_CONFIG.recallMaxContentChars, 1000, 28000),
     recallMaxTokens: clampInt(src.recall_max_tokens ?? src.recallMaxTokens, DEFAULT_CONFIG.recallMaxTokens, 200, 8000),
     recallPeerScope,
+    recallFallbackMode,
     recallRewrite: recallRewriteVal === true,
     recallQueryFilters: normalizeFilterRules(src.recall_query_filters ?? src.recallQueryFilters),
     captureFilters: normalizeFilterRules(src.capture_filters ?? src.captureFilters),

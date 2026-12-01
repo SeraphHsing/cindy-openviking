@@ -59,6 +59,7 @@ let lastPeerSummaryPollAt = 0;
 let localEventSeq = 0;
 const turnFooterKey = ({ sessionId, clientId }) => JSON.stringify([sessionId, clientId]);
 const disclosureText = 'If this response actually relies on OpenViking memory or uses OpenViking tools, end with one short disclosure of what you read or used and what you wrote. In Chinese use “OpenViking：读取了什么 / 写入了什么”. Receiving unused recalled context alone does not require disclosure.';
+const hostTimeoutMcpFallbackText = formatMcpFallbackBlock();
 
 function resolveFooterMode(cfg = configCache) {
   const explicit = String(cfg?.footer_mode || '').trim().toLowerCase();
@@ -1992,6 +1993,17 @@ async function handleHookEvent(msg) {
     }, hardBudgetMs);
     const res = checked?.response;
     const verdict = res && res.ok && res.result ? res.result : { action: 'allow', blocks: [] };
+    const rawQuery = String(msg.data?.text || '').trim();
+    const useHostTimeoutMcpFallback = Boolean(
+      checked?.timedOut &&
+      !verdict.audit &&
+      normalizeRecallFallbackMode(configCache.recall_fallback_mode ?? configCache.recallFallbackMode) !== 'cache' &&
+      rawQuery.length >= 2,
+    );
+    if (useHostTimeoutMcpFallback) {
+      verdict.blocks = [...(verdict.blocks || []), { id: 'openviking-mcp-fallback', text: hostTimeoutMcpFallbackText }];
+      verdict.action = 'context';
+    }
     if (configCache.prompt_disclosure === true && configCache.enabled !== false && resolveFooterMode(configCache) !== 'inline') {
       verdict.blocks = [{ id: 'openviking-disclosure', text: disclosureText }, ...(verdict.blocks || [])];
       verdict.action = 'context';
@@ -2011,16 +2023,22 @@ async function handleHookEvent(msg) {
       });
     }
     if (sid && (verdict.audit || checked?.timedOut)) {
-      const rawQuery = String(msg.data?.text || '').trim();
       const diag = checked?.diag;
       const diagSuffix = diag
         ? `（阶段：${diag.stage}，预算 ${diag.hardBudgetMs}ms，前同步 ${diag.syncBeforeMs}ms，子进程预算 ${diag.workerBudgetMs}ms，子进程 ${diag.workerRpcMs}ms，后同步 ${diag.syncAfterMs}ms，总耗时 ${diag.elapsedMs || 0}ms）`
         : '';
       const audit = verdict.audit || {
-        ts: Date.now(), sessionId: sid, source: 'none', fallbackUsed: 'budget-guard',
-        triggerReason: `召回未在宿主时限内返回，本轮未提交记忆上下文${diagSuffix}。`,
+        ts: Date.now(), sessionId: sid, source: 'none',
+        fallbackUsed: useHostTimeoutMcpFallback ? 'mcp-fallback' : 'budget-guard',
+        triggerReason: useHostTimeoutMcpFallback
+          ? `召回未在宿主时限内返回，已改为提示模型通过 MCP（ov_search / ov_read）自主检索${diagSuffix}。`
+          : `召回未在宿主时限内返回，本轮未提交记忆上下文${diagSuffix}。`,
         queryPreview: rawQuery.slice(0, 140),
-        count: 0, blockChars: 0, estimatedTokens: 0, hasProfile: false, memoryDelivered: false,
+        count: 0,
+        blockChars: useHostTimeoutMcpFallback ? hostTimeoutMcpFallbackText.length : 0,
+        estimatedTokens: useHostTimeoutMcpFallback ? estimateTokens(hostTimeoutMcpFallbackText) : 0,
+        hasProfile: false,
+        memoryDelivered: false,
         rewrite: configCache.recall_rewrite === true ? 'auto' : 'off',
         items: [],
       };

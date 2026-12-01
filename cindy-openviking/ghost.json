@@ -10,7 +10,7 @@
     "zh-CN": "locales/zh-CN.json"
   },
   "version": "1.0.0",
-  "entry": "main.js",
+  "entry": "boot.js",
   "launch": "resident",
   "command": "openviking",
   "settingsHtml": "settings.html",
@@ -512,6 +512,18 @@
           "default": 12000,
           "min": 1000,
           "max": 28000
+        },
+        {
+          "id": "recall_fallback_mode",
+          "title": "自动召回超时或失败时的回退方式",
+          "description": "默认在自动召回超时或失败时保留预热清单并提示模型直接调用 MCP（ov_search / ov_read）；可选回退 6 小时本地缓存，或切换为纯 MCP 按需模式。",
+          "type": "string",
+          "default": "mcp",
+          "options": [
+            { "label": "超时/失败提示调用 MCP（推荐）", "value": "mcp" },
+            { "label": "6 小时本地缓存兜底", "value": "cache" },
+            { "label": "纯 MCP 按需检索（跳过发前远端搜索）", "value": "mcp-only" }
+          ]
         },
         {
           "id": "recall_rewrite",

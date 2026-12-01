@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeRecallFallbackMode, formatMcpFallbackBlock } = require('../../recall-policy.js');
+
 const { connectionScope, parseListSetting } = require('./config.cjs');
 const {
   estimateTokens,
@@ -306,9 +308,21 @@ function extractRecallKeywords(query = '', serverStats = null) {
   return out.slice(0, 8);
 }
 
-function buildTriggerReason({ source, fallbackUsed, cacheMatchKind, rewriteState, hasProfile, error }) {
+function buildTriggerReason({ source, fallbackUsed, mcpFallbackReason, cacheMatchKind, rewriteState, hasProfile, error }) {
   if (rewriteState === 'no_relevant') {
     return '服务端 Query Rewrite 判定本轮对话无需注入历史记忆';
+  }
+  if (fallbackUsed === 'mcp-only') {
+    return '已配置为 MCP 按需模式，跳过发前远端检索并提示模型按需调用 MCP（ov_search / ov_read）';
+  }
+  if (fallbackUsed === 'mcp-fallback') {
+    if (mcpFallbackReason === 'budget') {
+      return '剩余时间不足，已跳过远端检索并提示模型通过 MCP（ov_search / ov_read）自主检索';
+    }
+    if (mcpFallbackReason === 'error') {
+      return '远端检索不可用，已改为提示模型通过 MCP（ov_search / ov_read）自主检索';
+    }
+    return '远端检索超时，已改为提示模型通过 MCP（ov_search / ov_read）自主检索';
   }
   if (fallbackUsed === 'budget-guard') {
     if (source === 'cache-6h') {
@@ -905,8 +919,11 @@ class RecallManager {
     const peerScope = cfg.recallPeerScope === 'actor' ? 'actor' : 'all';
     const cacheMeta = { scope, peerScope, peerId, ovSessionId, keywords: extractRecallKeywords(query) };
 
+    const fallbackMode = normalizeRecallFallbackMode(cfg?.recallFallbackMode);
+    const useCacheFallback = fallbackMode === 'cache';
     let source = 'none';
     let fallbackUsed = '';
+    let mcpFallbackReason = '';
     let cacheMatchKind = '';
     let renderedText = '';
     let items = [];
@@ -915,7 +932,7 @@ class RecallManager {
     let rewriteState = '';
 
     const isAck = !droppedByFilter && isAckOrFillerQuery(query);
-    if (!droppedByFilter && query.length >= 2 && !isAck && reqTimeout > 250) {
+    if (!droppedByFilter && query.length >= 2 && !isAck && fallbackMode !== 'mcp-only' && reqTimeout > 250) {
       const usePeerScope = cfg.recallPeerScope === 'actor' && !this.peerScopeUnsupportedScopes.has(scope);
       const searchBody = {
         query: query.slice(0, 2000),
@@ -931,8 +948,9 @@ class RecallManager {
         ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
       };
 
-      const exactHit = this.getValidCache(cacheKey);
+      const exactHit = useCacheFallback ? this.getValidCache(cacheKey) : null;
       const hasFreshExact = Boolean(
+        useCacheFallback &&
         exactHit &&
         (Date.now() - (exactHit.cachedAt || 0)) <= FRESH_EXACT_CACHE_TTL_MS &&
         (exactHit.renderedText || (Array.isArray(exactHit.items) && exactHit.items.length > 0)),
@@ -1033,32 +1051,46 @@ class RecallManager {
           }
         }
         if (source === 'none') {
-          const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
-          if (hit) {
-            source = 'cache-6h';
-            fallbackUsed = 'cache-6h';
-            cacheMatchKind = hit.kind;
-            items = hit.entry.items || [];
-            renderedText = hit.entry.renderedText || '';
-          } else if (timedOut && prewarmEntry?.blockText) {
-            fallbackUsed = 'timeout-profile';
-          }
-          if (raced.timedOut) {
-            this.captureInFlightSearchForCache(cfg, searchPromise, cacheKey, cacheMeta, query);
-          } else if (timedOut) {
-            this.warmSearchCacheInBackground(cfg, effectiveSearchBody, peerId, cacheKey, cacheMeta, query);
+          if (useCacheFallback) {
+            const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
+            if (hit) {
+              source = 'cache-6h';
+              fallbackUsed = 'cache-6h';
+              cacheMatchKind = hit.kind;
+              items = hit.entry.items || [];
+              renderedText = hit.entry.renderedText || '';
+            } else if (timedOut && prewarmEntry?.blockText) {
+              fallbackUsed = 'timeout-profile';
+            }
+            if (raced.timedOut) {
+              this.captureInFlightSearchForCache(cfg, searchPromise, cacheKey, cacheMeta, query);
+            } else if (timedOut) {
+              this.warmSearchCacheInBackground(cfg, effectiveSearchBody, peerId, cacheKey, cacheMeta, query);
+            }
+          } else {
+            fallbackUsed = 'mcp-fallback';
+            mcpFallbackReason = timedOut ? 'timeout' : 'error';
           }
         }
       }
     } else {
-      fallbackUsed = droppedByFilter ? 'filter-skip' : (isAck ? 'ack-skip' : (reqTimeout <= 250 ? 'budget-guard' : 'short-query'));
-      if (fallbackUsed === 'budget-guard' && query.length >= 2) {
-        const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
-        if (hit) {
-          source = 'cache-6h';
-          cacheMatchKind = hit.kind;
-          items = hit.entry.items || [];
-          renderedText = hit.entry.renderedText || '';
+      fallbackUsed = droppedByFilter
+        ? 'filter-skip'
+        : (isAck ? 'ack-skip' : (query.length < 2 ? 'short-query' : (fallbackMode === 'mcp-only' ? 'mcp-only' : 'budget-guard')));
+      if (fallbackUsed === 'mcp-only') {
+        mcpFallbackReason = 'on-demand';
+      } else if (fallbackUsed === 'budget-guard') {
+        if (useCacheFallback) {
+          const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
+          if (hit) {
+            source = 'cache-6h';
+            cacheMatchKind = hit.kind;
+            items = hit.entry.items || [];
+            renderedText = hit.entry.renderedText || '';
+          }
+        } else {
+          fallbackUsed = 'mcp-fallback';
+          mcpFallbackReason = 'budget';
         }
       }
     }
@@ -1078,11 +1110,23 @@ class RecallManager {
       totalChars += memBlockText.length;
     }
 
+    if (fallbackUsed === 'mcp-fallback' || fallbackUsed === 'mcp-only') {
+      const mcpHintText = formatMcpFallbackBlock({
+        reason: mcpFallbackReason || 'timeout',
+        hasProfile: Boolean(prewarmEntry && prewarmEntry.blockText),
+      });
+      if (mcpHintText && totalChars + mcpHintText.length <= CINDY_MAX_CONTEXT_CHARS) {
+        blocks.push({ id: 'openviking-mcp-fallback', text: mcpHintText });
+        totalChars += mcpHintText.length;
+      }
+    }
+
     const keywords = extractRecallKeywords(query, serverStats);
     const rewrittenQuery = String(serverStats?.rewritten_query || serverStats?.rewrittenQuery || '').trim();
     const triggerReason = buildTriggerReason({
       source,
       fallbackUsed,
+      mcpFallbackReason,
       cacheMatchKind,
       rewriteState,
       hasProfile: Boolean(prewarmEntry && prewarmEntry.blockText),
