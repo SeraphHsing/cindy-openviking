@@ -2,6 +2,13 @@
 
 const { connectionScope, parseListSetting } = require('./config.cjs');
 const {
+  estimateTokens,
+  tokensToCharsBudget,
+  isAckOrFillerQuery,
+  applyInputFilters,
+  createMemoizedFilterCompiler,
+} = require('./input-policy.cjs');
+const {
   getSystemStatus,
   listFs,
   readContent,
@@ -19,27 +26,89 @@ const SESSION_RECENT_CACHE_TTL_MS = 30 * 60 * 1000;
 const RECALL_CACHE_MAX_ENTRIES = 64;
 const CINDY_MAX_CONTEXT_CHARS = 28000; // safe margin below Cindy's 32768 JSON wrapper cap
 const CINDY_MAX_MEMORY_CHARS = 30000;
+const CODING_QUOTA_WEIGHTS = {
+  events: 1,
+  entities: 2,
+  preferences: 1,
+  experiences: 1,
+  resources: 3,
+  skills: 2,
+};
 
-const PURE_ACK_PHRASES = new Set([
-  '好', '好的', '好吧', '好呀', '好哦', '好嘞', '行', '行吧', '可以', '没问题',
-  '收到', '明白', '知道了', '了解', '懂了', '嗯', '嗯嗯', '哦', '哦哦',
-  '是', '是的', '对', '对的', '没错', '继续', '继续吧', '接着', '接着做',
-  '开始', '开始吧', '来吧', '走起', '谢谢', '感谢', '多谢', '辛苦了',
-  '不用了', '算了', '你好', '嗨', '哈喽', '在吗',
-  'ok', 'okay', 'k', 'kk', 'yes', 'yep', 'yeah', 'yup', 'sure', 'fine',
-  'good', 'great', 'nice', 'cool', 'done', 'go', 'go ahead', 'continue',
-  'proceed', 'next', 'thanks', 'thank you', 'thx', 'ty', 'got it', 'roger',
-  'ack', 'hi', 'hello', 'hey', 'nope', 'no', 'cancel', 'never mind', 'nvm',
-]);
+function scaleCodingQuotas(limit = 8) {
+  const slots = Math.max(1, Math.floor(Number(limit) || 8));
+  const order = Object.keys(CODING_QUOTA_WEIGHTS);
+  const quotas = Object.fromEntries(order.map((key) => [key, 0]));
+  if (slots < order.length) {
+    const byWeight = [...order].sort((a, b) => CODING_QUOTA_WEIGHTS[b] - CODING_QUOTA_WEIGHTS[a]);
+    for (let i = 0; i < slots; i++) quotas[byWeight[i]] = 1;
+    return quotas;
+  }
+  for (const key of order) quotas[key] = 1;
+  const totalWeight = Object.values(CODING_QUOTA_WEIGHTS).reduce((sum, w) => sum + w, 0);
+  const ideals = Object.fromEntries(order.map((key) => [key, (slots * CODING_QUOTA_WEIGHTS[key]) / totalWeight]));
+  while (order.reduce((sum, key) => sum + quotas[key], 0) < slots) {
+    const best = order.reduce((acc, cand) => (ideals[cand] - quotas[cand] > ideals[acc] - quotas[acc] ? cand : acc));
+    quotas[best] += 1;
+  }
+  return quotas;
+}
 
-function isAckOrFillerQuery(text) {
-  const cleaned = String(text || '')
-    .trim()
-    .toLowerCase()
-    .replace(/^[\s.,!?;:~`"'()[\]{}<>《》【】，。！？；：、·…—-]+|[\s.,!?;:~`"'()[\]{}<>《》【】，。！？；：、·…—-]+$/g, '')
-    .replace(/\s+/g, ' ');
-  if (!cleaned || cleaned.length > 16) return false;
-  return PURE_ACK_PHRASES.has(cleaned);
+function collectSortedLeafItems(res, prefix = '') {
+  const list = res && res.ok && Array.isArray(res.result) ? res.result : [];
+  return list
+    .filter((item) => item && !item.isDir && (item.rel_path || item.name))
+    .map((item) => ({
+      rel: String(item.rel_path || item.name).replace(/^\/+/, ''),
+      prefix,
+      abstract: typeof item.abstract === 'string' ? item.abstract.trim() : '',
+      modMs: item.modTime ? (Date.parse(item.modTime) || 0) : 0,
+    }));
+}
+
+function collectSortedLeafLines(res, { maxCount = 12, prefix = '' } = {}) {
+  return collectSortedLeafItems(res, prefix)
+    .sort((a, b) => b.modMs - a.modMs)
+    .slice(0, maxCount)
+    .map((it) => `- ${it.prefix ? it.prefix + '/' : ''}${it.rel}${it.abstract ? ': ' + it.abstract.slice(0, 90) : ''}`);
+}
+
+function formatBoundedXmlSection(openTag, closeTag, lines, maxTokens, maxChars) {
+  if (!Array.isArray(lines) || lines.length === 0) return '';
+  const overheadChars = openTag.length + closeTag.length + 2;
+  const overheadTokens = estimateTokens(openTag) + estimateTokens(closeTag) + 2;
+  if (maxChars <= overheadChars + 10 || maxTokens <= overheadTokens + 4) return '';
+  const kept = [];
+  let usedChars = overheadChars;
+  let usedTokens = overheadTokens;
+  for (const rawLine of lines) {
+    const line = sanitizeWrapperTags(rawLine);
+    const addChars = line.length + (kept.length > 0 ? 1 : 0);
+    const addTokens = estimateTokens(line);
+    if (usedChars + addChars > maxChars || usedTokens + addTokens > maxTokens) break;
+    kept.push(line);
+    usedChars += addChars;
+    usedTokens += addTokens;
+  }
+  return kept.length > 0 ? `${openTag}\n${kept.join('\n')}\n${closeTag}` : '';
+}
+
+function looksLikeUnknownField(res) {
+  if (!res || (res.status !== 400 && res.status !== 422)) return false;
+  let raw = '';
+  if (typeof res.error === 'string') {
+    raw = res.error;
+  } else if (typeof res.error?.message === 'string') {
+    raw = res.error.message;
+  } else if (res.error) {
+    try {
+      raw = JSON.stringify(res.error);
+    } catch {
+      raw = String(res.error);
+    }
+  }
+  const msg = raw.toLowerCase();
+  return /extra_forbidden|extra inputs are not permitted|unknown field|unrecognized|unexpected keyword|additional properties|peer_scope/.test(msg);
 }
 
 function authRejected(response) {
@@ -80,17 +149,6 @@ function raceLocalTimeout(promise, ms) {
         }
       });
   });
-}
-
-function estimateTokens(text) {
-  if (!text) return 0;
-  let cjk = 0;
-  const s = String(text);
-  for (let i = 0; i < s.length; i++) {
-    if (s.charCodeAt(i) >= 0x3000) cjk++;
-  }
-  const other = s.length - cjk;
-  return Math.ceil(cjk * 1.5 + other / 4);
 }
 
 function globToRegex(glob) {
@@ -141,24 +199,47 @@ function sanitizeWrapperTags(body) {
     .replace(/<\/?openviking-context\b[^>]*>/gi, 'openviking-context-tag');
 }
 
-function elideProfileText(content, maxChars = 2800) {
+function truncateToBudget(text, maxChars, maxTokens, suffix = '\n... [profile truncated]') {
+  let limit = Math.min(text.length, Math.max(40, maxChars - suffix.length));
+  let out = text.slice(0, limit).trimEnd() + suffix;
+  while (limit > 40 && estimateTokens(out) > maxTokens) {
+    limit = Math.max(40, Math.floor(limit * 0.8));
+    out = text.slice(0, limit).trimEnd() + suffix;
+  }
+  return out;
+}
+
+function elideProfileText(content, maxChars = 2400, maxTokens = 900) {
   const text = String(content || '').trim();
-  if (!text || text.length <= maxChars) return text;
+  if (!text) return '';
+  const tokenCharCap = tokensToCharsBudget(text, maxTokens);
+  const effectiveCap = Math.max(200, Math.min(maxChars, tokenCharCap || maxChars));
+  if (text.length <= effectiveCap && estimateTokens(text) <= maxTokens) return text;
   const lines = text.split('\n');
-  if (lines.length <= 12) return text.slice(0, maxChars).trimEnd() + '\n... [profile truncated]';
+  if (lines.length <= 12) return truncateToBudget(text, effectiveCap, maxTokens);
   const head = lines.slice(0, 6).join('\n');
   const marker = '\n... [profile middle elided] ...\n';
-  const remaining = Math.max(200, maxChars - head.length - marker.length);
-  const tailLines = [];
-  let used = 0;
-  for (let i = lines.length - 1; i >= 6; i--) {
-    const cost = lines[i].length + 1;
-    if (used + cost > remaining) break;
-    tailLines.unshift(lines[i]);
-    used += cost;
+  const remainingChars = effectiveCap - head.length - marker.length;
+  const remainingTokens = maxTokens - estimateTokens(head) - estimateTokens(marker);
+  if (remainingChars < 120 || remainingTokens < 40) {
+    return truncateToBudget(text, effectiveCap, maxTokens);
   }
-  if (tailLines.length === 0) return text.slice(0, maxChars).trimEnd() + '\n... [profile truncated]';
-  return head + marker + tailLines.join('\n');
+  const tailLines = [];
+  let usedChars = 0;
+  let usedTokens = 0;
+  for (let i = lines.length - 1; i >= 6; i--) {
+    const costChars = lines[i].length + 1;
+    const costTokens = estimateTokens(lines[i]);
+    if (usedChars + costChars > remainingChars || usedTokens + costTokens > remainingTokens) break;
+    tailLines.unshift(lines[i]);
+    usedChars += costChars;
+    usedTokens += costTokens;
+  }
+  if (tailLines.length === 0) return truncateToBudget(text, effectiveCap, maxTokens);
+  const candidate = head + marker + tailLines.join('\n');
+  return candidate.length <= effectiveCap && estimateTokens(candidate) <= maxTokens
+    ? candidate
+    : truncateToBudget(candidate, effectiveCap, maxTokens);
 }
 
 function inferCindyMemoryType(item, requestedType) {
@@ -237,6 +318,9 @@ function buildTriggerReason({ source, fallbackUsed, cacheMatchKind, rewriteState
     }
     return '剩余时间不足，跳过远端检索' + (hasProfile ? '，仅注入预热画像' : '');
   }
+  if (fallbackUsed === 'filter-skip') {
+    return '命中自定义召回过滤规则，跳过远端语义检索' + (hasProfile ? '，仅保留画像预热' : '');
+  }
   if (fallbackUsed === 'ack-skip') {
     return '纯确认或寒暄短语，跳过远端语义检索' + (hasProfile ? '，仅保留画像预热' : '');
   }
@@ -265,7 +349,8 @@ function buildTriggerReason({ source, fallbackUsed, cacheMatchKind, rewriteState
 }
 
 class PrewarmManager {
-  constructor() {
+  constructor({ onPersist } = {}) {
+    this.onPersist = typeof onPersist === 'function' ? onPersist : () => {};
     this.cache = new Map();
     this.inflight = new Map();
     this.peerCache = new Map();
@@ -298,10 +383,11 @@ class PrewarmManager {
     const peerKey = this.peerCacheKey(cfg, pid);
     const peerEntry = peerKey ? (this.peerCache.get(peerKey) || null) : null;
     if (!userEntry && !peerEntry) return null;
-    const combinedText = [userEntry?.blockText || '', peerEntry?.blockText || '']
-      .filter(Boolean)
-      .join('\n\n')
-      .slice(0, 4800);
+    const userText = userEntry?.blockText || '';
+    const peerText = peerEntry?.blockText || '';
+    const combinedText = userText && peerText
+      ? (userText.length + 2 + peerText.length <= 4800 ? `${userText}\n\n${peerText}` : userText)
+      : (userText || peerText);
     return {
       fetchedAt: Math.max(userEntry?.fetchedAt || 0, peerEntry?.fetchedAt || 0),
       space: userEntry?.space || peerEntry?.space || 'default',
@@ -397,22 +483,24 @@ class PrewarmManager {
           this.invalidateScope(connectionScope(cfg));
           return null;
         }
-        const collect = (res, kind) => (res.ok && Array.isArray(res.result) ? res.result : [])
-          .filter((item) => item && !item.isDir && (item.rel_path || item.name))
-          .map((item) => ({
-            kind,
-            rel: String(item.rel_path || item.name).replace(/^\/+/, ''),
-            abstract: typeof item.abstract === 'string' ? item.abstract.trim() : '',
-            modMs: item.modTime ? (Date.parse(item.modTime) || 0) : 0,
-          }));
-        const allItems = [...collect(prefsRes, 'preferences'), ...collect(entitiesRes, 'entities')]
+        if (!prefsRes.ok && !entitiesRes.ok) {
+          return this.peerCache.get(peerKey) || null;
+        }
+        const allLines = [
+          ...collectSortedLeafItems(prefsRes, 'preferences'),
+          ...collectSortedLeafItems(entitiesRes, 'entities'),
+        ]
           .sort((a, b) => b.modMs - a.modMs)
-          .slice(0, 14);
+          .slice(0, 14)
+          .map((it) => `- ${it.prefix}/${it.rel}${it.abstract ? ': ' + it.abstract.slice(0, 90) : ''}`);
         const safePeer = sanitizeWrapperTags(pid).replace(/"/g, "'");
-        const lines = allItems.map((it) => `- ${it.kind}/${it.rel}${it.abstract ? ': ' + it.abstract.slice(0, 90) : ''}`);
-        const blockText = lines.length > 0
-          ? `<workspace-memories peer="${safePeer}">\n${sanitizeWrapperTags(lines.join('\n')).slice(0, 1500)}\n</workspace-memories>`
-          : '';
+        const blockText = formatBoundedXmlSection(
+          `<workspace-memories peer="${safePeer}">`,
+          '</workspace-memories>',
+          allLines,
+          550,
+          1500,
+        );
         if (this.peerCache.size >= 32) {
           const oldest = this.peerCache.keys().next().value;
           if (oldest) this.peerCache.delete(oldest);
@@ -422,9 +510,12 @@ class PrewarmManager {
           space,
           peerId: pid,
           blockText,
-          memoryCount: allItems.length,
+          memoryCount: allLines.length,
         };
         this.peerCache.set(peerKey, entry);
+        this.onPersist({
+          upsertPrewarms: [{ cacheKey: peerKey, kind: 'peer', ...entry }],
+        });
         return entry;
       } catch {
         return this.peerCache.get(peerKey) || null;
@@ -446,34 +537,64 @@ class PrewarmManager {
         const space = await this.resolveUserSpace(cfg, peerId);
         const profileUri = `viking://user/${space}/memories/profile.md`;
         const prefsUri = `viking://user/${space}/memories/preferences`;
+        const entitiesUri = `viking://user/${space}/memories/entities`;
 
-        const [profileRes, prefsRes, skillsRes] = await Promise.all([
+        const [profileRes, prefsRes, entitiesRes, skillsRes] = await Promise.all([
           readContent(cfg, profileUri, 5000).catch(() => ({ ok: false })),
-          listFs(cfg, prefsUri, 5000).catch(() => ({ ok: false })),
+          listFs(cfg, prefsUri, 5000, { recursive: true }).catch(() => ({ ok: false })),
+          listFs(cfg, entitiesUri, 5000, { recursive: true }).catch(() => ({ ok: false })),
           listSkills(cfg, 5000).catch(() => ({ ok: false })),
         ]);
         if (this.inflight.get(key) !== job) return null;
-        if ([profileRes, prefsRes, skillsRes].some(authRejected)) {
+        if ([profileRes, prefsRes, entitiesRes, skillsRes].some(authRejected)) {
           this.invalidateScope(connectionScope(cfg));
           return null;
         }
-        if (!profileRes.ok && !prefsRes.ok && !skillsRes.ok) {
+        if (!profileRes.ok && !prefsRes.ok && !entitiesRes.ok && !skillsRes.ok) {
           return this.cache.get(key) || null;
         }
 
+        const MAX_USER_PREWARM_TOKENS = 1500;
+        const MAX_USER_PREWARM_CHARS = 3200;
         const parts = [];
+        let usedTokens = 0;
+        let usedChars = 0;
+        const appendSection = (sec) => {
+          if (!sec) return;
+          const sep = parts.length > 0 ? 2 : 0;
+          const t = estimateTokens(sec);
+          if (usedChars + sep + sec.length <= MAX_USER_PREWARM_CHARS && usedTokens + t <= MAX_USER_PREWARM_TOKENS) {
+            parts.push(sec);
+            usedChars += sep + sec.length;
+            usedTokens += t;
+          }
+        };
+
         if (profileRes.ok && typeof profileRes.result === 'string' && profileRes.result.trim()) {
-          parts.push(`<user-profile>\n${sanitizeWrapperTags(elideProfileText(profileRes.result, 2400))}\n</user-profile>`);
+          const profBody = sanitizeWrapperTags(elideProfileText(profileRes.result, 2000, 750));
+          appendSection(`<user-profile>\n${profBody}\n</user-profile>`);
         }
 
-        if (prefsRes.ok && Array.isArray(prefsRes.result) && prefsRes.result.length > 0) {
-          const lines = prefsRes.result
-            .filter((item) => item && !item.isDir && item.name)
-            .slice(0, 12)
-            .map((item) => `- ${item.rel_path || item.name}${item.abstract ? ': ' + item.abstract.trim() : ''}`);
-          if (lines.length > 0) {
-            parts.push(`<user-preferences>\n${lines.join('\n')}\n</user-preferences>`);
-          }
+        const prefLines = collectSortedLeafLines(prefsRes, { maxCount: 12 });
+        if (prefLines.length > 0) {
+          appendSection(formatBoundedXmlSection(
+            '<user-preferences>',
+            '</user-preferences>',
+            prefLines,
+            Math.min(350, MAX_USER_PREWARM_TOKENS - usedTokens),
+            Math.min(1100, MAX_USER_PREWARM_CHARS - usedChars - 2),
+          ));
+        }
+
+        const entityLines = collectSortedLeafLines(entitiesRes, { maxCount: 10 });
+        if (entityLines.length > 0) {
+          appendSection(formatBoundedXmlSection(
+            '<available-memories>',
+            '</available-memories>',
+            entityLines,
+            Math.min(300, MAX_USER_PREWARM_TOKENS - usedTokens),
+            Math.min(900, MAX_USER_PREWARM_CHARS - usedChars - 2),
+          ));
         }
 
         const rawSkills = skillsRes.ok
@@ -483,7 +604,7 @@ class PrewarmManager {
           : [];
         const skillNames = [];
         if (rawSkills.length > 0) {
-          const lines = rawSkills
+          const skillLines = rawSkills
             .filter((s) => s && (s.name || s.uri))
             .slice(0, 16)
             .map((s) => {
@@ -492,21 +613,28 @@ class PrewarmManager {
               const desc = s.description ? ` — ${String(s.description).trim().slice(0, 120)}` : '';
               return `- ${name}${desc}`;
             });
-          if (lines.length > 0) {
-            parts.push(`<available-skills>\n${lines.join('\n')}\n</available-skills>`);
-          }
+          appendSection(formatBoundedXmlSection(
+            '<available-skills>',
+            '</available-skills>',
+            skillLines,
+            Math.min(350, MAX_USER_PREWARM_TOKENS - usedTokens),
+            Math.min(1100, MAX_USER_PREWARM_CHARS - usedChars - 2),
+          ));
         }
 
         const entry = {
           fetchedAt: Date.now(),
           space,
           peerId,
-          blockText: parts.join('\n\n').slice(0, 4800),
+          blockText: parts.join('\n\n'),
           skillCount: skillNames.length,
           hasProfile: parts.some((p) => p.startsWith('<user-profile>')),
           lastError: '',
         };
         this.cache.set(key, entry);
+        this.onPersist({
+          upsertPrewarms: [{ cacheKey: key, kind: 'user', ...entry }],
+        });
         return entry;
       } catch (err) {
         if (this.inflight.get(key) !== job) return null;
@@ -533,7 +661,10 @@ class PrewarmManager {
   hydrateFromList(entries = []) {
     if (!Array.isArray(entries)) return;
     for (const item of entries) {
-      if (item && item.cacheKey && item.blockText !== undefined) {
+      if (!item || !item.cacheKey || item.blockText === undefined) continue;
+      if (item.kind === 'peer') {
+        if (!this.peerCache.has(item.cacheKey)) this.peerCache.set(item.cacheKey, item);
+      } else if (!this.cache.has(item.cacheKey)) {
         this.cache.set(item.cacheKey, item);
       }
     }
@@ -545,8 +676,14 @@ class RecallManager {
     this.prewarm = prewarmManager || new PrewarmManager();
     this.resultCache = new Map();
     this.bgWarmInFlight = new Set();
+    this.peerScopeUnsupportedScopes = new Set();
+    this.getCompiledQueryFiltersFromList = createMemoizedFilterCompiler();
     this.auditsBySession = new Map();
     this.latestAudit = null;
+  }
+
+  getCompiledQueryFilters(cfg) {
+    return this.getCompiledQueryFiltersFromList(cfg?.recallQueryFilters);
   }
 
   hydrate({ audits = [], resultCache = [], prewarms = [] } = {}) {
@@ -589,6 +726,7 @@ class RecallManager {
     const entry = {
       key,
       scope: meta.scope || '',
+      peerScope: meta.peerScope || 'all',
       peerId: meta.peerId || '',
       ovSessionId: meta.ovSessionId || '',
       keywords: Array.isArray(meta.keywords) ? meta.keywords.map((k) => String(k).toLowerCase()) : [],
@@ -617,6 +755,7 @@ class RecallManager {
 
     const scope = connectionScope(cfg);
     if (!scope) return null;
+    const wantPeerScope = cfg?.recallPeerScope === 'actor' ? 'actor' : 'all';
     const now = Date.now();
     const queryKeywords = new Set(extractRecallKeywords(query).map((k) => k.toLowerCase()));
 
@@ -631,6 +770,7 @@ class RecallManager {
       }
       const entryScope = entry.scope || (key.startsWith(scope + ':') ? scope : '');
       if (entryScope !== scope) continue;
+      if ((entry.peerScope || 'all') !== wantPeerScope) continue;
       if ((entry.peerId || '') !== (peerId || '')) continue;
       if (!entry.renderedText && (!Array.isArray(entry.items) || entry.items.length === 0)) continue;
 
@@ -692,7 +832,8 @@ class RecallManager {
 
   buildSearchCacheKey(cfg, ovSessionId, peerId, query) {
     const q = String(query || '').trim().toLowerCase().slice(0, 200);
-    return `${connectionScope(cfg)}:${JSON.stringify([peerId, ovSessionId, q])}`;
+    const peerScope = cfg?.recallPeerScope === 'actor' ? 'actor' : 'all';
+    return `${connectionScope(cfg)}:${JSON.stringify([peerScope, peerId, ovSessionId, q])}`;
   }
 
   invalidateOnAuthError(cfg, reply) {
@@ -741,7 +882,18 @@ class RecallManager {
     }
 
     const prewarmEntry = this.prewarm.getFreshOrTrigger(cfg, peerId);
-    const query = String(text || '').trim();
+    const rawQuery = String(text || '').trim();
+    let query = rawQuery;
+    let droppedByFilter = false;
+    const compiledQueryFilters = this.getCompiledQueryFilters(cfg);
+    if (compiledQueryFilters.length > 0) {
+      const filtered = applyInputFilters(query, compiledQueryFilters, { role: 'user' });
+      if (filtered.dropped) {
+        droppedByFilter = true;
+      } else {
+        query = filtered.text;
+      }
+    }
     const hardLimit = Math.min(Number(cfg.recallMaxContentChars) || 12000, CINDY_MAX_CONTEXT_CHARS);
     const prewarmChars = prewarmEntry && prewarmEntry.blockText ? prewarmEntry.blockText.length : 0;
     const recallCharCap = Math.max(1500, hardLimit - prewarmChars - 300);
@@ -750,7 +902,8 @@ class RecallManager {
     const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1550, Number.isFinite(parsedBudget) ? parsedBudget : 1550));
     const cacheKey = this.buildSearchCacheKey(cfg, ovSessionId, peerId, query);
     const scope = connectionScope(cfg);
-    const cacheMeta = { scope, peerId, ovSessionId, keywords: extractRecallKeywords(query) };
+    const peerScope = cfg.recallPeerScope === 'actor' ? 'actor' : 'all';
+    const cacheMeta = { scope, peerScope, peerId, ovSessionId, keywords: extractRecallKeywords(query) };
 
     let source = 'none';
     let fallbackUsed = '';
@@ -761,17 +914,20 @@ class RecallManager {
     let serverStats = null;
     let rewriteState = '';
 
-    const isAck = isAckOrFillerQuery(query);
-    if (query.length >= 2 && !isAck && reqTimeout > 250) {
+    const isAck = !droppedByFilter && isAckOrFillerQuery(query);
+    if (!droppedByFilter && query.length >= 2 && !isAck && reqTimeout > 250) {
+      const usePeerScope = cfg.recallPeerScope === 'actor' && !this.peerScopeUnsupportedScopes.has(scope);
       const searchBody = {
         query: query.slice(0, 2000),
         mode: 'context',
         purpose: 'coding',
-        limit: cfg.recallLimit || 8,
+        quotas: scaleCodingQuotas(cfg.recallLimit || 8),
+        max_tokens: Number(cfg.recallMaxTokens) || 1600,
         score_threshold: 0.35,
         // Disable 5s expansion fuse inside Cindy's 2s hook unless rewrite is explicitly requested.
         query_expansion: 'off',
         rewrite: cfg.recallRewrite ? 'auto' : 'off',
+        ...(usePeerScope ? { peer_scope: 'actor' } : {}),
         ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
       };
 
@@ -785,11 +941,27 @@ class RecallManager {
       const primaryBudget = hasFreshExact
         ? Math.min(basePrimaryBudget, FRESH_EXACT_REVALIDATE_BUDGET_MS)
         : basePrimaryBudget;
-      const searchPromise = searchContext(cfg, searchBody, peerId, Math.max(6000, basePrimaryBudget + 2000));
-      const raced = await raceLocalTimeout(searchPromise, primaryBudget);
-      const res = raced.timedOut
+      let effectiveSearchBody = searchBody;
+      let searchPromise = searchContext(cfg, effectiveSearchBody, peerId, Math.max(6000, basePrimaryBudget + 2000));
+      let raced = await raceLocalTimeout(searchPromise, primaryBudget);
+      let res = raced.timedOut
         ? { ok: false, status: 0, result: null, error: { message: `请求超时(${primaryBudget}ms)` } }
         : (raced.value || { ok: false, status: 0, result: null, error: { message: 'Empty response' } });
+      if (!raced.timedOut && usePeerScope && looksLikeUnknownField(res)) {
+        this.peerScopeUnsupportedScopes.add(scope);
+        const downgradedBody = { ...searchBody };
+        delete downgradedBody.peer_scope;
+        effectiveSearchBody = downgradedBody;
+        const leftAfterReject = reqTimeout - (Date.now() - startedAt);
+        if (leftAfterReject >= 220) {
+          const retryBudget = Math.max(200, leftAfterReject - 20);
+          searchPromise = searchContext(cfg, effectiveSearchBody, peerId, Math.max(6000, retryBudget + 2000));
+          raced = await raceLocalTimeout(searchPromise, retryBudget);
+          res = raced.timedOut
+            ? { ok: false, status: 0, result: null, error: { message: `请求超时(${retryBudget}ms)` } }
+            : (raced.value || { ok: false, status: 0, result: null, error: { message: 'Empty response' } });
+        }
+      }
       if (!raced.timedOut && this.invalidateOnAuthError(cfg, res)) return { action: 'allow', blocks: [], audit: null };
       if (res.ok && res.result) {
         source = 'search';
@@ -874,12 +1046,12 @@ class RecallManager {
           if (raced.timedOut) {
             this.captureInFlightSearchForCache(cfg, searchPromise, cacheKey, cacheMeta, query);
           } else if (timedOut) {
-            this.warmSearchCacheInBackground(cfg, searchBody, peerId, cacheKey, cacheMeta, query);
+            this.warmSearchCacheInBackground(cfg, effectiveSearchBody, peerId, cacheKey, cacheMeta, query);
           }
         }
       }
     } else {
-      fallbackUsed = isAck ? 'ack-skip' : (reqTimeout <= 250 ? 'budget-guard' : 'short-query');
+      fallbackUsed = droppedByFilter ? 'filter-skip' : (isAck ? 'ack-skip' : (reqTimeout <= 250 ? 'budget-guard' : 'short-query'));
       if (fallbackUsed === 'budget-guard' && query.length >= 2) {
         const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
         if (hit) {

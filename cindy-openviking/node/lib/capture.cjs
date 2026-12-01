@@ -7,14 +7,167 @@ const {
   sendSessionMessage,
   commitSession,
 } = require('./ov-http.cjs');
-const { estimateTokens, isBypassed } = require('./recall.cjs');
+const { isBypassed } = require('./recall.cjs');
+const {
+  estimateTokens,
+  isAckOrFillerQuery,
+  sanitizeCapturedText,
+  applyInputFilters,
+  createMemoizedFilterCompiler,
+} = require('./input-policy.cjs');
 const { connectionScope } = require('./config.cjs');
 
 const BATCH_LIMIT = 100;
 const MAX_SEEN_KEYS = 4000;
 
-const ACK_RE = /^(?:ok|okay|k|yes|yep|no|nope|thanks|thank you|thx|done|收到|好的|好|嗯|可以|继续|不用|不需要|没了|好了)[.!?。！？\s]*$/i;
 const SLASH_COMMAND_RE = /^\/[a-z0-9_-]{1,64}\b/i;
+const TOOL_CALL_TYPES = new Set(['tool_call', 'toolcall', 'tool_use', 'tooluse', 'function_call', 'functioncall']);
+const TOOL_RESULT_TYPES = new Set(['tool_result', 'toolresult', 'tool_output', 'tooloutput', 'function_call_output', 'functioncalloutput']);
+const DEFAULT_TOOL_OUTPUT_MAX_CHARS = 200000;
+
+function normalizeBlockType(value) {
+  return String(value || '').toLowerCase().replace(/[-\s]/g, '_');
+}
+
+function parseMaybeJsonObj(value) {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return value;
+  }
+}
+
+function stringifyToolOutput(value, maxChars = DEFAULT_TOOL_OUTPUT_MAX_CHARS) {
+  if (value == null) return '';
+  let text = '';
+  if (typeof value === 'string') {
+    text = value;
+  } else if (Array.isArray(value)) {
+    const chunks = value
+      .map((b) => (b && typeof b === 'object' && typeof b.text === 'string' ? b.text : ''))
+      .filter(Boolean);
+    if (chunks.length > 0) {
+      text = chunks.join('\n');
+    } else {
+      try {
+        text = JSON.stringify(value);
+      } catch {
+        text = String(value);
+      }
+    }
+  } else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = String(value);
+    }
+  }
+  const clean = sanitizeCapturedText(text);
+  return clean.length > maxChars ? clean.slice(0, Math.max(0, maxChars - 16)).trimEnd() + '\n[truncated]' : clean;
+}
+
+function normalizeToolInputValue(rawInput) {
+  const parsed = parseMaybeJsonObj(rawInput);
+  if (parsed === undefined || parsed === null || parsed === '') return undefined;
+  return typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
+}
+
+function buildStructuredToolPart(block, kind) {
+  const id = oneLine(block.call_id || block.callId || block.tool_call_id || block.toolCallId || block.tool_use_id || block.toolUseId || block.id || '');
+  const name = oneLine(block.name || block.tool_name || block.toolName || block.tool || block.function?.name || '');
+  const status = kind === 'call'
+    ? 'running'
+    : ((block.is_error || block.isError || block.error || block.state?.error) ? 'error' : (oneLine(block.status || block.state?.status || '') || 'completed'));
+  const part = { type: 'tool' };
+  if (id) part.tool_id = id;
+  if (name) part.tool_name = name;
+  part.tool_status = status;
+  if (kind === 'call') {
+    const rawInput = block.input ?? block.state?.input ?? block.arguments ?? block.args ?? block.params ?? block.function?.arguments ?? block.command;
+    const normalizedInput = normalizeToolInputValue(rawInput);
+    if (normalizedInput !== undefined) part.tool_input = normalizedInput;
+  } else {
+    if (block.state?.input !== undefined) {
+      const normalizedInput = normalizeToolInputValue(block.state.input);
+      if (normalizedInput !== undefined) part.tool_input = normalizedInput;
+    }
+    const nonBool = (v) => (typeof v === 'boolean' ? undefined : v);
+    const rawOut = nonBool(block.output) ?? nonBool(block.state?.output) ?? nonBool(block.result) ?? nonBool(block.error) ?? nonBool(block.state?.error) ?? nonBool(block.content) ?? nonBool(block.text) ?? '';
+    part.tool_output = stringifyToolOutput(rawOut);
+  }
+  return part;
+}
+
+function substituteValueDeep(value, compiledRules, role, depth = 0) {
+  if (depth > 6 || value == null) return value;
+  if (typeof value === 'string') {
+    return applyInputFilters(value, compiledRules, { role, substituteOnly: true, preserveWhitespace: true }).text;
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => substituteValueDeep(entry, compiledRules, role, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = substituteValueDeep(v, compiledRules, role, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function applyFiltersToStructuredParts(parts, compiledRules, role) {
+  if (!Array.isArray(parts) || !Array.isArray(compiledRules) || compiledRules.length === 0) return parts;
+  const out = [];
+  for (const part of parts) {
+    if (!part || typeof part !== 'object') continue;
+    const next = { ...part };
+    if (typeof next.text === 'string') {
+      next.text = applyInputFilters(next.text, compiledRules, { role, substituteOnly: true }).text;
+      if (next.type === 'text' && !next.text) continue;
+    }
+    if (typeof next.tool_output === 'string') {
+      next.tool_output = applyInputFilters(next.tool_output, compiledRules, { role, substituteOnly: true, preserveWhitespace: true }).text;
+    }
+    if (next.tool_input !== undefined) {
+      next.tool_input = substituteValueDeep(next.tool_input, compiledRules, role);
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+function extractStructuredParts(content, rawRole = '') {
+  const list = Array.isArray(content) ? content : (content && typeof content === 'object' ? [content] : null);
+  if (!list) return null;
+  const roleNorm = normalizeBlockType(rawRole);
+  const parts = [];
+  let hasTool = false;
+  for (const block of list) {
+    if (!block) continue;
+    if (typeof block === 'string') {
+      const clean = sanitizeCapturedText(block);
+      if (clean) parts.push({ type: 'text', text: clean });
+      continue;
+    }
+    if (typeof block !== 'object') continue;
+    const bType = normalizeBlockType(block.type || block.kind || '');
+    if (TOOL_CALL_TYPES.has(bType) || (!bType && roleNorm === 'tool_use')) {
+      hasTool = true;
+      parts.push(buildStructuredToolPart(block, 'call'));
+    } else if (TOOL_RESULT_TYPES.has(bType) || (!bType && (roleNorm === 'tool_result' || roleNorm === 'tool'))) {
+      hasTool = true;
+      parts.push(buildStructuredToolPart(block, 'result'));
+    } else if (typeof block.text === 'string' || typeof block.content === 'string') {
+      const clean = sanitizeCapturedText(typeof block.text === 'string' ? block.text : block.content);
+      if (clean) parts.push({ type: 'text', text: clean });
+    }
+  }
+  return hasTool && parts.length > 0 ? parts : null;
+}
 
 function sha256(text) {
   return crypto.createHash('sha256').update(String(text || '')).digest('hex');
@@ -32,34 +185,6 @@ function hasEnoughSignal(text) {
 
 function isPunctuationOnly(text) {
   return !/[\p{L}\p{N}\u3400-\u9fff]/u.test(text);
-}
-
-/**
- * Strip injected OpenViking wrappers, Cindy system reminders, and metadata headers
- * before sending messages back to OpenViking so memory recall never feeds on itself.
- */
-function sanitizeCapturedText(text) {
-  let value = String(text || '');
-  value = value
-    .replace(/\u0000/g, '')
-    .replace(/<openviking-context\b[^>]*>[\s\S]*?<\/openviking-context>/gi, ' ')
-    .replace(/<user-profile\b[^>]*>[\s\S]*?<\/user-profile>/gi, ' ')
-    .replace(/<user-preferences\b[^>]*>[\s\S]*?<\/user-preferences>/gi, ' ')
-    .replace(/<available-skills\b[^>]*>[\s\S]*?<\/available-skills>/gi, ' ')
-    .replace(/<relevant-memor(?:y|ies)\b[^>]*>[\s\S]*?<\/relevant-memor(?:y|ies)>/gi, ' ')
-    .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, ' ')
-    .replace(/<!--\s*ov:[\s\S]*?-->/gi, ' ')
-    .replace(/\n*<sub>\s*OpenViking\s*[·:：][\s\S]*?<\/sub>\s*$/gim, '')
-    .replace(/^[ \t]*\[Subagent Context\][^\n]*$/gim, ' ')
-    .replace(/^\s*Sender\s*\([^)]+\)\s*```[\s\S]*?```\s*/gim, ' ')
-    .replace(/^\s*Conversation (?:metadata|info):\s*```[\s\S]*?```\s*/gim, ' ')
-    .replace(/^\s*More detail: use the OpenViking MCP .*$/gim, ' ')
-    .replace(/^[ \t]*\[\d{4}-\d{2}-\d{2}[T ][-+0-9:.Z]{5,35}\][ \t]*/gm, '');
-
-  return value
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
 }
 
 function extractTextFromCindyContent(content) {
@@ -110,7 +235,7 @@ function shouldCaptureSanitizedText(sanitized, role, maxLength = 24000) {
   const isToolSummary = /^\[tool-(?:call|result)\b/i.test(compact);
 
   if (!isToolSummary && role === 'user' && SLASH_COMMAND_RE.test(compact)) return { ok: false, text: '' };
-  if (!isToolSummary && ACK_RE.test(compact)) return { ok: false, text: '' };
+  if (!isToolSummary && isAckOrFillerQuery(compact)) return { ok: false, text: '' };
   if (!isToolSummary && isPunctuationOnly(compact)) return { ok: false, text: '' };
   if (!isToolSummary && !hasEnoughSignal(compact)) return { ok: false, text: '' };
   if (/^\[cindy-openviking\]/i.test(compact)) return { ok: false, text: '' };
@@ -152,6 +277,11 @@ class CaptureManager {
     this.seenKeys = new Set();
     this.sessionLocks = new Map();
     this.flushInFlight = false;
+    this.getCompiledCaptureFiltersFromList = createMemoizedFilterCompiler();
+  }
+
+  getCompiledCaptureFilters(cfg) {
+    return this.getCompiledCaptureFiltersFromList(cfg?.captureFilters);
   }
 
   hydrate({ sessions = [], pending = [] } = {}) {
@@ -167,6 +297,7 @@ class CaptureManager {
       if (m && m.msgKey && m.sessionId && !queuedKeys.has(m.msgKey) && !this.seenKeys.has(m.msgKey)) {
         restored.push({
           ...m,
+          parts: Array.isArray(m.parts) && m.parts.length > 0 ? m.parts : null,
           lastStatus: Number(m.lastStatus) || 0,
           lastError: String(m.lastError || ''),
           heldAt: Number(m.heldAt) || 0,
@@ -325,12 +456,36 @@ class CaptureManager {
     const role = normalizeRole(rawMsg.role);
     if (!role) return false;
 
+    let structuredParts = extractStructuredParts(rawMsg.content, rawMsg.role);
     const rawText = extractTextFromCindyContent(rawMsg.content);
-    const sanitized = sanitizeCapturedText(rawText);
-    const checked = shouldCaptureSanitizedText(sanitized, role);
+    let sanitized = sanitizeCapturedText(rawText);
+    if (!sanitized && structuredParts) {
+      sanitized = structuredParts
+        .map((p) => (p.type === 'tool' ? `[tool-${p.tool_status === 'running' ? 'call' : 'result'}${p.tool_name ? ' ' + p.tool_name : ''}]` : p.text))
+        .filter(Boolean)
+        .join('\n');
+    }
+    const compiledFilters = this.getCompiledCaptureFilters(cfg);
+    if (compiledFilters.length > 0) {
+      const decisionCorpus = structuredParts
+        ? [
+            sanitized,
+            ...structuredParts.map((p) => [p.text, p.tool_output, p.tool_input ? stringifyToolOutput(p.tool_input, 4000) : ''].filter(Boolean).join('\n')),
+          ].filter(Boolean).join('\n')
+        : sanitized;
+      const decision = applyInputFilters(decisionCorpus, compiledFilters, { role });
+      if (decision.dropped) return false;
+      sanitized = applyInputFilters(sanitized, compiledFilters, { role, substituteOnly: true }).text;
+      if (structuredParts) {
+        structuredParts = applyFiltersToStructuredParts(structuredParts, compiledFilters, role);
+      }
+    }
+    const checked = structuredParts
+      ? { ok: true, text: sanitized.slice(0, 24000) }
+      : shouldCaptureSanitizedText(sanitized, role);
     if (!checked.ok) return false;
 
-    const contentHash = sha256(`${role}\n${checked.text}`);
+    const contentHash = sha256(`${role}\n${checked.text}${structuredParts ? '\n' + JSON.stringify(structuredParts) : ''}`);
     const messageId = String(rawMsg.messageId || rawMsg.id || '');
     const msgKey = sha256(JSON.stringify([scope, sessionId, messageId, contentHash]));
 
@@ -343,6 +498,7 @@ class CaptureManager {
       messageId,
       role,
       contentClean: checked.text,
+      parts: structuredParts,
       contentHash,
       peerId: sessionState.peerId || '',
       createdAt: Number(rawMsg.createdAt) || Date.now(),
@@ -456,7 +612,7 @@ class CaptureManager {
     }
 
     if (name === 'did-native-recovery') {
-      const ne = String(data.nativeEvent || '');
+      const ne = String(data.nativeEvent || data.event || '');
       if (ne === 'PreCompact' || ne === 'contextCompaction' || ne === 'compaction_start') {
         await this.backfillGap(cfg, st);
         await this.flushAndForceCommit(cfg, sessionId, { reason: `native-recovery:${ne}` });
@@ -488,7 +644,9 @@ class CaptureManager {
   buildWirePayload(item) {
     const body = {
       role: item.role,
-      parts: [{ type: 'text', text: item.contentClean }],
+      parts: Array.isArray(item.parts) && item.parts.length > 0
+        ? item.parts
+        : [{ type: 'text', text: item.contentClean }],
     };
     if (item.peerId) body.peer_id = item.peerId;
     return body;

@@ -139,12 +139,24 @@ async function ovFetchJson(cfg, apiPath, init = {}, options = {}) {
     const traceId = responseTraceId(parsed);
     if (res.status < 200 || res.status >= 300 || (parsed && parsed.status === 'error')) {
       notifyRemoteActivity({ endpoint, scope, apiPath, ok: false, status: res.status, latencyMs, at: now });
+      let detailMessage = `HTTP ${res.status}`;
+      if (parsed && parsed.detail !== undefined && parsed.detail !== null) {
+        if (typeof parsed.detail === 'string') {
+          detailMessage = parsed.detail;
+        } else {
+          try {
+            detailMessage = JSON.stringify(parsed.detail);
+          } catch {
+            detailMessage = String(parsed.detail);
+          }
+        }
+      }
       return {
         ok: false,
         status: res.status,
         result: null,
         error: (parsed && parsed.error) || {
-          message: parsed && parsed.detail ? String(parsed.detail) : `HTTP ${res.status}`,
+          message: detailMessage,
         },
         traceId,
       };

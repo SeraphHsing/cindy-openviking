@@ -15,7 +15,11 @@ const DEFAULT_CONFIG = Object.freeze({
   recallLimit: 8,
   recallTimeoutMs: 1550,
   recallMaxContentChars: 12000,
+  recallMaxTokens: 1600,
+  recallPeerScope: 'all',
   recallRewrite: false,
+  recallQueryFilters: [],
+  captureFilters: [],
   commitTokenThreshold: 20000,
   idleCommitMinutes: 30,
   account: '',
@@ -40,12 +44,24 @@ function normalizeEndpoint(rawUrl) {
   return text.replace(/\/+$/, '');
 }
 
+function normalizeFilterRules(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => (typeof item === 'string' ? item.trim() : '')).filter(Boolean).slice(0, 64);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 64);
+  }
+  return [];
+}
+
 function normalizeConfig(raw = {}) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const recallEnabledVal = src.recall_enabled ?? src.recallEnabled;
   const captureEnabledVal = src.capture_enabled ?? src.captureEnabled;
   const recallRewriteVal = src.recall_rewrite ?? src.recallRewrite;
   const sendIdentityVal = src.send_identity_headers ?? src.sendIdentityHeaders;
+  const rawPeerScope = trimString(src.recall_peer_scope ?? src.recallPeerScope, DEFAULT_CONFIG.recallPeerScope).toLowerCase();
+  const recallPeerScope = rawPeerScope === 'actor' ? 'actor' : 'all';
   return {
     enabled: src.enabled !== false,
     endpoint: normalizeEndpoint(src.endpoint),
@@ -54,7 +70,11 @@ function normalizeConfig(raw = {}) {
     recallLimit: clampInt(src.recall_limit ?? src.recallLimit, DEFAULT_CONFIG.recallLimit, 1, 25),
     recallTimeoutMs: clampInt(src.recall_timeout_ms ?? src.recallTimeoutMs, DEFAULT_CONFIG.recallTimeoutMs, 500, 1900),
     recallMaxContentChars: clampInt(src.recall_max_content_chars ?? src.recallMaxContentChars, DEFAULT_CONFIG.recallMaxContentChars, 1000, 28000),
+    recallMaxTokens: clampInt(src.recall_max_tokens ?? src.recallMaxTokens, DEFAULT_CONFIG.recallMaxTokens, 200, 8000),
+    recallPeerScope,
     recallRewrite: recallRewriteVal === true,
+    recallQueryFilters: normalizeFilterRules(src.recall_query_filters ?? src.recallQueryFilters),
+    captureFilters: normalizeFilterRules(src.capture_filters ?? src.captureFilters),
     commitTokenThreshold: clampInt(src.commit_token_threshold ?? src.commitTokenThreshold, DEFAULT_CONFIG.commitTokenThreshold, 2000, 100000),
     idleCommitMinutes: clampInt(src.idle_commit_minutes ?? src.idleCommitMinutes, DEFAULT_CONFIG.idleCommitMinutes, 5, 240),
     account: trimString(src.account, ''),

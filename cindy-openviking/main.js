@@ -15,11 +15,6 @@ const REMOTE_FOOTER_LOOKUP_TTL_MS = 30000;
 const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
 
 let configCache = {};
-let configCacheFetchedAt = 0;
-let configSyncInFlight;
-let lastSyncedWorkerKey = '';
-let lastSyncedRevision;
-let settingsInvalidationSeq = 0;
 let statusSummary = {
   connected: null,
   endpoint: '',
@@ -1099,32 +1094,166 @@ function scheduleHealthProbe(force = false) {
   return probeInFlight;
 }
 
-async function readKvConfig() {
-  try {
-    const res = await fetch('/kv');
-    if (res && res.ok) {
-      const json = await res.json();
-      if (json && typeof json === 'object' && !Array.isArray(json)) {
-        configCache = json;
-        configCacheFetchedAt = Date.now();
-        if (typeof json.status_page_task_id === 'string' && json.status_page_task_id.trim()) {
-          statusPageTaskId = json.status_page_task_id.trim();
+function createConfigGate() {
+  let kvFetchedAt = 0;
+  let syncInFlight = null;
+  let syncInFlightSeq = -1;
+  let lastSyncedWorkerKey = '';
+  let lastSyncedRevision;
+  let lastSyncedSnapshot = null;
+  let lastSyncedConfigJson = '';
+  let lastSyncedSeq = -1;
+  let invalidationSeq = 0;
+  let workerEpoch = 0;
+
+  async function readKv() {
+    try {
+      const res = await fetch('/kv');
+      if (res && res.ok) {
+        const json = await res.json();
+        if (json && typeof json === 'object' && !Array.isArray(json)) {
+          configCache = json;
+          kvFetchedAt = Date.now();
+          if (typeof json.status_page_task_id === 'string' && json.status_page_task_id.trim()) {
+            statusPageTaskId = json.status_page_task_id.trim();
+          }
+          return configCache;
         }
-        return configCache;
       }
+    } catch {
+      // ignore startup kv read errors
     }
-  } catch {
-    // ignore startup kv read errors
+    return null;
   }
-  return null;
+
+  async function readFreshKv(maxAgeMs = 5000) {
+    if (kvFetchedAt > 0 && Date.now() - kvFetchedAt <= maxAgeMs) {
+      return configCache;
+    }
+    return await readKv();
+  }
+
+  function invalidate() {
+    invalidationSeq++;
+    kvFetchedAt = 0;
+    lastSyncedSnapshot = null;
+    lastSyncedConfigJson = '';
+  }
+
+  function resetWorker() {
+    workerEpoch++;
+    invalidationSeq++;
+    lastSyncedWorkerKey = '';
+    lastSyncedRevision = undefined;
+    lastSyncedSnapshot = null;
+    lastSyncedConfigJson = '';
+    lastSyncedSeq = -1;
+  }
+
+  function syncFull(prefetchedConfig = null) {
+    if (syncInFlight && !prefetchedConfig && syncInFlightSeq === invalidationSeq) {
+      return syncInFlight;
+    }
+    const prior = syncInFlight;
+    const seqAtStart = invalidationSeq;
+    const epochAtStart = workerEpoch;
+    const job = (async () => {
+      if (prior) {
+        await prior.catch(() => null);
+      }
+      const usePrefetched = prefetchedConfig && invalidationSeq === seqAtStart && workerEpoch === epochAtStart
+        ? prefetchedConfig
+        : null;
+      const predicted = predictIdentitySource(usePrefetched || configCache);
+      const prefetchPromise = predicted === 'secrets'
+        ? fetchJsonList('/secrets').then((list) => ({ kind: 'secrets', list }))
+        : predicted === 'connections'
+          ? fetchJsonList('/connections').then((list) => ({ kind: 'connections', list }))
+          : Promise.resolve(null);
+      const [config, prefetched] = await Promise.all([
+        usePrefetched ? Promise.resolve(usePrefetched) : readKv(),
+        prefetchPromise,
+      ]);
+      if (!config) return null;
+      const connectionIdentity = await readConnectionIdentity(config, prefetched);
+      const { credential_revisions, status_page_task_id: _ignoredStatusPageTaskId, ...workerConfig } = config;
+      const workerPayload = { ...workerConfig, connectionIdentity };
+      const workerKey = JSON.stringify(workerPayload);
+      const configJson = JSON.stringify(config);
+      if (workerEpoch === epochAtStart && lastSyncedWorkerKey && workerKey === lastSyncedWorkerKey) {
+        const snap = { config, connectionIdentity, revision: lastSyncedRevision, epoch: workerEpoch };
+        if (invalidationSeq === seqAtStart) {
+          lastSyncedSnapshot = snap;
+          lastSyncedConfigJson = configJson;
+          lastSyncedSeq = seqAtStart;
+        }
+        return snap;
+      }
+      const result = await cindy.node.request({
+        method: 'ov/init',
+        params: { config: workerPayload },
+        timeoutMs: 5000,
+      });
+      if (!result?.ok) return null;
+      const snap = { config, connectionIdentity, revision: result.result?.revision, epoch: epochAtStart };
+      if (workerEpoch === epochAtStart && invalidationSeq === seqAtStart) {
+        lastSyncedWorkerKey = workerKey;
+        lastSyncedRevision = result.result?.revision;
+        lastSyncedSnapshot = snap;
+        lastSyncedConfigJson = configJson;
+        lastSyncedSeq = seqAtStart;
+      }
+      return snap;
+    })().catch(() => null).finally(() => {
+      if (syncInFlight === job) {
+        syncInFlight = null;
+        syncInFlightSeq = -1;
+      }
+    });
+    syncInFlight = job;
+    syncInFlightSeq = seqAtStart;
+    return job;
+  }
+
+  async function verifyQuick(expectedSeq = invalidationSeq) {
+    if (invalidationSeq !== expectedSeq) {
+      return await syncFull();
+    }
+    const kvConfig = await readKv();
+    if (!kvConfig) return null;
+    if (invalidationSeq !== expectedSeq) {
+      return await syncFull();
+    }
+    const kvJson = JSON.stringify(kvConfig);
+    if (
+      lastSyncedSnapshot &&
+      lastSyncedSnapshot.connectionIdentity != null &&
+      lastSyncedSeq === invalidationSeq &&
+      lastSyncedConfigJson === kvJson &&
+      lastSyncedSnapshot.revision === lastSyncedRevision &&
+      lastSyncedSnapshot.epoch === workerEpoch
+    ) {
+      return {
+        config: kvConfig,
+        connectionIdentity: lastSyncedSnapshot.connectionIdentity,
+        revision: lastSyncedSnapshot.revision,
+        epoch: lastSyncedSnapshot.epoch,
+      };
+    }
+    return await syncFull(kvConfig);
+  }
+
+  function currentSeq() {
+    return invalidationSeq;
+  }
+
+  return { readKv, readFreshKv, invalidate, resetWorker, syncFull, verifyQuick, currentSeq };
 }
 
-async function readFreshKvConfig(maxAgeMs = 5000) {
-  if (configCacheFetchedAt > 0 && Date.now() - configCacheFetchedAt <= maxAgeMs) {
-    return configCache;
-  }
-  return await readKvConfig();
-}
+const configGate = createConfigGate();
+const readKvConfig = () => configGate.readKv();
+const readFreshKvConfig = (maxAgeMs) => configGate.readFreshKv(maxAgeMs);
+const syncConfigToWorker = () => configGate.syncFull();
 
 function predictIdentitySource(config) {
   try {
@@ -1178,39 +1307,6 @@ async function readConnectionIdentity(config, prefetched = null) {
   }
 }
 
-function syncConfigToWorker() {
-  if (configSyncInFlight) return configSyncInFlight;
-  configSyncInFlight = (async () => {
-    const predicted = predictIdentitySource(configCache);
-    const prefetchPromise = predicted === 'secrets'
-      ? fetchJsonList('/secrets').then((list) => ({ kind: 'secrets', list }))
-      : predicted === 'connections'
-        ? fetchJsonList('/connections').then((list) => ({ kind: 'connections', list }))
-        : Promise.resolve(null);
-    const [config, prefetched] = await Promise.all([readKvConfig(), prefetchPromise]);
-    if (!config) return null;
-    const connectionIdentity = await readConnectionIdentity(config, prefetched);
-    const { credential_revisions, status_page_task_id: _ignoredStatusPageTaskId, ...workerConfig } = config;
-    const workerPayload = { ...workerConfig, connectionIdentity };
-    const workerKey = JSON.stringify(workerPayload);
-    if (lastSyncedWorkerKey && workerKey === lastSyncedWorkerKey) {
-      return { config, connectionIdentity, revision: lastSyncedRevision };
-    }
-    const result = await cindy.node.request({
-      method: 'ov/init',
-      params: { config: workerPayload },
-      timeoutMs: 5000,
-    });
-    if (!result?.ok) return null;
-    lastSyncedWorkerKey = workerKey;
-    lastSyncedRevision = result.result?.revision;
-    return { config, connectionIdentity, revision: lastSyncedRevision };
-  })().catch(() => null).finally(() => {
-    configSyncInFlight = null;
-  });
-  return configSyncInFlight;
-}
-
 function allowsAutoRecall(snapshot) {
   return snapshot?.connectionIdentity != null &&
     snapshot.config.enabled !== false && snapshot.config.recall_enabled !== false;
@@ -1218,24 +1314,9 @@ function allowsAutoRecall(snapshot) {
 
 function sameConfig(before, after) {
   return Boolean(before && after && before.revision === after.revision &&
+    before.epoch === after.epoch &&
     before.connectionIdentity === after.connectionIdentity &&
     JSON.stringify(before.config) === JSON.stringify(after.config));
-}
-
-async function verifyAutoRecallAfter(before, invalidationSeqBefore) {
-  if (!before) return null;
-  if (settingsInvalidationSeq !== invalidationSeqBefore) {
-    return await syncConfigToWorker();
-  }
-  const afterConfig = await readKvConfig();
-  if (!afterConfig) return null;
-  if (afterConfig.enabled === false || afterConfig.recall_enabled === false) {
-    return { config: afterConfig, connectionIdentity: before.connectionIdentity, revision: before.revision };
-  }
-  if (lastSyncedRevision === before.revision && JSON.stringify(before.config) === JSON.stringify(afterConfig)) {
-    return { config: afterConfig, connectionIdentity: before.connectionIdentity, revision: before.revision };
-  }
-  return await syncConfigToWorker();
 }
 
 async function readCaptureRows(sql, maxRows = Infinity) {
@@ -1266,11 +1347,11 @@ async function initLibraryAndHydrate() {
     const uvRes = await cindy.library({ op: 'db.userVersion', dbPath: DB_PATH }).catch(() => null);
     const currentVersion = uvRes && uvRes.ok ? Number(uvRes.userVersion || 0) : 0;
 
-    if (currentVersion < 6) {
+    if (currentVersion < 8) {
       const migrated = await cindy.library({
         op: 'db.migrate',
         dbPath: DB_PATH,
-        targetVersion: 6,
+        targetVersion: 8,
         steps: [
           {
             toVersion: 1,
@@ -1359,13 +1440,30 @@ async function initLibraryAndHydrate() {
               "ALTER TABLE ov_sessions_scoped ADD COLUMN title TEXT DEFAULT ''",
             ],
           },
+          {
+            toVersion: 7,
+            sql: [
+              `CREATE TABLE IF NOT EXISTS ov_prewarm_cache (
+                cache_key TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER DEFAULT 0
+              )`,
+            ],
+          },
+          {
+            toVersion: 8,
+            sql: [
+              "ALTER TABLE ov_pending ADD COLUMN parts_json TEXT DEFAULT ''",
+            ],
+          },
         ],
       });
       if (!migrated || !migrated.ok) return;
     }
     dbReady = true;
 
-    const [sessionRows, pendingRows, auditRes, footerRows, policyRows] = await Promise.all([
+    const [sessionRows, pendingRows, auditRes, footerRows, policyRows, prewarmRows] = await Promise.all([
       readCaptureRows('SELECT * FROM ov_sessions_scoped ORDER BY last_activity_at DESC, session_id, scope'),
       readCaptureRows('SELECT * FROM ov_pending ORDER BY created_at, rowid'),
       cindy.library({
@@ -1375,6 +1473,7 @@ async function initLibraryAndHydrate() {
       }),
       readCaptureRows('SELECT footer_key, session_id, client_id, title FROM ov_turn_footers ORDER BY updated_at DESC, rowid DESC', 500),
       readCaptureRows('SELECT session_id, recall_enabled, capture_enabled, updated_at FROM ov_session_policies ORDER BY updated_at DESC', 500).catch(() => []),
+      readCaptureRows('SELECT cache_key, kind, payload_json FROM ov_prewarm_cache ORDER BY updated_at DESC', 64).catch(() => []),
     ]);
 
     if (footerRows.length > 0) {
@@ -1419,23 +1518,35 @@ async function initLibraryAndHydrate() {
       lastError: r.last_error || '',
     }));
 
-    const pending = pendingRows.map((r) => ({
-      msgKey: r.msg_key,
-      scope: r.scope || '',
-      sessionId: r.session_id,
-      messageId: r.message_id || '',
-      role: r.role,
-      contentClean: r.content_clean,
-      contentHash: r.content_hash,
-      peerId: r.peer_id || '',
-      createdAt: Number(r.created_at) || 0,
-      attempts: Number(r.attempts) || 0,
-      nextRetryAt: Number(r.next_retry_at) || 0,
-      lastStatus: Number(r.last_status) || 0,
-      lastError: r.last_error || '',
-      heldAt: Number(r.held_at) || 0,
-      holdReason: r.hold_reason || '',
-    }));
+    const pending = pendingRows.map((r) => {
+      let parts = null;
+      if (typeof r.parts_json === 'string' && r.parts_json.trim()) {
+        try {
+          const parsed = JSON.parse(r.parts_json);
+          if (Array.isArray(parsed) && parsed.length > 0) parts = parsed;
+        } catch {
+          // ignore malformed parts_json
+        }
+      }
+      return {
+        msgKey: r.msg_key,
+        scope: r.scope || '',
+        sessionId: r.session_id,
+        messageId: r.message_id || '',
+        role: r.role,
+        contentClean: r.content_clean,
+        parts,
+        contentHash: r.content_hash,
+        peerId: r.peer_id || '',
+        createdAt: Number(r.created_at) || 0,
+        attempts: Number(r.attempts) || 0,
+        nextRetryAt: Number(r.next_retry_at) || 0,
+        lastStatus: Number(r.last_status) || 0,
+        lastError: r.last_error || '',
+        heldAt: Number(r.held_at) || 0,
+        holdReason: r.hold_reason || '',
+      };
+    });
 
     const audits = (auditRes?.rows || [])
       .map((r) => {
@@ -1454,10 +1565,21 @@ async function initLibraryAndHydrate() {
       updatedAt: Number(r.updated_at) || 0,
     }));
 
+    const prewarms = (prewarmRows || [])
+      .map((r) => {
+        try {
+          const parsed = JSON.parse(r.payload_json);
+          return parsed && typeof parsed === 'object' ? { ...parsed, cacheKey: r.cache_key, kind: r.kind } : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+
     const snapshot = await syncConfigToWorker();
     await cindy.node.request({
       method: 'ov/hydrate',
-      params: { sessions, pending, audits, sessionPolicies, startup: Boolean(snapshot), configRevision: snapshot?.revision },
+      params: { sessions, pending, audits, sessionPolicies, prewarms, startup: Boolean(snapshot), configRevision: snapshot?.revision },
       timeoutMs: 8000,
     });
   } catch {
@@ -1516,8 +1638,8 @@ function enqueuePersist(payload) {
         if (!m || !m.msgKey) continue;
         statements.push({
           sql: `INSERT OR REPLACE INTO ov_pending (
-            msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at, last_status, last_error, held_at, hold_reason, scope
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            msg_key, session_id, message_id, role, content_clean, content_hash, peer_id, created_at, attempts, next_retry_at, last_status, last_error, held_at, hold_reason, scope, parts_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           params: [
             m.msgKey,
             m.sessionId,
@@ -1534,6 +1656,7 @@ function enqueuePersist(payload) {
             Number(m.heldAt) || 0,
             m.holdReason || '',
             m.scope || '',
+            Array.isArray(m.parts) && m.parts.length > 0 ? JSON.stringify(m.parts) : '',
           ],
         });
       }
@@ -1564,6 +1687,23 @@ function enqueuePersist(payload) {
         statements.push({
           sql: 'DELETE FROM ov_session_policies WHERE session_id = ?',
           params: [String(sid)],
+        });
+      }
+
+      const prewarmItems = payload.upsertPrewarms || [];
+      for (const pw of prewarmItems) {
+        if (!pw || !pw.cacheKey) continue;
+        statements.push({
+          sql: 'INSERT OR REPLACE INTO ov_prewarm_cache (cache_key, kind, payload_json, updated_at) VALUES (?, ?, ?, ?)',
+          params: [String(pw.cacheKey), String(pw.kind || 'user'), JSON.stringify(pw), Number(pw.fetchedAt) || now],
+        });
+      }
+      if (prewarmItems.length > 0) {
+        statements.push({
+          sql: `DELETE FROM ov_prewarm_cache WHERE cache_key NOT IN (
+            SELECT cache_key FROM ov_prewarm_cache ORDER BY updated_at DESC LIMIT 64
+          )`,
+          params: [],
         });
       }
 
@@ -1777,11 +1917,11 @@ function raceWithBudget(promise, budgetMs, fallbackValue) {
 async function requestAutoRecall(method, params, hardBudgetMs) {
   const startedAt = Date.now();
   const expiresAt = startedAt + hardBudgetMs;
-  const invalidationSeqBefore = settingsInvalidationSeq;
+  const invalidationSeqBefore = configGate.currentSeq();
   let before;
   const diag = { hardBudgetMs, stage: 'before', syncBeforeMs: 0, workerBudgetMs: 0, workerRpcMs: 0, syncAfterMs: 0 };
   const execute = async () => {
-    before = await syncConfigToWorker();
+    before = await configGate.verifyQuick(invalidationSeqBefore);
     diag.syncBeforeMs = Date.now() - startedAt;
     const remaining = expiresAt - Date.now();
     if (!allowsAutoRecall(before) || remaining <= 40) return null;
@@ -1800,7 +1940,7 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
     if (!response?.ok || expiresAt <= Date.now()) return null;
     diag.stage = 'after';
     const afterStartedAt = Date.now();
-    const after = await verifyAutoRecallAfter(before, invalidationSeqBefore);
+    const after = await configGate.verifyQuick(invalidationSeqBefore);
     diag.syncAfterMs = Date.now() - afterStartedAt;
     diag.stage = 'done';
     return allowsAutoRecall(after) && sameConfig(before, after)
@@ -1970,8 +2110,7 @@ if (bc) {
     const data = event && event.data;
     if (!data || typeof data !== 'object') return;
     if (data.type === 'settings-changed') {
-      settingsInvalidationSeq++;
-      configCacheFetchedAt = 0;
+      configGate.invalidate();
       await syncConfigToWorker();
       for (const target of footerConsumers) void publishTurnFooter(target);
       updateGlobalIndicators(true);
@@ -2914,8 +3053,7 @@ cindy.onHostMessage(async (msg) => {
   }
 
   if (msg.type === 'event' && msg.name === 'node-status') {
-    lastSyncedWorkerKey = '';
-    lastSyncedRevision = undefined;
+    configGate.resetWorker();
     if (msg.state === 'crashed') {
       localBusyCount = 0;
       statusSummary = { connected: false, latencyMs: null, pendingMessages: statusSummary.pendingMessages, working: false };

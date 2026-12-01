@@ -67,6 +67,39 @@ async function runMockOpenVikingServer() {
         if (peerName === 'peer-other') {
           return json(200, { status: 'ok', result: [] });
         }
+        if (peerName === 'peer-sort') {
+          if (kind === 'preferences') {
+            return json(200, {
+              status: 'ok',
+              result: Array.from({ length: 14 }, (_, idx) => ({
+                name: `old-pref-${idx}.md`,
+                isDir: false,
+                rel_path: `group/old-pref-${idx}.md`,
+                modTime: `2026-11-01T00:${String(idx).padStart(2, '0')}:00Z`,
+                abstract: `old pref ${idx}`,
+              })),
+            });
+          }
+          return json(200, {
+            status: 'ok',
+            result: [
+              {
+                name: 'fresh-entity-1.md',
+                isDir: false,
+                rel_path: 'group/fresh-entity-1.md',
+                modTime: '2026-12-01T10:00:00Z',
+                abstract: 'newest entity 1',
+              },
+              {
+                name: 'fresh-entity-2.md',
+                isDir: false,
+                rel_path: 'group/fresh-entity-2.md',
+                modTime: '2026-12-01T11:00:00Z',
+                abstract: 'newest entity 2',
+              },
+            ],
+          });
+        }
         return json(200, {
           status: 'ok',
           result: [
@@ -78,6 +111,27 @@ async function runMockOpenVikingServer() {
               modTime: '2026-12-01T02:00:00Z',
               abstract: `${peerName} ${kind} summary`,
             },
+          ],
+        });
+      }
+      if (decodedUrl.includes('/memories/preferences')) {
+        if (!decodedUrl.includes('recursive=true')) {
+          return json(200, { status: 'ok', result: [{ name: 'owner', isDir: true }] });
+        }
+        return json(200, {
+          status: 'ok',
+          result: [
+            { name: 'owner', isDir: true, rel_path: 'owner' },
+            { name: 'pref.md', isDir: false, rel_path: 'owner/pref.md', abstract: 'Use TypeScript' },
+          ],
+        });
+      }
+      if (decodedUrl.includes('/memories/entities')) {
+        return json(200, {
+          status: 'ok',
+          result: [
+            { name: 'env', isDir: true, rel_path: 'env' },
+            { name: 'dev-host.md', isDir: false, rel_path: 'env/dev-host.md', abstract: 'Primary dev machine' },
           ],
         });
       }
@@ -105,6 +159,14 @@ async function runMockOpenVikingServer() {
     }
     if (req.url === '/api/v1/search/search') {
       if (searchMode === 'denied') return json(403, { status: 'error' });
+      if (searchMode === 'reject-peer-scope' && body && body.peer_scope) {
+        return json(422, { status: 'error', error: { message: 'Extra inputs are not permitted: peer_scope' } });
+      }
+      if (searchMode === 'reject-peer-scope-fastapi' && body && body.peer_scope) {
+        return json(422, {
+          detail: [{ type: 'extra_forbidden', loc: ['body', 'peer_scope'], msg: 'Extra inputs are not permitted' }],
+        });
+      }
       if (searchMode === 'oversized') {
         const first = 'viking://~/memories/first.md';
         const second = 'viking://~/memories/second.md';
@@ -199,6 +261,7 @@ async function runMockOpenVikingServer() {
               { name: 'write', description: 'Live write', inputSchema: { type: 'object', properties: { uri: { type: 'string' }, content: { type: 'string' }, mode: { type: 'string' } }, required: ['uri', 'content'] } },
               { name: 'remember', description: 'Live remember', inputSchema: { type: 'object', properties: { messages: { type: 'array' } }, required: ['messages'] } },
               { name: 'forget', description: 'Live forget', inputSchema: { type: 'object', properties: { uri: { type: 'string' } }, required: ['uri'] } },
+              { name: 'session_history', description: 'Live session history', inputSchema: { type: 'object', properties: { action: { type: 'string' }, session: { type: 'string' }, query: { type: 'string' } }, required: ['action'] } },
               { name: 'unknown_server_tool', inputSchema: { type: 'object' } },
             ],
           },
@@ -364,12 +427,28 @@ async function main() {
       assert.equal(pm.getSnapshot(cfg, 'peer1').hasProfile, true);
       assert.match(pm.getSnapshot(cfg, 'peer1').blockText, /<workspace-memories peer="peer1">/);
       assert.match(pm.getSnapshot(cfg, 'peer1').blockText, /peer1-preferences\.md/);
-      // User-level profile & skills prewarm must be shared across all peerIds under the same connection scope,
-      // while workspace memories remain strictly isolated per peerId.
-      assert.equal(pm.getSnapshot(cfg, 'peer-other').hasProfile, true);
-      assert.doesNotMatch(pm.getSnapshot(cfg, 'peer-other').blockText, /peer1-preferences\.md/);
-      assert.equal(pm.getSnapshot(cfg, '').hasProfile, true);
-      assert.doesNotMatch(pm.getSnapshot(cfg, '').blockText, /peer1-preferences\.md/);
+      // Seam 2: user-level prewarm fetches two-level preferences & entities recursively, enforces CJK token budget, and hydrates persisted user+peer caches
+      const persistedPrewarms = [];
+      const pmPersist = new PrewarmManager({
+        onPersist: (patch) => {
+          if (Array.isArray(patch?.upsertPrewarms)) persistedPrewarms.push(...patch.upsertPrewarms);
+        },
+      });
+      await pmPersist.refresh(cfg, 'peer1');
+      const snap1 = pmPersist.getSnapshot(cfg, 'peer1');
+      assert.match(snap1.blockText, /owner\/pref\.md: Use TypeScript/);
+      assert.match(snap1.blockText, /env\/dev-host\.md: Primary dev machine/);
+      assert.match(snap1.blockText, /<workspace-memories peer="peer1">/);
+      assert.ok(persistedPrewarms.some((p) => p.kind === 'user'), 'expected user prewarm persist record');
+      assert.ok(persistedPrewarms.some((p) => p.kind === 'peer' && p.peerId === 'peer1'), 'expected peer prewarm persist record');
+
+      // Hydrating into a fresh PrewarmManager restores both user and peer caches immediately without network
+      const pmRestored = new PrewarmManager();
+      pmRestored.hydrateFromList(persistedPrewarms);
+      const restoredSnap = pmRestored.getSnapshot(cfg, 'peer1');
+      assert.equal(restoredSnap.hasProfile, true);
+      assert.match(restoredSnap.blockText, /<workspace-memories peer="peer1">/);
+      assert.doesNotMatch(pmRestored.getSnapshot(cfg, 'peer-other').blockText, /peer1-preferences\.md/);
 
       const rm = new RecallManager(pm);
       const r1 = await rm.recallForContext({ cfg, sessionId: 's1', ovSessionId: 'cd-s1', text: 'How did we configure NAS Cindy?', peerId: 'peer1', budgetMs: 1400 });
@@ -383,11 +462,138 @@ async function main() {
       assert.ok(r1.audit.items[0].matchedKeywords.includes('NAS'));
       assert.equal(rm.getAudit('another-session'), null);
 
-      // Search body must keep query_expansion:"off" & rewrite:"off" inside 2s hook
+      // Search body must align with official Context Face: quotas + max_tokens (no legacy limit), query_expansion:"off", rewrite:"off"
       const lastSearchReq = mock.requests.filter((x) => x.url === '/api/v1/search/search').pop();
       assert.equal(lastSearchReq.body.query_expansion, 'off');
       assert.equal(lastSearchReq.body.rewrite, 'off');
       assert.equal(lastSearchReq.body.dedup_turns, 5);
+      assert.equal(lastSearchReq.body.limit, undefined, 'mode:context should send quotas/max_tokens instead of limit');
+      assert.equal(typeof lastSearchReq.body.quotas, 'object');
+      assert.equal(
+        Object.values(lastSearchReq.body.quotas).reduce((a, b) => a + b, 0),
+        cfg.recallLimit,
+      );
+      assert.equal(lastSearchReq.body.max_tokens, cfg.recallMaxTokens);
+
+      // Seam 3: recall_peer_scope:"actor" sends peer_scope and auto-downgrades on 422 unknown-field rejection;
+      // recall_query_filters s/d rules rewrite or skip before hitting /search
+      const actorCfg = normalizeConfig({
+        endpoint: mock.baseUrl,
+        recall_timeout_ms: 1400,
+        recall_peer_scope: 'actor',
+        recall_query_filters: ['s/^\\s*ultrathink\\s+//i', 'd/^\\s*NO_RECALL:/'],
+      });
+      const beforeFilterCount = mock.requests.filter((x) => x.url === '/api/v1/search/search').length;
+      const skippedByFilter = await rm.recallForContext({
+        cfg: actorCfg, sessionId: 's-filter', ovSessionId: 'cd-s-filter',
+        text: 'NO_RECALL: skip this query completely', peerId: 'peer1', budgetMs: 1400,
+      });
+      assert.equal(skippedByFilter.audit.fallbackUsed, 'filter-skip');
+      assert.equal(mock.requests.filter((x) => x.url === '/api/v1/search/search').length, beforeFilterCount);
+
+      mock.setSearchMode('reject-peer-scope');
+      const actorRes = await rm.recallForContext({
+        cfg: actorCfg, sessionId: 's-filter', ovSessionId: 'cd-s-filter',
+        text: 'ultrathink How did we deploy NAS?', peerId: 'peer1', budgetMs: 1400,
+      });
+      mock.setSearchMode('ok');
+      assert.equal(actorRes.audit.source, 'search');
+      const actorReqs = mock.requests.filter((x) => x.url === '/api/v1/search/search').slice(beforeFilterCount);
+      assert.equal(actorReqs.length, 2, 'expected initial peer_scope attempt + 1 downgraded retry');
+      assert.equal(actorReqs[0].body.peer_scope, 'actor');
+      assert.equal(actorReqs[0].body.query, 'How did we deploy NAS?');
+      assert.equal(actorReqs[1].body.peer_scope, undefined);
+
+      // Review regression: recallLimit < 6 assigns quotas by coding weight (resources/entities/skills first),
+      // and switching recall_peer_scope all -> actor does NOT serve cached 'all' entries
+      const smallLimitCfg = normalizeConfig({ endpoint: mock.baseUrl, recall_limit: 3, recall_timeout_ms: 1400 });
+      await rm.recallForContext({ cfg: smallLimitCfg, sessionId: 's-q3', ovSessionId: 'cd-s-q3', text: 'Check small limit coding quotas', peerId: 'peer1', budgetMs: 1400 });
+      const smallLimitReq = mock.requests.filter((x) => x.url === '/api/v1/search/search').pop();
+      assert.equal(smallLimitReq.body.quotas.resources, 1);
+      assert.equal(smallLimitReq.body.quotas.entities, 1);
+      assert.equal(smallLimitReq.body.quotas.skills, 1);
+      assert.equal(Object.values(smallLimitReq.body.quotas).reduce((a, b) => a + b, 0), 3);
+
+      const allScopeCfg = normalizeConfig({ endpoint: mock.baseUrl, recall_peer_scope: 'all', recall_timeout_ms: 1400 });
+      const actorOnlyCfg = normalizeConfig({ endpoint: mock.baseUrl, recall_peer_scope: 'actor', recall_timeout_ms: 1400 });
+      await rm.recallForContext({ cfg: allScopeCfg, sessionId: 's-scope-iso', ovSessionId: 'cd-s-scope-iso', text: 'Shared scope isolation query', peerId: 'peer1', budgetMs: 1400 });
+      mock.setSearchMode('offline');
+      const actorMiss = await rm.recallForContext({ cfg: actorOnlyCfg, sessionId: 's-scope-iso', ovSessionId: 'cd-s-scope-iso', text: 'Shared scope isolation query', peerId: 'peer1', budgetMs: 1400 });
+      mock.setSearchMode('ok');
+      assert.notEqual(actorMiss.audit.source, 'cache-6h', 'switching recall_peer_scope all -> actor must not serve cached all-scope results');
+
+      // Review regression: prewarm XML sections never get sliced mid-tag
+      for (const tag of ['user-profile', 'user-preferences', 'available-memories', 'available-skills', 'workspace-memories']) {
+        const hasOpen = new RegExp(`<${tag}\\b`).test(snap1.blockText);
+        const hasClose = new RegExp(`</${tag}>`).test(snap1.blockText);
+        assert.equal(hasOpen, hasClose, `prewarm block must keep paired <${tag}> tags intact`);
+      }
+
+      // Round-2 review regressions:
+      // 1) FastAPI 422 array `detail` triggers peer_scope auto-downgrade cleanly
+      const rmFastApi = new RecallManager(pm);
+      const beforeFastApiCount = mock.requests.filter((x) => x.url === '/api/v1/search/search').length;
+      mock.setSearchMode('reject-peer-scope-fastapi');
+      const fastApiActorRes = await rmFastApi.recallForContext({
+        cfg: actorCfg, sessionId: 's-fastapi', ovSessionId: 'cd-s-fastapi',
+        text: 'Check FastAPI 422 array detail downgrade', peerId: 'peer1', budgetMs: 1400,
+      });
+      mock.setSearchMode('ok');
+      assert.equal(fastApiActorRes.audit.source, 'search');
+      const fastApiReqs = mock.requests.filter((x) => x.url === '/api/v1/search/search').slice(beforeFastApiCount);
+      assert.equal(fastApiReqs.length, 2, 'FastAPI 422 array detail should trigger peer_scope downgrade retry');
+      assert.equal(fastApiReqs[0].body.peer_scope, 'actor');
+      assert.equal(fastApiReqs[1].body.peer_scope, undefined);
+
+      // 2) refreshPeer cross-category modMs sort preserves newer entities over 14 older preferences,
+      //    and transient dual failure keeps previous peerCache intact without overwriting with empty list
+      const peerSortPersisted = [];
+      const pmSort = new PrewarmManager({
+        onPersist: (patch) => {
+          if (Array.isArray(patch?.upsertPrewarms)) peerSortPersisted.push(...patch.upsertPrewarms);
+        },
+      });
+      await pmSort.refreshPeer(cfg, 'peer-sort', { force: true });
+      const sortSnap1 = pmSort.getSnapshot(cfg, 'peer-sort');
+      assert.match(sortSnap1.blockText, /fresh-entity-2\.md/);
+      assert.match(sortSnap1.blockText, /fresh-entity-1\.md/);
+      assert.ok(sortSnap1.blockText.indexOf('fresh-entity-2.md') < sortSnap1.blockText.indexOf('old-pref-13.md'));
+      const persistCountBeforeFail = peerSortPersisted.length;
+      const origFetchForPeer = globalThis.cindy.fetch;
+      try {
+        globalThis.cindy.fetch = async (req) => {
+          if (String(req.url || '').includes('peer-sort')) {
+            return { ok: true, status: 503, headers: { 'content-type': 'application/json' }, body: '{"error":"unavailable"}' };
+          }
+          return origFetchForPeer(req);
+        };
+        await pmSort.refreshPeer(cfg, 'peer-sort', { force: true });
+      } finally {
+        globalThis.cindy.fetch = origFetchForPeer;
+      }
+      const sortSnapAfterFail = pmSort.getSnapshot(cfg, 'peer-sort');
+      assert.match(sortSnapAfterFail.blockText, /fresh-entity-2\.md/, 'transient dual failure must not overwrite cached peer entries');
+      assert.equal(peerSortPersisted.length, persistCountBeforeFail, 'transient dual failure must not persist empty peer cache');
+
+      // 3) Verbose CJK user profile respects token budget without being dropped by appendSection
+      const origFetchForCjk = globalThis.cindy.fetch;
+      try {
+        const longCjkProfile = Array.from({ length: 24 }, (_, i) => `第${i + 1}条核心档案规则：` + '中文档案配置内容'.repeat(12)).join('\n');
+        globalThis.cindy.fetch = async (req) => {
+          if (String(req.url || '').includes('/api/v1/content/read') && String(req.url || '').includes('profile.md')) {
+            return { ok: true, status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'ok', result: longCjkProfile }) };
+          }
+          return origFetchForCjk(req);
+        };
+        const pmCjk = new PrewarmManager();
+        await pmCjk.refresh(cfg, '');
+        const cjkSnap = pmCjk.getSnapshot(cfg, '');
+        assert.match(cjkSnap.blockText, /<user-profile>/, 'verbose CJK profile must be elided, not dropped');
+        assert.match(cjkSnap.blockText, /<\/user-profile>/);
+        assert.ok(estimateTokens(cjkSnap.blockText) <= 1500, `expected prewarm tokens <= 1500, got ${estimateTokens(cjkSnap.blockText)}`);
+      } finally {
+        globalThis.cindy.fetch = origFetchForCjk;
+      }
 
       // Verify /search 500 -> /recall 404 -> /find fallback
       mock.setSearchMode('fail');
@@ -439,6 +645,52 @@ async function main() {
 
       assert.equal(isBypassed({ bypassEngines: 'pi', bypassSessionPatterns: 'tmp-*' }, { engine: 'pi', sessionId: 'a' }), true);
       assert.equal(estimateTokens('中文测试abcd') > 5, true);
+    });
+
+    await test('input-policy deep module: sanitize workspace-memories, shared ack, s/d/k filters, CJK tokens', async () => {
+      const policy = require(path.join(PLUGIN_DIR, 'node', 'lib', 'input-policy.cjs'));
+      // Strips <workspace-memories> along with all injected blocks so prewarm never feeds back into capture
+      const cleaned = policy.sanitizeCapturedText(
+        '<user-profile>\nprofile\n</user-profile>\n<workspace-memories peer="repo-a">\n- preferences/a.md\n</workspace-memories>\nReal user note.',
+      );
+      assert.equal(cleaned, 'Real user note.');
+      assert.equal(sanitizeCapturedText('<workspace-memories peer="x">secret</workspace-memories>Keep me'), 'Keep me');
+
+      // Shared ack gating & CJK-aware token estimation (CJK ~1.5 tokens/char, ASCII ~0.25)
+      assert.equal(policy.isAckOrFillerQuery('好的！'), true);
+      assert.equal(policy.isAckOrFillerQuery('commit并更新nas'), false);
+      assert.equal(policy.estimateTokens('中文测试'), 6); // 4 CJK chars * 1.5 = 6
+      assert.equal(policy.estimateTokens('abcdefgh'), 2); // 8 ASCII chars / 4 = 2
+      assert.equal(estimateTokens('中文测试'), 6);
+
+      // Official sed-style s/d/k rules with role scope and malformed-rule safety
+      const compiled = policy.compileInputFilters([
+        's/^\\s*ultrathink\\s+//i',
+        'user:d/^\\s*\\/clear\\b/i',
+        'k/deploy|nas/i',
+        'invalid_rule_without_op',
+        's/[unclosed/x/',
+      ]);
+      assert.equal(compiled.rules.length, 3);
+      assert.equal(compiled.errors.length, 2);
+
+      const subAndKeep = policy.applyInputFilters('ultrathink deploy to NAS', compiled.rules, { role: 'user' });
+      assert.equal(subAndKeep.dropped, false);
+      assert.equal(subAndKeep.text, 'deploy to NAS');
+
+      const droppedCmd = policy.applyInputFilters('/clear all', compiled.rules, { role: 'user' });
+      assert.equal(droppedCmd.dropped, true);
+
+      const droppedMismatch = policy.applyInputFilters('random chat', compiled.rules, { role: 'user' });
+      assert.equal(droppedMismatch.dropped, true);
+
+      // Config normalization preserves recall_query_filters / capture_filters arrays safely
+      const norm = normalizeConfig({
+        recall_query_filters: ['s/^\\s*fast\\s+//i', ''],
+        capture_filters: ['assistant:d/^DEBUG:/'],
+      });
+      assert.deepEqual(norm.recallQueryFilters, ['s/^\\s*fast\\s+//i']);
+      assert.deepEqual(norm.captureFilters, ['assistant:d/^DEBUG:/']);
     });
 
     await test('recall isolates caches and omits cached context after permission errors', async () => {
@@ -630,6 +882,137 @@ async function main() {
       await cap.handleHostEvent(cfg, { name: 'did-turn-end', data: { sessionId: 'sessA' } });
       assert.ok(mock.batchedMessages.some((b) => b.url.includes('cd-sessA')));
       assert.equal(mock.commits.length, beforeTurnCommit + 1);
+
+      // Seam 5: structured tool_use & tool_result messages are captured as official { type: 'tool', ... } parts
+      // and survive pending persistence/hydration cleanly
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        data: {
+          sessionId: 'sessToolParts',
+          messageId: 'tp-1',
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'Checking git status now.' },
+            { type: 'tool_use', id: 'call-git-1', name: 'Bash', input: { command: 'git status' } },
+          ],
+        },
+      });
+      await cap.handleHostEvent(cfg, {
+        name: 'did-message-created',
+        data: {
+          sessionId: 'sessToolParts',
+          messageId: 'tp-2',
+          role: 'tool_result',
+          content: [
+            { type: 'tool_result', tool_use_id: 'call-git-1', name: 'Bash', output: 'On branch main\nnothing to commit', is_error: false },
+          ],
+        },
+      });
+      const savedToolPending = JSON.parse(JSON.stringify(cap.pending.filter((m) => m.sessionId === 'sessToolParts')));
+      assert.equal(savedToolPending.length, 2);
+      assert.ok(Array.isArray(savedToolPending[0].parts), 'expected structured parts array on pending item');
+      const rehydratedCap = new CaptureManager();
+      rehydratedCap.hydrate({
+        sessions: [JSON.parse(JSON.stringify(cap.getSessionState(cfg, 'sessToolParts')))],
+        pending: savedToolPending,
+      });
+      await rehydratedCap.handleHostEvent(cfg, { name: 'did-turn-end', data: { sessionId: 'sessToolParts' } });
+      const toolBatch = mock.batchedMessages.findLast((b) => b.url.includes('cd-sessToolParts'));
+      assert.ok(toolBatch && toolBatch.messages.length === 2);
+      assert.deepEqual(toolBatch.messages[0].parts, [
+        { type: 'text', text: 'Checking git status now.' },
+        { type: 'tool', tool_id: 'call-git-1', tool_name: 'Bash', tool_status: 'running', tool_input: { command: 'git status' } },
+      ]);
+      assert.deepEqual(toolBatch.messages[1].parts, [
+        { type: 'tool', tool_id: 'call-git-1', tool_name: 'Bash', tool_status: 'completed', tool_output: 'On branch main\nnothing to commit' },
+      ]);
+
+      // Review regression: captureFilters s/.../.../ redacts structured tool_input & tool_output on the wire,
+      // and d/.../ drops tool_result matching output
+      const filterCapCfg = normalizeConfig({
+        endpoint: mock.baseUrl,
+        capture_filters: ['s/SECRET_TOKEN/[REDACTED]/g', 'd/DROP_THIS_OUTPUT/'],
+      });
+      const filterCap = new CaptureManager();
+      await filterCap.handleHostEvent(filterCapCfg, {
+        name: 'did-message-created',
+        data: {
+          sessionId: 'sessToolFilter',
+          messageId: 'tf-1',
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'Using SECRET_TOKEN for deploy' },
+            { type: 'tool_use', id: 'call-sec-1', name: 'Bash', input: { command: 'curl -H SECRET_TOKEN https://example.com' } },
+          ],
+        },
+      });
+      await filterCap.handleHostEvent(filterCapCfg, {
+        name: 'did-message-created',
+        data: {
+          sessionId: 'sessToolFilter',
+          messageId: 'tf-2',
+          role: 'tool_result',
+          content: [
+            { type: 'tool_result', tool_use_id: 'call-sec-1', name: 'Bash', output: 'Returned SECRET_TOKEN ok' },
+          ],
+        },
+      });
+      await filterCap.handleHostEvent(filterCapCfg, {
+        name: 'did-message-created',
+        data: {
+          sessionId: 'sessToolFilter',
+          messageId: 'tf-3',
+          role: 'tool_result',
+          content: [
+            { type: 'tool_result', tool_use_id: 'call-sec-2', name: 'Bash', output: 'DROP_THIS_OUTPUT noisy dump' },
+          ],
+        },
+      });
+      await filterCap.handleHostEvent(filterCapCfg, { name: 'did-turn-end', data: { sessionId: 'sessToolFilter' } });
+      const filteredToolBatch = mock.batchedMessages.findLast((b) => b.url.includes('cd-sessToolFilter'));
+      assert.equal(filteredToolBatch.messages.length, 2, 'DROP_THIS_OUTPUT tool_result must be dropped by captureFilters');
+      assert.equal(filteredToolBatch.messages[0].parts[0].text, 'Using [REDACTED] for deploy');
+      assert.equal(filteredToolBatch.messages[0].parts[1].tool_input.command, 'curl -H [REDACTED] https://example.com');
+      assert.equal(filteredToolBatch.messages[1].parts[0].tool_output, 'Returned [REDACTED] ok');
+
+      // Round-2 review regressions: boolean error flag preserves content, whitespace in tool_input/tool_output is preserved,
+      // and text part emptied by s/// rule is omitted from parts
+      const wsCapCfg = normalizeConfig({
+        endpoint: mock.baseUrl,
+        capture_filters: ['s/SECRET_TOKEN/[REDACTED]/g', 's/^ONLY_SECRET$//'],
+      });
+      const wsCap = new CaptureManager();
+      await wsCap.handleHostEvent(wsCapCfg, {
+        name: 'did-message-created',
+        data: {
+          sessionId: 'sessToolWs',
+          messageId: 'tw-1',
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'ONLY_SECRET' },
+            { type: 'tool_use', id: 'call-ws-1', name: 'Edit', input: { new_string: '  const key = SECRET_TOKEN;\n' } },
+          ],
+        },
+      });
+      await wsCap.handleHostEvent(wsCapCfg, {
+        name: 'did-message-created',
+        data: {
+          sessionId: 'sessToolWs',
+          messageId: 'tw-2',
+          role: 'tool_result',
+          content: [
+            { type: 'tool_result', tool_use_id: 'call-ws-1', name: 'Edit', error: true, content: 'Error:\n  actual stderr line' },
+          ],
+        },
+      });
+      await wsCap.handleHostEvent(wsCapCfg, { name: 'did-turn-end', data: { sessionId: 'sessToolWs' } });
+      const wsToolBatch = mock.batchedMessages.findLast((b) => b.url.includes('cd-sessToolWs'));
+      assert.equal(wsToolBatch.messages.length, 2);
+      assert.equal(wsToolBatch.messages[0].parts.length, 1, 'text part emptied by s/// must be omitted');
+      assert.equal(wsToolBatch.messages[0].parts[0].type, 'tool');
+      assert.equal(wsToolBatch.messages[0].parts[0].tool_input.new_string, '  const key = [REDACTED];\n');
+      assert.equal(wsToolBatch.messages[1].parts[0].tool_status, 'error');
+      assert.equal(wsToolBatch.messages[1].parts[0].tool_output, 'Error:\n  actual stderr line');
 
       // A successful threshold commit leaves nothing for compaction or archive.
       const commitsBefore = mock.commits.length;
@@ -1096,6 +1479,75 @@ async function main() {
         fs.rmSync(peerWsDir, { recursive: true, force: true });
       }
 
+      // Seam 4: MCP uses protocolVersion 2025-06-18, exposes session_history with auto-filled cd-<sessionId>,
+      // and injects a one-shot <openviking-context source="session-history"> pointer after compaction
+      const initReq = mock.requests.findLast((r) => r.url === '/mcp' && r.body?.method === 'initialize');
+      assert.equal(initReq?.body?.params?.protocolVersion, '2025-06-18');
+      const searchCatTools = await rpc('ov/tool', { tool: 'list_tools', args: { category: 'search' } });
+      assert.ok(searchCatTools.structuredContent.tools.some((t) => t.name === 'session_history'), 'expected session_history in search category');
+      const shCall = await rpc('ov/tool', {
+        tool: 'call_tool',
+        args: { name: 'session_history', args: { action: 'search', query: 'timeout' } },
+        sessionContext: { session_id: 'hist-sess-1' },
+      });
+      assert.equal(shCall.isError, undefined);
+      assert.equal(shCall.structuredContent.mockTool, 'session_history');
+      assert.equal(shCall.structuredContent.args.session, 'cd-hist-sess-1');
+
+      await rpc('ov/host-event', {
+        name: 'did-native-recovery',
+        data: { sessionId: 'hist-sess-1', nativeEvent: 'PreCompact' },
+      });
+      const afterCompactRecall = await rpc('ov/recall-context', {
+        sessionId: 'hist-sess-1',
+        text: 'Continue after compaction',
+        budgetMs: 1400,
+      });
+      const histPointerBlock = afterCompactRecall.blocks.find((b) => b.id === 'openviking-session-history');
+      assert.ok(histPointerBlock, 'expected one-shot session-history pointer block after compaction');
+      assert.match(histPointerBlock.text, /<openviking-context source="session-history">/);
+      assert.match(histPointerBlock.text, /cd-hist-sess-1/);
+      assert.match(histPointerBlock.text, /session_history/);
+      const secondRecallAfterCompact = await rpc('ov/recall-context', {
+        sessionId: 'hist-sess-1',
+        text: 'Second turn after compaction',
+        budgetMs: 1400,
+      });
+      assert.equal(secondRecallAfterCompact.blocks.some((b) => b.id === 'openviking-session-history'), false);
+
+      // Review regression: session with captureEnabled === false must NOT receive compaction session-history pointer
+      await rpc('ov/ui-action', { action: 'set_session_policy', sessionId: 'hist-nocap-sess', captureEnabled: false });
+      await rpc('ov/host-event', {
+        name: 'did-native-recovery',
+        data: { sessionId: 'hist-nocap-sess', nativeEvent: 'PreCompact' },
+      });
+      const noCapAfterCompact = await rpc('ov/recall-context', {
+        sessionId: 'hist-nocap-sess',
+        text: 'Continue without capture enabled',
+        budgetMs: 1400,
+      });
+      assert.equal(noCapAfterCompact.blocks.some((b) => b.id === 'openviking-session-history'), false);
+
+      // Round-2 review regression: pending compaction pointer is consumed even when recallEnabled === false so it cannot fire belatedly
+      await rpc('ov/host-event', {
+        name: 'did-native-recovery',
+        data: { sessionId: 'hist-off-then-on', nativeEvent: 'PreCompact' },
+      });
+      await rpc('ov/ui-action', { action: 'set_session_policy', sessionId: 'hist-off-then-on', recallEnabled: false });
+      const offTurn = await rpc('ov/recall-context', {
+        sessionId: 'hist-off-then-on',
+        text: 'Turn while recall disabled',
+        budgetMs: 1400,
+      });
+      assert.equal(offTurn.action, 'allow');
+      await rpc('ov/ui-action', { action: 'set_session_policy', sessionId: 'hist-off-then-on', recallEnabled: null });
+      const laterOnTurn = await rpc('ov/recall-context', {
+        sessionId: 'hist-off-then-on',
+        text: 'Later turn after re-enabling recall',
+        budgetMs: 1400,
+      });
+      assert.equal(laterOnTurn.blocks.some((b) => b.id === 'openviking-session-history'), false);
+
       // Assistant footer formatting: delivered recall formats count; short-query & 0-hit-no-tool stay silent
       const deliveredRecall = await rpc('ov/recall-context', { sessionId: 'footer-sess-1', text: 'How did we configure NAS Cindy?', budgetMs: 1400 });
       await rpc('ov/record-recall-audit', { audit: deliveredRecall.audit });
@@ -1383,6 +1835,7 @@ async function main() {
         assert.equal(countHealth(), h4 + 1);
 
         // Item 2a safeguard: pending buffered persist flushes cleanly when stdin closes
+        await new Promise((r) => setTimeout(r, 200));
         notifications.length = 0;
         await rpc('ov/host-event', { name: 'did-message-created', data: { sessionId: 's-exit', messageId: 'm-exit-1', role: 'user', content: 'Flush on stdin close' } });
         assert.equal(notifications.filter((n) => n.method === 'ov/persist').length, 0);
@@ -1603,10 +2056,12 @@ async function main() {
 
       // Sensitive call_tool & ui_memory_action operations require explicit cindy.confirm approval
       assert.equal(dbMigrations.length, 1);
-      assert.equal(dbMigrations[0].targetVersion, 6);
+      assert.equal(dbMigrations[0].targetVersion, 8);
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 3 && step.sql.some((s) => s.includes('ov_turn_footers'))));
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 5 && step.sql.some((s) => s.includes('ov_session_policies'))));
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 6 && step.sql.some((s) => s.includes('ADD COLUMN title'))));
+      assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 7 && step.sql.some((s) => s.includes('ov_prewarm_cache'))));
+      assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 8 && step.sql.some((s) => s.includes('ADD COLUMN parts_json'))));
 
       const toolRpcs = () => rpcCalls.filter((call) => ['ov/tool', 'ov/ui-action'].includes(call.method));
       const rpcCountBeforeConfirm = toolRpcs().length;
@@ -1754,6 +2209,64 @@ async function main() {
       const lightAfterCall = rpcCalls.findLast((c) => c.method === 'ov/recall-context');
       assert.ok(lightAfterCall.params.budgetMs >= 1580, `expected workerBudgetMs >= 1580ms with lighter after reserve, got ${lightAfterCall.params.budgetMs}ms`);
       assert.equal(sent.find((x) => x.hookId === 'h-ctx-light-after').action, 'context');
+
+      // Seam 6: steady-state turn (config & credential_revisions unchanged after initial sync) skips /secrets in BOTH stage:before and stage:after
+      const steadyFetchIdx = h1.fetchCalls.length;
+      await hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-ctx-steady-no-secrets',
+        deadline: Date.now() + 1980,
+        data: { sessionId: 's-light-after', text: 'steady state second turn' },
+      });
+      const steadyFetches = h1.fetchCalls.slice(steadyFetchIdx);
+      assert.equal(steadyFetches.filter((u) => u === '/kv').length, 2, `expected 2 /kv reads on steady turn, got ${JSON.stringify(steadyFetches)}`);
+      assert.equal(steadyFetches.filter((u) => u === '/secrets').length, 0, `expected 0 /secrets reads on steady turn, got ${JSON.stringify(steadyFetches)}`);
+      assert.equal(sent.find((x) => x.hookId === 'h-ctx-steady-no-secrets').action, 'context');
+
+      // Round-2 review regression: verifyQuick must NOT pin connectionIdentity:null when secret was initially missing
+      const hNoSec = createMainHarness();
+      hNoSec.hostSettings = { endpoint: 'https://api.vikingdb.cn-beijing.volces.com/openviking' };
+      hNoSec.hostSecrets = [];
+      hNoSec.recallHandler = async () => ({ ok: true, result: { action: 'context', blocks: [{ id: 'openviking-profile', text: 'ok' }] } });
+      await new Promise((r) => setTimeout(r, 20));
+      await hNoSec.hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-nosec-1',
+        deadline: Date.now() + 1980,
+        data: { sessionId: 's-nosec', text: 'first turn without secret' },
+      });
+      const initBeforeSec = hNoSec.rpcCalls.findLast((c) => c.method === 'ov/init');
+      assert.equal(initBeforeSec.params.config.connectionIdentity, null);
+      hNoSec.hostSecrets = [{ key: 'ov_api_key', saved: true, tail: 'NEW1' }];
+      const secIdxBefore = hNoSec.fetchCalls.length;
+      await hNoSec.hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-nosec-2',
+        deadline: Date.now() + 1980,
+        data: { sessionId: 's-nosec', text: 'second turn after secret added' },
+      });
+      const secFetchesAfter = hNoSec.fetchCalls.slice(secIdxBefore);
+      assert.ok(secFetchesAfter.includes('/secrets'), 'verifyQuick must re-read /secrets when last connectionIdentity was null');
+      const initAfterSec = hNoSec.rpcCalls.findLast((c) => c.method === 'ov/init');
+      assert.ok(initAfterSec.params.config.connectionIdentity, 'expected non-null connectionIdentity after secret becomes available');
+
+      // Review regression: worker crash/restart mid-recall drops stale recall even if restarted worker returns the same revision
+      h1.recallHandler = async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        await hostHandler({ type: 'event', name: 'node-status', state: 'crashed' });
+        return { ok: true, result: { action: 'context', blocks: [{ id: 'openviking-profile', text: 'stale-pre-restart' }] } };
+      };
+      await hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-ctx-worker-restart',
+        deadline: Date.now() + 1980,
+        data: { sessionId: 's-light-after', text: 'mid flight worker restart' },
+      });
+      assert.equal(sent.find((x) => x.hookId === 'h-ctx-worker-restart').action, 'allow', 'worker restart mid-recall must drop stale context via epoch mismatch');
 
       // Mid-flight credential_revisions mutation in /kv still drops stale recall results
       h1.recallHandler = async () => {

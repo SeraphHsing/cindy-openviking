@@ -8,8 +8,8 @@ const TOOLS_CACHE_TTL_MS = 5 * 60 * 1000;
 const STATIC_CATEGORIES = [
   {
     name: 'search',
-    summary: '记忆语义检索、经验与规则查询、正则 grep、通配 glob 与会话上下文汇总。',
-    tools: ['search', 'find', 'grep', 'glob', 'rule_search', 'ov_context'],
+    summary: '记忆语义检索、经验与规则查询、正则 grep、通配 glob、完整会话历史回查与上下文汇总。',
+    tools: ['search', 'find', 'grep', 'glob', 'rule_search', 'session_history', 'ov_context'],
   },
   {
     name: 'memory',
@@ -65,7 +65,7 @@ const CATEGORY_RULES = {
   ],
 };
 
-const READ_ONLY_TOOLS = new Set(['search', 'find', 'grep', 'glob', 'rule_search', 'read', 'list', 'tree', 'get_acl', 'health', 'list_users', 'list_groups', 'privacy_tree']);
+const READ_ONLY_TOOLS = new Set(['search', 'find', 'grep', 'glob', 'rule_search', 'session_history', 'read', 'list', 'tree', 'get_acl', 'health', 'list_users', 'list_groups', 'privacy_tree']);
 const LOCAL_TOOLS = new Set(['ov_commit', 'ov_context', 'ov_doctor']);
 const EXPOSED_TOOLS = new Set(STATIC_CATEGORIES.flatMap((category) => category.tools));
 const SESSION_ERROR = /\b(?:session (?:has )?expired|missing (?:mcp )?session(?:[ -]id)?|invalid (?:mcp )?session(?:[ -]id)?|not initialized)\b/i;
@@ -130,6 +130,20 @@ const STATIC_TOOL_METADATA = {
         node_limit: { type: 'integer' },
       },
       required: ['pattern'],
+    },
+  },
+  session_history: {
+    description: 'Search, read, or inspect the full saved transcript of the current or specified OpenViking session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['search', 'read', 'overview'] },
+        session: { type: 'string' },
+        query: { type: 'string' },
+        id: { type: 'string' },
+        offset: { type: 'integer', minimum: 0 },
+      },
+      required: ['action'],
     },
   },
   remember: {
@@ -522,7 +536,7 @@ class McpProxyClient {
         id: initId,
         method: 'initialize',
         params: {
-          protocolVersion: '2024-11-05',
+          protocolVersion: '2025-06-18',
           capabilities: {},
           clientInfo: { name: 'cindy-openviking', version: '1.0.0' },
         },
