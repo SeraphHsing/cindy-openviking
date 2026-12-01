@@ -1616,6 +1616,7 @@ async function main() {
       const timeoutAuditRpc = rpcCalls.findLast((c) => c.method === 'ov/record-recall-audit');
       assert.equal(timeoutAuditRpc.params.audit.estimatedTokens, 0);
       assert.equal(timeoutAuditRpc.params.audit.queryPreview, 'disclosure setting');
+      assert.match(timeoutAuditRpc.params.audit.triggerReason, /阶段：worker/);
 
       // 3. Cindy delivers node-notification as { type: 'event', name: 'node-notification', method, params }
       const batchesBeforeSession = dbBatches.length;

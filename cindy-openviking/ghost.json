@@ -451,11 +451,11 @@
         {
           "id": "footer_mode",
           "title": "回复末尾 OpenViking 脚注方式",
-          "description": "三端同步尾注会自动追加轻量尾注到回复末尾（NAS/Windows/手机同步可见）；仅本机原生脚注不改写正文，仅在本机任务显示。",
+          "description": "多端同步尾注会自动追加轻量尾注到回复末尾（本机 / 远端设备 / 手机同步可见）；仅本机原生脚注不改写正文，仅在本机任务显示。",
           "type": "string",
           "default": "inline",
           "options": [
-            { "label": "三端同步尾注（推荐）", "value": "inline" },
+            { "label": "多端同步尾注（推荐）", "value": "inline" },
             { "label": "仅本机原生脚注", "value": "native" },
             { "label": "关闭", "value": "off" }
           ]
@@ -484,7 +484,7 @@
         {
           "id": "prompt_disclosure",
           "title": "在回复正文中请求披露 OpenViking 使用情况",
-          "description": "通过提示词请助手在正文末尾说明 OpenViking 使用情况（开启三端同步尾注时自动抑制以防重复）。",
+          "description": "通过提示词请助手在正文末尾说明 OpenViking 使用情况（开启多端同步尾注时自动抑制以防重复）。",
           "type": "boolean",
           "default": false
         },
@@ -500,7 +500,7 @@
           "id": "recall_timeout_ms",
           "title": "召回阶段网络预算 (ms)",
           "type": "number",
-          "default": 1750,
+          "default": 1550,
           "min": 500,
           "max": 1900
         },

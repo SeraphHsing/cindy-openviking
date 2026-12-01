@@ -1019,10 +1019,20 @@ async function createOrFocusStatusPage() {
 
 async function withLocalBusy(fn) {
   localBusyCount++;
-  syncWorkingBlink();
+  let deferredTimer = null;
+  if (localBusyCount === 1) {
+    deferredTimer = setTimeout(() => {
+      deferredTimer = null;
+      if (localBusyCount > 0) syncWorkingBlink();
+    }, 25);
+  }
   try {
     return await fn();
   } finally {
+    if (deferredTimer) {
+      clearTimeout(deferredTimer);
+      deferredTimer = null;
+    }
     localBusyCount = Math.max(0, localBusyCount - 1);
     syncWorkingBlink();
   }
@@ -1068,7 +1078,29 @@ async function readKvConfig() {
   return null;
 }
 
-async function readConnectionIdentity(config) {
+function predictIdentitySource(config) {
+  try {
+    const url = new URL(String(config?.endpoint || '').trim() || DEFAULT_ENDPOINT);
+    const host = url.hostname;
+    if (url.username || url.password || url.search || url.hash) return 'none';
+    if (url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(host)) return 'loopback';
+    if (url.protocol !== 'https:' || url.port) return 'none';
+    return host === 'api.vikingdb.cn-beijing.volces.com' ? 'secrets' : 'connections';
+  } catch {
+    return 'none';
+  }
+}
+
+async function fetchJsonList(path) {
+  try {
+    const res = await fetch(path);
+    return res && res.ok ? await res.json() : [];
+  } catch {
+    return [];
+  }
+}
+
+async function readConnectionIdentity(config, prefetched = null) {
   try {
     const url = new URL(String(config.endpoint || '').trim() || DEFAULT_ENDPOINT);
     const host = url.hostname;
@@ -1078,16 +1110,20 @@ async function readConnectionIdentity(config) {
     const mutation = config.credential_revisions?.[host];
     if (mutation?.pending && (!mutation.pendingAt || Date.now() - Number(mutation.pendingAt) < CREDENTIAL_PENDING_TTL_MS)) return null;
     if (host === 'api.vikingdb.cn-beijing.volces.com') {
-      const res = await fetch('/secrets');
-      const list = res.ok ? await res.json() : [];
-      const secret = list.find((entry) => entry.key === 'ov_api_key');
+      const list = prefetched && prefetched.kind === 'secrets'
+        ? prefetched.list
+        : await fetchJsonList('/secrets');
+      const secret = Array.isArray(list) ? list.find((entry) => entry.key === 'ov_api_key') : null;
       return secret?.saved ? JSON.stringify(['vault', secret.tail || '', mutation?.id || '']) : null;
     }
-    const res = await fetch('/connections');
-    const list = res.ok ? await res.json() : [];
-    const connection = list
-      .find((entry) => entry.key === 'ov_custom')
-      ?.connections?.find((entry) => String(entry.host || '').toLowerCase() === host);
+    const list = prefetched && prefetched.kind === 'connections'
+      ? prefetched.list
+      : await fetchJsonList('/connections');
+    const connection = Array.isArray(list)
+      ? list
+        .find((entry) => entry.key === 'ov_custom')
+        ?.connections?.find((entry) => String(entry.host || '').toLowerCase() === host)
+      : null;
     return connection?.id ? JSON.stringify([connection.id, connection.tail || '', mutation?.id || '']) : null;
   } catch {
     return null;
@@ -1097,9 +1133,15 @@ async function readConnectionIdentity(config) {
 function syncConfigToWorker() {
   if (configSyncInFlight) return configSyncInFlight;
   configSyncInFlight = (async () => {
-    const config = await readKvConfig();
+    const predicted = predictIdentitySource(configCache);
+    const prefetchPromise = predicted === 'secrets'
+      ? fetchJsonList('/secrets').then((list) => ({ kind: 'secrets', list }))
+      : predicted === 'connections'
+        ? fetchJsonList('/connections').then((list) => ({ kind: 'connections', list }))
+        : Promise.resolve(null);
+    const [config, prefetched] = await Promise.all([readKvConfig(), prefetchPromise]);
     if (!config) return null;
-    const connectionIdentity = await readConnectionIdentity(config);
+    const connectionIdentity = await readConnectionIdentity(config, prefetched);
     const { credential_revisions, status_page_task_id: _ignoredStatusPageTaskId, ...workerConfig } = config;
     const workerPayload = { ...workerConfig, connectionIdentity };
     const workerKey = JSON.stringify(workerPayload);
@@ -1669,27 +1711,43 @@ function raceWithBudget(promise, budgetMs, fallbackValue) {
 }
 
 async function requestAutoRecall(method, params, hardBudgetMs) {
-  const expiresAt = Date.now() + hardBudgetMs;
+  const startedAt = Date.now();
+  const expiresAt = startedAt + hardBudgetMs;
   let before;
+  const diag = { hardBudgetMs, stage: 'before', syncBeforeMs: 0, workerBudgetMs: 0, workerRpcMs: 0, syncAfterMs: 0 };
   const execute = async () => {
     before = await syncConfigToWorker();
+    diag.syncBeforeMs = Date.now() - startedAt;
     const remaining = expiresAt - Date.now();
     if (!allowsAutoRecall(before) || remaining <= 100) return null;
+    const postWorkerReserveMs = Math.max(280, Math.min(550, Math.round(diag.syncBeforeMs * 1.6) + 160));
+    const workerBudgetMs = Math.max(150, remaining - postWorkerReserveMs);
+    diag.stage = 'worker';
+    diag.workerBudgetMs = workerBudgetMs;
+    const rpcStartedAt = Date.now();
     const response = await cindy.node.request({
       method,
-      params: { ...params, budgetMs: Math.max(150, remaining - 180), configRevision: before.revision },
+      params: { ...params, budgetMs: workerBudgetMs, configRevision: before.revision },
       timeoutMs: Math.max(1000, remaining + 100),
     });
+    diag.workerRpcMs = Date.now() - rpcStartedAt;
     if (!response?.ok || expiresAt <= Date.now()) return null;
+    diag.stage = 'after';
+    const afterStartedAt = Date.now();
     const after = await syncConfigToWorker();
+    diag.syncAfterMs = Date.now() - afterStartedAt;
+    diag.stage = 'done';
     return allowsAutoRecall(after) && sameConfig(before, after)
-      ? { response, revision: after.revision }
+      ? { response, revision: after.revision, diag }
       : null;
   };
   const checked = await withLocalBusy(() => raceWithBudget(execute(), hardBudgetMs, null));
-  return checked || (allowsAutoRecall(before) && Date.now() >= expiresAt
-    ? { timedOut: true, revision: before.revision }
-    : null);
+  if (checked) return checked;
+  if (allowsAutoRecall(before) && Date.now() >= expiresAt) {
+    diag.elapsedMs = Date.now() - startedAt;
+    return { timedOut: true, revision: before.revision, diag };
+  }
+  return null;
 }
 
 async function handleHookEvent(msg) {
@@ -1748,9 +1806,13 @@ async function handleHookEvent(msg) {
     }
     if (sid && (verdict.audit || checked?.timedOut)) {
       const rawQuery = String(msg.data?.text || '').trim();
+      const diag = checked?.diag;
+      const diagSuffix = diag
+        ? `（阶段：${diag.stage}，预算 ${diag.hardBudgetMs}ms，前同步 ${diag.syncBeforeMs}ms，子进程 ${diag.workerRpcMs}ms，总耗时 ${diag.elapsedMs || 0}ms）`
+        : '';
       const audit = verdict.audit || {
         ts: Date.now(), sessionId: sid, source: 'none', fallbackUsed: 'budget-guard',
-        triggerReason: '召回未在宿主时限内返回，本轮未提交记忆上下文。',
+        triggerReason: `召回未在宿主时限内返回，本轮未提交记忆上下文${diagSuffix}。`,
         queryPreview: rawQuery.slice(0, 140),
         count: 0, blockChars: 0, estimatedTokens: 0, hasProfile: false, memoryDelivered: false,
         rewrite: configCache.recall_rewrite === true ? 'auto' : 'off',

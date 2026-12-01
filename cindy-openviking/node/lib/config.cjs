@@ -13,7 +13,7 @@ const DEFAULT_CONFIG = Object.freeze({
   recallEnabled: true,
   captureEnabled: true,
   recallLimit: 8,
-  recallTimeoutMs: 1750,
+  recallTimeoutMs: 1550,
   recallMaxContentChars: 12000,
   recallRewrite: false,
   commitTokenThreshold: 20000,

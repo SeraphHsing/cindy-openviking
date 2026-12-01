@@ -616,7 +616,7 @@ class RecallManager {
     const prewarmChars = prewarmEntry && prewarmEntry.blockText ? prewarmEntry.blockText.length : 0;
     const recallCharCap = Math.max(1500, hardLimit - prewarmChars - 300);
 
-    const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1750, Number(budgetMs) || 1750));
+    const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1550, Number(budgetMs) || 1550));
     const cacheKey = this.buildSearchCacheKey(cfg, ovSessionId, peerId, query);
     const scope = connectionScope(cfg);
     const cacheMeta = { scope, peerId, ovSessionId, keywords: extractRecallKeywords(query) };
