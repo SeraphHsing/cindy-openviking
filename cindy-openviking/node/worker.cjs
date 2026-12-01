@@ -545,12 +545,15 @@ function handleRemoteActivity(event) {
     if (event.apiPath !== '/health') {
       const prevHealth = lastHealthSnapshot;
       const wasHealthy = prevHealth?.ok === true && normalizeEndpoint(prevHealth.endpoint) === currentEndpoint;
+      const preserveHealthLatency = wasHealthy && Number.isFinite(prevHealth?.latencyMs);
       lastHealthSnapshot = {
         ...(wasHealthy ? prevHealth : {}),
         ok: true,
         endpoint: currentConfig.endpoint,
         status: event.status || 200,
-        latencyMs: Number.isFinite(event.latencyMs) ? event.latencyMs : (prevHealth?.latencyMs ?? null),
+        latencyMs: preserveHealthLatency
+          ? prevHealth.latencyMs
+          : (Number.isFinite(event.latencyMs) ? event.latencyMs : (prevHealth?.latencyMs ?? null)),
         checkedAt: at,
         error: '',
       };
@@ -1487,6 +1490,17 @@ async function handleUiMemoryAction(params, cfg) {
   }
 }
 
+function resolveEffectiveBudgetMs(params, enteredAt, defaultBudgetMs) {
+  const parsedRaw = Number(params?.budgetMs);
+  const rawBudgetMs = Number.isFinite(parsedRaw) ? Math.max(0, parsedRaw) : defaultBudgetMs;
+  const relativeBudget = Math.max(0, rawBudgetMs - Math.max(0, Date.now() - enteredAt));
+  const parsedDeadline = Number(params?.deadlineAt);
+  if (Number.isFinite(parsedDeadline) && parsedDeadline > 0) {
+    return Math.max(0, Math.min(relativeBudget, parsedDeadline - Date.now()));
+  }
+  return relativeBudget;
+}
+
 async function handleRequest(request) {
   const method = request.method;
   const params = request.params || {};
@@ -1578,17 +1592,28 @@ async function handleRequest(request) {
       turnToolUsage.delete(sessionId);
       pendingAssistantFooterMsg.delete(sessionId);
       lastComputedFooterBySession.delete(sessionId);
+      let deferredRemoteEvent = null;
       if (sessionId) {
-        recordInteractiveActivity(sessionId, 'recall', { running: true, workdir: params.workdir || '' });
+        recordInteractiveActivity(sessionId, 'recall', { running: true, workdir: params.workdir || '', notifyRemote: false });
+        deferredRemoteEvent = {
+          kind: lastInteractiveActivity.kind,
+          sessionId,
+          interactive: true,
+          interactiveAt: lastInteractiveActivity.at,
+          running: lastInteractiveActivity.running,
+          workdir: lastInteractiveActivity.workdir,
+          title: lastInteractiveActivity.title,
+          revision: panelRevision(),
+        };
       }
       if (sessionId && getSessionPolicy(sessionId).recallEnabled === false) {
+        if (deferredRemoteEvent) setImmediate(() => notifyHost('ov/remote-event', deferredRemoteEvent));
         return { action: 'allow', blocks: [], audit: null };
       }
       const st = captureManager.getSessionState(cfg, sessionId);
       const workdir = String(params.workdir || st?.workdir || '').trim();
       const peer = resolveWorkspacePeer(workdir, Boolean(params.workdir) && params.workdirIsLocal === true);
-      const rawBudgetMs = Number(params.budgetMs) || 1500;
-      const effectiveBudgetMs = Math.max(100, rawBudgetMs - Math.max(0, Date.now() - enteredAt));
+      const effectiveBudgetMs = resolveEffectiveBudgetMs(params, enteredAt, 1500);
       const result = await recallManager.recallForContext({
         cfg,
         sessionId,
@@ -1601,6 +1626,7 @@ async function handleRequest(request) {
         recordAudit: false,
       });
       if (cfg !== currentConfig) return { action: 'allow', blocks: [] };
+      let deferredStatus = null;
       if (result.audit) {
         result.audit.scope = connectionScope(cfg);
         const prevHealth = lastHealthSnapshot;
@@ -1622,7 +1648,13 @@ async function handleRequest(request) {
           prevHealth.status !== lastHealthSnapshot.status ||
           prevHealth.error !== lastHealthSnapshot.error ||
           normalizeEndpoint(prevHealth.endpoint) !== normalizeEndpoint(lastHealthSnapshot.endpoint);
-        emitStatusSummary(lastHealthSnapshot, { panelChanged: healthChanged });
+        deferredStatus = { snapshot: lastHealthSnapshot, panelChanged: healthChanged };
+      }
+      if (deferredRemoteEvent || deferredStatus) {
+        setImmediate(() => {
+          if (deferredRemoteEvent) notifyHost('ov/remote-event', deferredRemoteEvent);
+          if (deferredStatus) emitStatusSummary(deferredStatus.snapshot, { panelChanged: deferredStatus.panelChanged });
+        });
       }
       return result;
     });
@@ -1647,6 +1679,7 @@ async function handleRequest(request) {
 
   if (method === 'ov/search-memory') {
     return await runWithWorking(async () => {
+      const enteredAt = Date.now();
       const cfg = currentConfig;
       const sessionId = String(params.sessionId || '').trim();
       if (sessionId && getSessionPolicy(sessionId).recallEnabled === false) {
@@ -1664,7 +1697,7 @@ async function handleRequest(request) {
         peerId: peer.peerId,
         engine: st?.engine || '',
         workdir,
-        budgetMs: params.budgetMs || 1150,
+        budgetMs: resolveEffectiveBudgetMs(params, enteredAt, 1150),
       });
       return cfg === currentConfig ? result : { action: 'allow', entries: [] };
     });

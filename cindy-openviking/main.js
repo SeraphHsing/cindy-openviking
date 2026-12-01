@@ -15,9 +15,11 @@ const REMOTE_FOOTER_LOOKUP_TTL_MS = 30000;
 const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
 
 let configCache = {};
+let configCacheFetchedAt = 0;
 let configSyncInFlight;
 let lastSyncedWorkerKey = '';
 let lastSyncedRevision;
+let settingsInvalidationSeq = 0;
 let statusSummary = {
   connected: null,
   endpoint: '',
@@ -1104,6 +1106,7 @@ async function readKvConfig() {
       const json = await res.json();
       if (json && typeof json === 'object' && !Array.isArray(json)) {
         configCache = json;
+        configCacheFetchedAt = Date.now();
         if (typeof json.status_page_task_id === 'string' && json.status_page_task_id.trim()) {
           statusPageTaskId = json.status_page_task_id.trim();
         }
@@ -1114,6 +1117,13 @@ async function readKvConfig() {
     // ignore startup kv read errors
   }
   return null;
+}
+
+async function readFreshKvConfig(maxAgeMs = 5000) {
+  if (configCacheFetchedAt > 0 && Date.now() - configCacheFetchedAt <= maxAgeMs) {
+    return configCache;
+  }
+  return await readKvConfig();
 }
 
 function predictIdentitySource(config) {
@@ -1210,6 +1220,22 @@ function sameConfig(before, after) {
   return Boolean(before && after && before.revision === after.revision &&
     before.connectionIdentity === after.connectionIdentity &&
     JSON.stringify(before.config) === JSON.stringify(after.config));
+}
+
+async function verifyAutoRecallAfter(before, invalidationSeqBefore) {
+  if (!before) return null;
+  if (settingsInvalidationSeq !== invalidationSeqBefore) {
+    return await syncConfigToWorker();
+  }
+  const afterConfig = await readKvConfig();
+  if (!afterConfig) return null;
+  if (afterConfig.enabled === false || afterConfig.recall_enabled === false) {
+    return { config: afterConfig, connectionIdentity: before.connectionIdentity, revision: before.revision };
+  }
+  if (lastSyncedRevision === before.revision && JSON.stringify(before.config) === JSON.stringify(afterConfig)) {
+    return { config: afterConfig, connectionIdentity: before.connectionIdentity, revision: before.revision };
+  }
+  return await syncConfigToWorker();
 }
 
 async function readCaptureRows(sql, maxRows = Infinity) {
@@ -1751,6 +1777,7 @@ function raceWithBudget(promise, budgetMs, fallbackValue) {
 async function requestAutoRecall(method, params, hardBudgetMs) {
   const startedAt = Date.now();
   const expiresAt = startedAt + hardBudgetMs;
+  const invalidationSeqBefore = settingsInvalidationSeq;
   let before;
   const diag = { hardBudgetMs, stage: 'before', syncBeforeMs: 0, workerBudgetMs: 0, workerRpcMs: 0, syncAfterMs: 0 };
   const execute = async () => {
@@ -1758,21 +1785,22 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
     diag.syncBeforeMs = Date.now() - startedAt;
     const remaining = expiresAt - Date.now();
     if (!allowsAutoRecall(before) || remaining <= 40) return null;
-    const postWorkerReserveMs = Math.max(280, Math.min(550, Math.round(diag.syncBeforeMs * 1.6) + 160));
-    const workerBudgetMs = Math.max(80, remaining - postWorkerReserveMs);
+    const postWorkerReserveMs = Math.max(200, Math.min(300, Math.round(diag.syncBeforeMs * 1.1) + 145));
+    const workerDeadlineAt = expiresAt - postWorkerReserveMs;
+    const workerBudgetMs = Math.max(0, workerDeadlineAt - Date.now());
     diag.stage = 'worker';
     diag.workerBudgetMs = workerBudgetMs;
     const rpcStartedAt = Date.now();
     const response = await cindy.node.request({
       method,
-      params: { ...params, budgetMs: workerBudgetMs, configRevision: before.revision },
+      params: { ...params, budgetMs: workerBudgetMs, deadlineAt: workerDeadlineAt, configRevision: before.revision },
       timeoutMs: Math.max(1000, remaining + 100),
     });
     diag.workerRpcMs = Date.now() - rpcStartedAt;
     if (!response?.ok || expiresAt <= Date.now()) return null;
     diag.stage = 'after';
     const afterStartedAt = Date.now();
-    const after = await syncConfigToWorker();
+    const after = await verifyAutoRecallAfter(before, invalidationSeqBefore);
     diag.syncAfterMs = Date.now() - afterStartedAt;
     diag.stage = 'done';
     return allowsAutoRecall(after) && sameConfig(before, after)
@@ -1846,7 +1874,7 @@ async function handleHookEvent(msg) {
       const rawQuery = String(msg.data?.text || '').trim();
       const diag = checked?.diag;
       const diagSuffix = diag
-        ? `（阶段：${diag.stage}，预算 ${diag.hardBudgetMs}ms，前同步 ${diag.syncBeforeMs}ms，子进程 ${diag.workerRpcMs}ms，总耗时 ${diag.elapsedMs || 0}ms）`
+        ? `（阶段：${diag.stage}，预算 ${diag.hardBudgetMs}ms，前同步 ${diag.syncBeforeMs}ms，子进程预算 ${diag.workerBudgetMs}ms，子进程 ${diag.workerRpcMs}ms，后同步 ${diag.syncAfterMs}ms，总耗时 ${diag.elapsedMs || 0}ms）`
         : '';
       const audit = verdict.audit || {
         ts: Date.now(), sessionId: sid, source: 'none', fallbackUsed: 'budget-guard',
@@ -1866,7 +1894,7 @@ async function handleHookEvent(msg) {
   }
 
   if (msg.name === 'will-assistant-message') {
-    await readKvConfig();
+    await readFreshKvConfig(5000);
     const sid = String(msg.data?.sessionId || '').trim();
     const rawText = typeof msg.data?.text === 'string' ? msg.data.text : '';
     const mode = resolveFooterMode(configCache);
@@ -1942,6 +1970,8 @@ if (bc) {
     const data = event && event.data;
     if (!data || typeof data !== 'object') return;
     if (data.type === 'settings-changed') {
+      settingsInvalidationSeq++;
+      configCacheFetchedAt = 0;
       await syncConfigToWorker();
       for (const target of footerConsumers) void publishTurnFooter(target);
       updateGlobalIndicators(true);

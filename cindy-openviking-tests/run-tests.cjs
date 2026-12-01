@@ -60,6 +60,27 @@ async function runMockOpenVikingServer() {
       if (req.url.includes('viking%3A%2F%2Fuser&')) {
         return json(200, { status: 'ok', result: [{ name: 'test-user', isDir: true }] });
       }
+      const decodedUrl = decodeURIComponent(req.url);
+      const peerMatch = decodedUrl.match(/\/peers\/([^/&]+)\/memories\/(preferences|entities)/);
+      if (peerMatch) {
+        const [, peerName, kind] = peerMatch;
+        if (peerName === 'peer-other') {
+          return json(200, { status: 'ok', result: [] });
+        }
+        return json(200, {
+          status: 'ok',
+          result: [
+            { name: 'group', isDir: true, rel_path: 'group' },
+            {
+              name: `${peerName}-${kind}.md`,
+              isDir: false,
+              rel_path: `group/${peerName}-${kind}.md`,
+              modTime: '2026-12-01T02:00:00Z',
+              abstract: `${peerName} ${kind} summary`,
+            },
+          ],
+        });
+      }
       return json(200, { status: 'ok', result: [{ name: 'pref.md', isDir: false, abstract: 'Use TypeScript' }] });
     }
     if (req.url.startsWith('/api/v1/content/read')) {
@@ -94,6 +115,8 @@ async function runMockOpenVikingServer() {
       }
       if (searchMode === 'slow') {
         await new Promise((r) => setTimeout(r, 3000));
+      } else if (/^slow-(\d+)$/.test(searchMode)) {
+        await new Promise((r) => setTimeout(r, Number(searchMode.slice(5))));
       }
       if (searchMode === 'fail' || searchMode === 'offline') {
         return json(500, { status: 'error', error: { message: 'boom' } });
@@ -339,9 +362,14 @@ async function main() {
       const pm = new PrewarmManager();
       await pm.refresh(cfg, 'peer1');
       assert.equal(pm.getSnapshot(cfg, 'peer1').hasProfile, true);
-      // User-level profile & skills prewarm must be shared across all peerIds under the same connection scope
+      assert.match(pm.getSnapshot(cfg, 'peer1').blockText, /<workspace-memories peer="peer1">/);
+      assert.match(pm.getSnapshot(cfg, 'peer1').blockText, /peer1-preferences\.md/);
+      // User-level profile & skills prewarm must be shared across all peerIds under the same connection scope,
+      // while workspace memories remain strictly isolated per peerId.
       assert.equal(pm.getSnapshot(cfg, 'peer-other').hasProfile, true);
+      assert.doesNotMatch(pm.getSnapshot(cfg, 'peer-other').blockText, /peer1-preferences\.md/);
       assert.equal(pm.getSnapshot(cfg, '').hasProfile, true);
+      assert.doesNotMatch(pm.getSnapshot(cfg, '').blockText, /peer1-preferences\.md/);
 
       const rm = new RecallManager(pm);
       const r1 = await rm.recallForContext({ cfg, sessionId: 's1', ovSessionId: 'cd-s1', text: 'How did we configure NAS Cindy?', peerId: 'peer1', budgetMs: 1400 });
@@ -378,6 +406,31 @@ async function main() {
       const r3 = await rm.recallForContext({ cfg, sessionId: 's1', ovSessionId: 'cd-s1', text: 'Tight budget check', peerId: 'peer1', budgetMs: 200 });
       assert.equal(r3.audit.fallbackUsed, 'budget-guard');
       assert.equal(r3.action, 'context');
+
+      // Seam 2a: pure acknowledgement / filler phrases skip remote /search and deliver prewarm profile in ~0ms;
+      // real short instructions (e.g. 'commit并更新nas') must NOT be skipped.
+      const searchCountBeforeAck = mock.requests.filter((x) => x.url === '/api/v1/search/search').length;
+      for (const ackText of ['好的', '继续', 'ok', '收到！', '谢谢。']) {
+        const ackRes = await rm.recallForContext({ cfg, sessionId: 's-ack', ovSessionId: 'cd-s-ack', text: ackText, peerId: 'peer1', budgetMs: 1400 });
+        assert.equal(ackRes.action, 'context');
+        assert.equal(ackRes.audit.fallbackUsed, 'ack-skip', `expected ack-skip for "${ackText}"`);
+        assert.equal(ackRes.audit.source, 'none');
+      }
+      assert.equal(mock.requests.filter((x) => x.url === '/api/v1/search/search').length, searchCountBeforeAck, 'pure ack phrases must not call /search');
+      const realShort = await rm.recallForContext({ cfg, sessionId: 's-ack', ovSessionId: 'cd-s-ack', text: 'commit并更新nas', peerId: 'peer1', budgetMs: 1400 });
+      assert.equal(realShort.audit.source, 'search');
+      assert.equal(mock.requests.filter((x) => x.url === '/api/v1/search/search').length, searchCountBeforeAck + 1);
+
+      // Seam 2b: fresh (<60s) exact cache hit caps slow remote /search wait (~300ms) and serves cached memory fast
+      mock.setSearchMode('slow-750');
+      const fastCacheStart = Date.now();
+      const fastCached = await rm.recallForContext({ cfg, sessionId: 's-ack', ovSessionId: 'cd-s-ack', text: 'commit并更新nas', peerId: 'peer1', budgetMs: 1400 });
+      const fastCacheElapsed = Date.now() - fastCacheStart;
+      mock.setSearchMode('ok');
+      assert.ok(fastCacheElapsed < 480, `expected fresh exact cache hit to return under 480ms even when /search takes 750ms, took ${fastCacheElapsed}ms`);
+      assert.equal(fastCached.action, 'context');
+      assert.equal(fastCached.audit.source, 'cache-6h');
+      assert.equal(fastCached.audit.memoryDelivered, true);
 
       // will-search-memory returns normalized entries
       const sm = await rm.searchMemoryForHook({ cfg, sessionId: 's1', query: 'fallback', type: 'user', limit: 5 });
@@ -989,6 +1042,60 @@ async function main() {
       assert.notEqual(afterSwitchState.structuredContent.revision, revBeforeSwitch);
       assert.equal(afterSwitchState.structuredContent.activeHint.sessionId, 'switched-sess-2');
 
+      // Non-/health slow API calls (e.g. /search) must NOT overwrite a real /health latencyMs
+      const cleanHealth = await rpc('ov/probe-health', {});
+      assert.equal(cleanHealth.ok, true);
+      const baselineHealthLatency = cleanHealth.latencyMs;
+      mock.setSearchMode('slow-250');
+      await rpc('ov/recall-context', { sessionId: 'health-lat-sess', text: 'Check health latency isolation', budgetMs: 1200 });
+      mock.setSearchMode('ok');
+      const stateAfterSlowSearch = await rpc('ov/ui-state', { sessionId: 'health-lat-sess', fast: true, refreshHealth: false });
+      assert.equal(stateAfterSlowSearch.structuredContent.health.latencyMs, baselineHealthLatency);
+
+      // Absolute deadlineAt caps recallForContext budget when inbound IPC transit eats time
+      mock.setSearchMode('slow-600');
+      const dlStart = Date.now();
+      const dlRes = await rpc('ov/recall-context', {
+        sessionId: 'deadline-at-sess',
+        text: 'Check worker deadlineAt cap',
+        budgetMs: 1400,
+        deadlineAt: dlStart + 320,
+      });
+      mock.setSearchMode('ok');
+      const dlElapsed = Date.now() - dlStart;
+      assert.ok(dlElapsed < 480, `expected deadlineAt to cap worker recall under 480ms, took ${dlElapsed}ms`);
+      assert.equal(dlRes.audit.fallbackUsed, 'timeout-profile');
+
+      // Seam 3: did-session-switched triggers background workspace peerId prewarm and timeout-degraded recall includes it
+      const peerWsDir = makeTempDir('ov-peer-prewarm-');
+      fs.mkdirSync(path.join(peerWsDir, '.openviking'), { recursive: true });
+      fs.writeFileSync(path.join(peerWsDir, '.openviking', 'workspace.json'), JSON.stringify({ version: 1, peer: { id: 'peer-alpha' } }));
+      try {
+        await rpc('ov/host-event', {
+          name: 'did-session-switched',
+          data: { sessionId: 'peer-alpha-sess', title: 'Peer Alpha', workdir: peerWsDir, workdirIsLocal: true },
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        mock.setSearchMode('slow-600');
+        const peerDlStart = Date.now();
+        const peerDegraded = await rpc('ov/recall-context', {
+          sessionId: 'peer-alpha-sess',
+          workdir: peerWsDir,
+          workdirIsLocal: true,
+          text: 'Unique workspace query without cache hit',
+          budgetMs: 1400,
+          deadlineAt: peerDlStart + 310,
+        });
+        mock.setSearchMode('ok');
+        assert.equal(peerDegraded.action, 'context');
+        assert.equal(peerDegraded.audit.fallbackUsed, 'timeout-profile');
+        const profileBlock = peerDegraded.blocks.find((b) => b.id === 'openviking-profile');
+        assert.ok(profileBlock && profileBlock.text.includes('<workspace-memories peer="peer-alpha">'), 'expected timeout-degraded recall to include workspace prewarm block');
+        assert.match(profileBlock.text, /peer-alpha-entities\.md/);
+      } finally {
+        fs.rmSync(peerWsDir, { recursive: true, force: true });
+      }
+
       // Assistant footer formatting: delivered recall formats count; short-query & 0-hit-no-tool stay silent
       const deliveredRecall = await rpc('ov/recall-context', { sessionId: 'footer-sess-1', text: 'How did we configure NAS Cindy?', budgetMs: 1400 });
       await rpc('ov/record-recall-audit', { audit: deliveredRecall.audit });
@@ -1300,13 +1407,30 @@ async function main() {
 
       const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
       const footerStore = new Map();
-      function createMainHarness({ execDelayMs = 0 } = {}) {
+      function createMainHarness({ execDelayMs = 0, withBroadcastChannel = false } = {}) {
         const sent = [];
         const dbBatches = [];
         const dbMigrations = [];
         const rpcCalls = [];
         const badgeTitles = [];
         const confirmPrompts = [];
+        const fetchCalls = [];
+        const channels = [];
+        class MockBroadcastChannel {
+          constructor(name) {
+            this.name = name;
+            this.onmessage = null;
+            channels.push(this);
+          }
+          postMessage(data) {
+            for (const ch of channels) {
+              if (ch !== this && ch.name === this.name && typeof ch.onmessage === 'function') {
+                ch.onmessage({ data });
+              }
+            }
+          }
+          close() {}
+        }
         const harness = {
           sent,
           dbBatches,
@@ -1314,15 +1438,33 @@ async function main() {
           rpcCalls,
           badgeTitles,
           confirmPrompts,
+          fetchCalls,
+          channels,
+          postBroadcast: (data) => {
+            for (const ch of channels) {
+              if (typeof ch.onmessage === 'function') ch.onmessage({ data });
+            }
+          },
           confirmReply: { ok: true, confirmed: false },
           hostHandler: null,
           hostSettings: { endpoint: mock.baseUrl },
+          hostSecrets: [{ key: 'ov_api_key', saved: true, tail: 'TEST' }],
+          hostConnections: [],
           recallDelayMs: 2500,
+          fetchDelayMs: 0,
+          recallHandler: null,
         };
         const sandbox = {
-          BroadcastChannel: undefined,
+          BroadcastChannel: withBroadcastChannel ? MockBroadcastChannel : undefined,
           URL,
-          fetch: async () => ({ ok: true, json: async () => harness.hostSettings }),
+          fetch: async (url) => {
+            fetchCalls.push(String(url));
+            const d = typeof harness.fetchDelayMs === 'function' ? harness.fetchDelayMs(String(url)) : harness.fetchDelayMs;
+            if (d > 0) await new Promise((r) => setTimeout(r, d));
+            if (String(url) === '/secrets') return { ok: true, json: async () => harness.hostSecrets };
+            if (String(url) === '/connections') return { ok: true, json: async () => harness.hostConnections };
+            return { ok: true, json: async () => harness.hostSettings };
+          },
           cindy: {
             ping: async () => ({}),
             confirm: async (req) => {
@@ -1369,6 +1511,9 @@ async function main() {
               request: async ({ method, params }) => {
                 rpcCalls.push({ method, params });
                 if (method === 'ov/recall-context' || method === 'ov/search-memory') {
+                  if (typeof harness.recallHandler === 'function') {
+                    return await harness.recallHandler(method, params);
+                  }
                   // Simulate hung worker beyond 2s deadline
                   await new Promise((r) => setTimeout(r, harness.recallDelayMs));
                   return { ok: true, result: { action: 'context', blocks: [{ id: 'late', text: 'late' }] } };
@@ -1557,6 +1702,80 @@ async function main() {
       assert.equal(v2.action, 'allow');
       assert.ok(elapsed < 440, `verdict took ${elapsed}ms, expected < 440ms`);
 
+      // 2b. requestAutoRecall passes absolute deadlineAt so IPC transit + stage:after sync stay within host deadline
+      let fetchCallsInCase = 0;
+      h1.fetchDelayMs = () => (++fetchCallsInCase <= 2 ? 30 : 95); // syncBefore ~60ms (2 fetches), syncAfter ~190ms
+      h1.recallHandler = async (_method, params) => {
+        // Simulate Electron -> Node inbound IPC transit (85ms)
+        await new Promise((r) => setTimeout(r, 85));
+        const budgetFromDeadline = Number.isFinite(Number(params.deadlineAt))
+          ? Math.max(0, Number(params.deadlineAt) - Date.now())
+          : Number(params.budgetMs);
+        const workMs = Math.max(0, Math.min(Number(params.budgetMs), budgetFromDeadline) - 40);
+        await new Promise((r) => setTimeout(r, workMs));
+        // Simulate Node -> Electron outbound IPC transit (85ms)
+        await new Promise((r) => setTimeout(r, 85));
+        return { ok: true, result: { action: 'context', blocks: [{ id: 'openviking-profile', text: 'ok' }] } };
+      };
+      const dlCaseStart = Date.now();
+      await hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-ctx-deadline-at',
+        deadline: dlCaseStart + 900,
+        data: { sessionId: 's-ipc-budget', text: 'commit并更新nas' },
+      });
+      h1.fetchDelayMs = 0;
+      h1.recallHandler = null;
+      const dlCall = rpcCalls.findLast((c) => c.method === 'ov/recall-context');
+      assert.ok(Number.isFinite(dlCall?.params?.deadlineAt), 'expected main.js to pass absolute deadlineAt to worker');
+      const dlVerdict = sent.find((x) => x.hookId === 'h-ctx-deadline-at');
+      assert.equal(dlVerdict.action, 'context', 'expected context delivery instead of stage:after timeout under IPC overhead');
+
+      // 2c. Seam 1: stage:after only re-reads /kv when credential_revisions & config are unchanged (skips /secrets) and gives worker >= 1580ms budget
+      const prevEndpoint = h1.hostSettings.endpoint;
+      h1.hostSettings = { ...h1.hostSettings, endpoint: 'https://api.vikingdb.cn-beijing.volces.com/openviking' };
+      const fetchIdxBefore = h1.fetchCalls.length;
+      h1.fetchDelayMs = (u) => (u === '/kv' || u === '/secrets' ? 35 : 0);
+      h1.recallHandler = async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        return { ok: true, result: { action: 'context', blocks: [{ id: 'openviking-profile', text: 'ok' }] } };
+      };
+      await hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-ctx-light-after',
+        deadline: Date.now() + 1980,
+        data: { sessionId: 's-light-after', text: 'check light after sync' },
+      });
+      const turnFetches = h1.fetchCalls.slice(fetchIdxBefore);
+      assert.equal(turnFetches.filter((u) => u === '/kv').length, 2, `expected 2 /kv reads (before + after), got ${JSON.stringify(turnFetches)}`);
+      assert.equal(turnFetches.filter((u) => u === '/secrets').length, 1, `expected /secrets read only once (skipped in stage:after), got ${JSON.stringify(turnFetches)}`);
+      const lightAfterCall = rpcCalls.findLast((c) => c.method === 'ov/recall-context');
+      assert.ok(lightAfterCall.params.budgetMs >= 1580, `expected workerBudgetMs >= 1580ms with lighter after reserve, got ${lightAfterCall.params.budgetMs}ms`);
+      assert.equal(sent.find((x) => x.hookId === 'h-ctx-light-after').action, 'context');
+
+      // Mid-flight credential_revisions mutation in /kv still drops stale recall results
+      h1.recallHandler = async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        h1.hostSettings = {
+          ...h1.hostSettings,
+          credential_revisions: { 'api.vikingdb.cn-beijing.volces.com': { pending: true, pendingAt: Date.now() } },
+        };
+        return { ok: true, result: { action: 'context', blocks: [{ id: 'openviking-profile', text: 'stale' }] } };
+      };
+      await hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'h-ctx-mid-cred-change',
+        deadline: Date.now() + 1980,
+        data: { sessionId: 's-light-after', text: 'mid flight cred change' },
+      });
+      assert.equal(sent.find((x) => x.hookId === 'h-ctx-mid-cred-change').action, 'allow');
+      h1.fetchDelayMs = 0;
+      h1.recallHandler = null;
+      h1.hostSettings = { ...h1.hostSettings, endpoint: prevEndpoint, credential_revisions: undefined };
+
       const hookCalls = () => rpcCalls.filter((c) => ['ov/recall-context', 'ov/search-memory'].includes(c.method)).length;
       h1.hostSettings = { ...h1.hostSettings, recall_enabled: false };
       const beforeDisabled = hookCalls();
@@ -1645,6 +1864,35 @@ async function main() {
       assert.equal(timeoutAuditRpc.params.audit.estimatedTokens, 0);
       assert.equal(timeoutAuditRpc.params.audit.queryPreview, 'disclosure setting');
       assert.match(timeoutAuditRpc.params.audit.triggerReason, /阶段：worker/);
+      assert.match(timeoutAuditRpc.params.audit.triggerReason, /子进程预算 \d+ms/);
+      assert.match(timeoutAuditRpc.params.audit.triggerReason, /后同步 \d+ms/);
+
+      // Seam 4: will-assistant-message reuses fresh configCache (skips redundant /kv fetches) and invalidates immediately on settings-changed broadcast
+      const hBc = createMainHarness({ withBroadcastChannel: true });
+      await new Promise((r) => setTimeout(r, 20));
+      const kvBeforeAm1 = hBc.fetchCalls.filter((u) => u === '/kv').length;
+      await hBc.hostHandler({
+        type: 'event', name: 'will-assistant-message', hookId: 'h-am-cache-1',
+        data: { sessionId: 's-cache', text: '第一条回复。' },
+      });
+      assert.equal(hBc.sent.find((x) => x.hookId === 'h-am-cache-1').action, 'rewrite');
+      const kvAfterAm1 = hBc.fetchCalls.filter((u) => u === '/kv').length;
+      await hBc.hostHandler({
+        type: 'event', name: 'will-assistant-message', hookId: 'h-am-cache-2',
+        data: { sessionId: 's-cache', text: '第二条回复。' },
+      });
+      assert.equal(hBc.sent.find((x) => x.hookId === 'h-am-cache-2').action, 'rewrite');
+      const kvAfterAm2 = hBc.fetchCalls.filter((u) => u === '/kv').length;
+      assert.equal(kvAfterAm2, kvAfterAm1, `expected second will-assistant-message within TTL to reuse configCache without extra /kv fetch (before=${kvBeforeAm1}, after1=${kvAfterAm1}, after2=${kvAfterAm2})`);
+
+      hBc.hostSettings = { ...hBc.hostSettings, footer_mode: 'native' };
+      hBc.postBroadcast({ type: 'settings-changed' });
+      await new Promise((r) => setTimeout(r, 20));
+      await hBc.hostHandler({
+        type: 'event', name: 'will-assistant-message', hookId: 'h-am-cache-3',
+        data: { sessionId: 's-cache', text: '切换原生后不改写。' },
+      });
+      assert.equal(hBc.sent.find((x) => x.hookId === 'h-am-cache-3').action, 'allow');
 
       // 3. Cindy delivers node-notification as { type: 'event', name: 'node-notification', method, params }
       const batchesBeforeSession = dbBatches.length;

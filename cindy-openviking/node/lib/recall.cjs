@@ -13,10 +13,34 @@ const {
 
 const PREWARM_TTL_MS = 8 * 60 * 1000;
 const RECALL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const FRESH_EXACT_CACHE_TTL_MS = 60 * 1000;
+const FRESH_EXACT_REVALIDATE_BUDGET_MS = 300;
 const SESSION_RECENT_CACHE_TTL_MS = 30 * 60 * 1000;
 const RECALL_CACHE_MAX_ENTRIES = 64;
 const CINDY_MAX_CONTEXT_CHARS = 28000; // safe margin below Cindy's 32768 JSON wrapper cap
 const CINDY_MAX_MEMORY_CHARS = 30000;
+
+const PURE_ACK_PHRASES = new Set([
+  '好', '好的', '好吧', '好呀', '好哦', '好嘞', '行', '行吧', '可以', '没问题',
+  '收到', '明白', '知道了', '了解', '懂了', '嗯', '嗯嗯', '哦', '哦哦',
+  '是', '是的', '对', '对的', '没错', '继续', '继续吧', '接着', '接着做',
+  '开始', '开始吧', '来吧', '走起', '谢谢', '感谢', '多谢', '辛苦了',
+  '不用了', '算了', '你好', '嗨', '哈喽', '在吗',
+  'ok', 'okay', 'k', 'kk', 'yes', 'yep', 'yeah', 'yup', 'sure', 'fine',
+  'good', 'great', 'nice', 'cool', 'done', 'go', 'go ahead', 'continue',
+  'proceed', 'next', 'thanks', 'thank you', 'thx', 'ty', 'got it', 'roger',
+  'ack', 'hi', 'hello', 'hey', 'nope', 'no', 'cancel', 'never mind', 'nvm',
+]);
+
+function isAckOrFillerQuery(text) {
+  const cleaned = String(text || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[\s.,!?;:~`"'()[\]{}<>《》【】，。！？；：、·…—-]+|[\s.,!?;:~`"'()[\]{}<>《》【】，。！？；：、·…—-]+$/g, '')
+    .replace(/\s+/g, ' ');
+  if (!cleaned || cleaned.length > 16) return false;
+  return PURE_ACK_PHRASES.has(cleaned);
+}
 
 function authRejected(response) {
   return response?.status === 401 || response?.status === 403;
@@ -213,6 +237,9 @@ function buildTriggerReason({ source, fallbackUsed, cacheMatchKind, rewriteState
     }
     return '剩余时间不足，跳过远端检索' + (hasProfile ? '，仅注入预热画像' : '');
   }
+  if (fallbackUsed === 'ack-skip') {
+    return '纯确认或寒暄短语，跳过远端语义检索' + (hasProfile ? '，仅保留画像预热' : '');
+  }
   if (fallbackUsed === 'short-query') {
     return '用户输入较短，跳过远端语义检索' + (hasProfile ? '，仅保留画像预热' : '');
   }
@@ -220,6 +247,7 @@ function buildTriggerReason({ source, fallbackUsed, cacheMatchKind, rewriteState
     return '远端检索超时，本轮已降级交付预热画像，并在后台补搜缓存';
   }
   if (fallbackUsed === 'cache-6h') {
+    if (cacheMatchKind === 'exact-fresh') return '命中 60 秒内精确缓存快速返回，并在后台静默刷新';
     if (cacheMatchKind === 'similar') return '远端检索超时或不可达，命中同工作区近邻 6 小时缓存兜底';
     if (cacheMatchKind === 'session-recent') return '远端检索超时或不可达，复用本会话近 30 分钟有效缓存兜底';
     return '远端搜索超时或不可达，命中 6 小时本地记忆缓存兜底';
@@ -240,6 +268,8 @@ class PrewarmManager {
   constructor() {
     this.cache = new Map();
     this.inflight = new Map();
+    this.peerCache = new Map();
+    this.peerInflight = new Map();
     this.userSpaceByEndpoint = new Map();
   }
 
@@ -247,9 +277,15 @@ class PrewarmManager {
     return connectionScope(cfg);
   }
 
+  peerCacheKey(cfg, peerId = '') {
+    const scope = connectionScope(cfg);
+    const pid = String(peerId || '').trim();
+    return scope && pid ? `${scope}:${pid}` : '';
+  }
+
   invalidateScope(scope) {
     this.userSpaceByEndpoint.delete(scope);
-    for (const map of [this.cache, this.inflight]) {
+    for (const map of [this.cache, this.inflight, this.peerCache, this.peerInflight]) {
       for (const key of map.keys()) {
         if (key === scope || key.startsWith(scope + ':')) map.delete(key);
       }
@@ -257,18 +293,43 @@ class PrewarmManager {
   }
 
   getSnapshot(cfg, peerId = '') {
-    const entry = this.cache.get(this.cacheKey(cfg, peerId));
-    return entry || null;
+    const userEntry = this.cache.get(this.cacheKey(cfg)) || null;
+    const pid = String(peerId || '').trim();
+    const peerKey = this.peerCacheKey(cfg, pid);
+    const peerEntry = peerKey ? (this.peerCache.get(peerKey) || null) : null;
+    if (!userEntry && !peerEntry) return null;
+    const combinedText = [userEntry?.blockText || '', peerEntry?.blockText || '']
+      .filter(Boolean)
+      .join('\n\n')
+      .slice(0, 4800);
+    return {
+      fetchedAt: Math.max(userEntry?.fetchedAt || 0, peerEntry?.fetchedAt || 0),
+      space: userEntry?.space || peerEntry?.space || 'default',
+      peerId: pid || userEntry?.peerId || '',
+      blockText: combinedText,
+      skillCount: userEntry?.skillCount || 0,
+      hasProfile: Boolean(userEntry?.hasProfile),
+      workspaceMemoryCount: peerEntry?.memoryCount || 0,
+      lastError: userEntry?.lastError || '',
+    };
   }
 
   getFreshOrTrigger(cfg, peerId = '') {
-    const key = this.cacheKey(cfg, peerId);
+    const key = this.cacheKey(cfg);
     const entry = this.cache.get(key);
     const now = Date.now();
     if (!entry || now - entry.fetchedAt > PREWARM_TTL_MS) {
-      void this.refresh(cfg, peerId);
+      void this.refreshUser(cfg, peerId);
     }
-    return entry || null;
+    const pid = String(peerId || '').trim();
+    const peerKey = this.peerCacheKey(cfg, pid);
+    if (peerKey) {
+      const peerEntry = this.peerCache.get(peerKey);
+      if (!peerEntry || now - peerEntry.fetchedAt > PREWARM_TTL_MS) {
+        void this.refreshPeer(cfg, pid);
+      }
+    }
+    return this.getSnapshot(cfg, pid);
   }
 
   async resolveUserSpace(cfg, peerId = '') {
@@ -308,7 +369,76 @@ class PrewarmManager {
   }
 
   async refresh(cfg, peerId = '') {
-    const key = this.cacheKey(cfg, peerId);
+    const pid = String(peerId || '').trim();
+    await Promise.all([
+      this.refreshUser(cfg, pid),
+      pid ? this.refreshPeer(cfg, pid) : Promise.resolve(null),
+    ]);
+    return this.getSnapshot(cfg, pid);
+  }
+
+  async refreshPeer(cfg, peerId = '') {
+    const pid = String(peerId || '').trim();
+    const peerKey = this.peerCacheKey(cfg, pid);
+    if (!peerKey) return null;
+    if (this.peerInflight.has(peerKey)) return this.peerInflight.get(peerKey);
+
+    const job = (async () => {
+      try {
+        const space = await this.resolveUserSpace(cfg, pid);
+        const prefsUri = `viking://user/${space}/peers/${pid}/memories/preferences`;
+        const entitiesUri = `viking://user/${space}/peers/${pid}/memories/entities`;
+        const [prefsRes, entitiesRes] = await Promise.all([
+          listFs(cfg, prefsUri, 5000, { recursive: true }).catch(() => ({ ok: false })),
+          listFs(cfg, entitiesUri, 5000, { recursive: true }).catch(() => ({ ok: false })),
+        ]);
+        if (this.peerInflight.get(peerKey) !== job) return null;
+        if ([prefsRes, entitiesRes].some(authRejected)) {
+          this.invalidateScope(connectionScope(cfg));
+          return null;
+        }
+        const collect = (res, kind) => (res.ok && Array.isArray(res.result) ? res.result : [])
+          .filter((item) => item && !item.isDir && (item.rel_path || item.name))
+          .map((item) => ({
+            kind,
+            rel: String(item.rel_path || item.name).replace(/^\/+/, ''),
+            abstract: typeof item.abstract === 'string' ? item.abstract.trim() : '',
+            modMs: item.modTime ? (Date.parse(item.modTime) || 0) : 0,
+          }));
+        const allItems = [...collect(prefsRes, 'preferences'), ...collect(entitiesRes, 'entities')]
+          .sort((a, b) => b.modMs - a.modMs)
+          .slice(0, 14);
+        const safePeer = sanitizeWrapperTags(pid).replace(/"/g, "'");
+        const lines = allItems.map((it) => `- ${it.kind}/${it.rel}${it.abstract ? ': ' + it.abstract.slice(0, 90) : ''}`);
+        const blockText = lines.length > 0
+          ? `<workspace-memories peer="${safePeer}">\n${sanitizeWrapperTags(lines.join('\n')).slice(0, 1500)}\n</workspace-memories>`
+          : '';
+        if (this.peerCache.size >= 32) {
+          const oldest = this.peerCache.keys().next().value;
+          if (oldest) this.peerCache.delete(oldest);
+        }
+        const entry = {
+          fetchedAt: Date.now(),
+          space,
+          peerId: pid,
+          blockText,
+          memoryCount: allItems.length,
+        };
+        this.peerCache.set(peerKey, entry);
+        return entry;
+      } catch {
+        return this.peerCache.get(peerKey) || null;
+      } finally {
+        if (this.peerInflight.get(peerKey) === job) this.peerInflight.delete(peerKey);
+      }
+    })();
+
+    this.peerInflight.set(peerKey, job);
+    return job;
+  }
+
+  async refreshUser(cfg, peerId = '') {
+    const key = this.cacheKey(cfg);
     if (this.inflight.has(key)) return this.inflight.get(key);
 
     const job = (async () => {
@@ -616,7 +746,8 @@ class RecallManager {
     const prewarmChars = prewarmEntry && prewarmEntry.blockText ? prewarmEntry.blockText.length : 0;
     const recallCharCap = Math.max(1500, hardLimit - prewarmChars - 300);
 
-    const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1550, Number(budgetMs) || 1550));
+    const parsedBudget = Number(budgetMs);
+    const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1550, Number.isFinite(parsedBudget) ? parsedBudget : 1550));
     const cacheKey = this.buildSearchCacheKey(cfg, ovSessionId, peerId, query);
     const scope = connectionScope(cfg);
     const cacheMeta = { scope, peerId, ovSessionId, keywords: extractRecallKeywords(query) };
@@ -630,7 +761,8 @@ class RecallManager {
     let serverStats = null;
     let rewriteState = '';
 
-    if (query.length >= 2 && reqTimeout > 250) {
+    const isAck = isAckOrFillerQuery(query);
+    if (query.length >= 2 && !isAck && reqTimeout > 250) {
       const searchBody = {
         query: query.slice(0, 2000),
         mode: 'context',
@@ -643,8 +775,17 @@ class RecallManager {
         ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
       };
 
-      const primaryBudget = Math.max(200, reqTimeout - 40);
-      const searchPromise = searchContext(cfg, searchBody, peerId, Math.max(6000, primaryBudget + 2000));
+      const exactHit = this.getValidCache(cacheKey);
+      const hasFreshExact = Boolean(
+        exactHit &&
+        (Date.now() - (exactHit.cachedAt || 0)) <= FRESH_EXACT_CACHE_TTL_MS &&
+        (exactHit.renderedText || (Array.isArray(exactHit.items) && exactHit.items.length > 0)),
+      );
+      const basePrimaryBudget = Math.max(200, reqTimeout - 40);
+      const primaryBudget = hasFreshExact
+        ? Math.min(basePrimaryBudget, FRESH_EXACT_REVALIDATE_BUDGET_MS)
+        : basePrimaryBudget;
+      const searchPromise = searchContext(cfg, searchBody, peerId, Math.max(6000, basePrimaryBudget + 2000));
       const raced = await raceLocalTimeout(searchPromise, primaryBudget);
       const res = raced.timedOut
         ? { ok: false, status: 0, result: null, error: { message: `请求超时(${primaryBudget}ms)` } }
@@ -662,6 +803,13 @@ class RecallManager {
         if (renderedText || items.length > 0) {
           this.putCache(cacheKey, items, renderedText, { ...cacheMeta, keywords: extractRecallKeywords(query, serverStats) });
         }
+      } else if (raced.timedOut && hasFreshExact) {
+        source = 'cache-6h';
+        fallbackUsed = 'cache-6h';
+        cacheMatchKind = 'exact-fresh';
+        items = exactHit.items || [];
+        renderedText = exactHit.renderedText || '';
+        this.captureInFlightSearchForCache(cfg, searchPromise, cacheKey, cacheMeta, query);
       } else {
         errorMsg = res.error?.message || `HTTP ${res.status || 0}`;
         const timedOut = raced.timedOut || /timeout|超时|abort/i.test(errorMsg);
@@ -731,7 +879,7 @@ class RecallManager {
         }
       }
     } else {
-      fallbackUsed = reqTimeout <= 250 ? 'budget-guard' : 'short-query';
+      fallbackUsed = isAck ? 'ack-skip' : (reqTimeout <= 250 ? 'budget-guard' : 'short-query');
       if (fallbackUsed === 'budget-guard' && query.length >= 2) {
         const hit = this.findFallbackCache(cfg, ovSessionId, peerId, query, cacheKey);
         if (hit) {
@@ -854,7 +1002,10 @@ class RecallManager {
     if (!q) return { action: 'allow', entries: [] };
 
     const cappedLimit = Math.max(1, Math.min(50, Number(limit) || 10));
-    const timeoutMs = Math.max(350, Math.min(1200, Number(budgetMs) || 1150));
+    const parsedBudget = Number(budgetMs);
+    const effectiveBudget = Number.isFinite(parsedBudget) ? parsedBudget : 1150;
+    if (effectiveBudget <= 200) return { action: 'allow', entries: [] };
+    const timeoutMs = Math.max(200, Math.min(1200, effectiveBudget));
 
     let targetUri = 'viking://~/memories';
     if (type === 'user') targetUri = 'viking://~/memories/preferences';
