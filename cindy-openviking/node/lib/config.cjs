@@ -115,7 +115,7 @@ function buildOvHeaders(cfg, { actorPeerId = '', contentType = 'application/json
     if (cfg.user) headers['X-OpenViking-User'] = cfg.user;
   }
   if (actorPeerId) headers['X-OpenViking-Actor-Peer'] = actorPeerId;
-  headers['User-Agent'] = 'openviking-memory/1.0.2';
+  headers['User-Agent'] = 'openviking-memory/1.1.0';
   return headers;
 }
 
