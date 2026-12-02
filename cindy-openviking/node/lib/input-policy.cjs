@@ -24,7 +24,7 @@ const FILTER_OPS = new Set(['s', 'd', 'k']);
 const FILTER_SCOPES = ['user', 'assistant'];
 const ALLOWED_FILTER_FLAGS = 'imsug';
 
-const { estimateTokens } = require('../../recall-policy.js');
+const { estimateTokens, stripInlineRecall } = require('../../recall-policy.js');
 
 function tokensToCharsBudget(content, maxTokens) {
   const s = String(content || '');
@@ -53,7 +53,7 @@ function isAckOrFillerQuery(text) {
  * before sending messages back to OpenViking so memory recall never feeds on itself.
  */
 function sanitizeCapturedText(text) {
-  let value = String(text || '');
+  let value = stripInlineRecall(String(text || ''));
   value = value
     .replace(/\u0000/g, '')
     .replace(/<openviking-context\b[^>]*>[\s\S]*?<\/openviking-context>/gi, ' ')

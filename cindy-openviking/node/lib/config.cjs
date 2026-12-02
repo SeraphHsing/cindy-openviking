@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalizeRecallFallbackMode } = require('../../recall-policy.js');
+const { normalizeRecallFallbackMode, normalizeUserMessageRecallMode } = require('../../recall-policy.js');
 
 const { createHash } = require('node:crypto');
 
@@ -17,6 +17,7 @@ const DEFAULT_CONFIG = Object.freeze({
   recallMaxTokens: 1600,
   recallPeerScope: 'all',
   recallFallbackMode: 'mcp',
+  userMessageRecallMode: 'off',
   recallRewrite: false,
   recallQueryFilters: [],
   captureFilters: [],
@@ -63,6 +64,7 @@ function normalizeConfig(raw = {}) {
   const rawPeerScope = trimString(src.recall_peer_scope ?? src.recallPeerScope, DEFAULT_CONFIG.recallPeerScope).toLowerCase();
   const recallPeerScope = rawPeerScope === 'actor' ? 'actor' : 'all';
   const recallFallbackMode = normalizeRecallFallbackMode(src.recall_fallback_mode ?? src.recallFallbackMode);
+  const userMessageRecallMode = normalizeUserMessageRecallMode(src.user_message_recall_mode ?? src.userMessageRecallMode);
   return {
     enabled: src.enabled !== false,
     endpoint: normalizeEndpoint(src.endpoint),
@@ -74,6 +76,7 @@ function normalizeConfig(raw = {}) {
     recallMaxTokens: clampInt(src.recall_max_tokens ?? src.recallMaxTokens, DEFAULT_CONFIG.recallMaxTokens, 200, 8000),
     recallPeerScope,
     recallFallbackMode,
+    userMessageRecallMode,
     recallRewrite: recallRewriteVal === true,
     recallQueryFilters: normalizeFilterRules(src.recall_query_filters ?? src.recallQueryFilters),
     captureFilters: normalizeFilterRules(src.capture_filters ?? src.captureFilters),

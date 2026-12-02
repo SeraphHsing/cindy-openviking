@@ -164,6 +164,20 @@ button:disabled {
 .status-bar:empty { display: none; }
 .ok { color: var(--success, #22c55e); opacity: 1; }
 .err { color: var(--danger, #f87171); opacity: 1; }
+.example-box {
+  margin-top: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-default, rgba(128, 128, 128, 0.34));
+  background: var(--ov-settings-input);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary, CanvasText);
+}
+.example-box[hidden] { display: none; }
 </style>
 <body>
   <main id="settings-content" class="settings-content">
@@ -237,6 +251,16 @@ button:disabled {
         <label class="check-label"><input type="radio" name="recall-fallback-mode" value="cache"> 6 小时本地缓存兜底（超时或离线时使用近邻/历史缓存）</label>
         <label class="check-label"><input type="radio" name="recall-fallback-mode" value="mcp-only"> 纯 MCP 按需模式（跳过 2 秒钩子远端检索，仅注入预热清单与按需提示）</label>
       </div>
+    </div>
+    <div class="field" style="margin-top:10px">
+      <label>新对话自动召回（无需逐对话勾选任务插件 · 会附在用户消息中）</label>
+      <div id="user-message-recall-mode-group" role="radiogroup" aria-label="新对话自动召回方式" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;">
+        <label class="check-label"><input type="radio" name="user-message-recall-mode" value="off" checked> 关闭（默认 · 仅对勾选了任务插件的对话无痕注入上下文）</label>
+        <label class="check-label"><input type="radio" name="user-message-recall-mode" value="inline"> 附加精简参考资料（推荐 · 首轮直达模型，气泡内可见参考条目）</label>
+        <label class="check-label"><input type="radio" name="user-message-recall-mode" value="pointer"> 仅附一行预召回指针（气泡不显示条目，模型按需调用 ov_read 零延迟读取）</label>
+      </div>
+      <div id="user-message-recall-desc" class="muted" style="margin-top:5px"></div>
+      <div id="user-message-recall-example" class="example-box" hidden></div>
     </div>
   </div>
 

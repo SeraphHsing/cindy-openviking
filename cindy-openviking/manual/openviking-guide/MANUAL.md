@@ -12,7 +12,9 @@
 
 ## 2. 日常检索与记忆分工
 
-1. **优先复用当轮自动注入的 `<openviking-context>`**：如果上下文里已经包含 `<user-profile>`、`<relevant-memories>` 或 `<available-skills>` 且足够回答当前问题，无需重复调用搜索工具。
+1. **优先复用当轮自动注入的记忆上下文**：
+   - 若上下文包含 `<openviking-context>`，或用户消息末尾附带 `[OpenViking 参考资料]` 区块，且其中记忆足够回答当前问题，优先直接使用，无需重复搜索。
+   - 若用户消息末尾附带 `[OpenViking · 已预召回 N 条记忆，如需参考请用 ov_read 读取 viking://ov/recalled/<id>]` 指针，需要历史上下文时直接调用 `ov_read({ uri: "viking://ov/recalled/<id>" })` 即可从本地缓存零延迟读取预召回摘要（无需二次远端搜索；若缓存已过期再改用 `ov_search`）。
 2. **启动直出工具（3 个高频入口）**：
    - `ov_search({ query, mode?, target_uri?, limit? })`：
      - `mode: "context"`（默认）：带会话与编码意图的多路综合搜索；
