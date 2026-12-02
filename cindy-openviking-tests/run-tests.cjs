@@ -294,6 +294,10 @@ async function runMockOpenVikingServer() {
               text = 'NOT_FOUND: Directory not found';
             } else if (toolArgs.uri.endsWith('/empty')) {
               text = 'Directory is empty.';
+            } else if (toolArgs.uri === 'viking://~/peers' || toolArgs.uri === 'viking://~/privacy') {
+              text = `(no entries under ${toolArgs.uri})`;
+            } else if (toolArgs.uri.endsWith('/garbled')) {
+              text = '<html>502 Bad Gateway</html>';
             } else if (toolArgs.uri === 'viking://') {
               result.structuredContent = { entries: [{ path: 'user', isDir: true }] };
             } else {
@@ -301,6 +305,7 @@ async function runMockOpenVikingServer() {
             }
           } else {
             text = toolArgs.query === 'no hits' ? 'No matching items found.'
+              : toolArgs.query === 'no context' ? 'No matching context found.'
               : 'Found 1 item(s):\n\n- [memory 52%] viking://user/test-user/memories/entities/openviking 记忆插件.md\n    # OpenViking 记忆插件\n';
           }
           if (text) result.content.push({ type: 'text', text });
@@ -1782,8 +1787,20 @@ async function main() {
       assert.match(missing.content[0].text, /NOT_FOUND/);
       const empty = await rpc('ov/ui-action', { action: 'browse', uri: 'viking://~/empty' });
       assert.deepEqual(empty.structuredContent.items, []);
+      const emptyPeers = await rpc('ov/ui-action', { action: 'browse', uri: 'viking://~/peers' });
+      assert.equal(Boolean(emptyPeers.isError), false);
+      assert.deepEqual(emptyPeers.structuredContent.items, []);
+      const emptyPrivacyList = await rpc('ov/ui-action', { action: 'list', uri: 'viking://~/privacy' });
+      assert.equal(Boolean(emptyPrivacyList.isError), false);
+      assert.deepEqual(emptyPrivacyList.structuredContent.items, []);
+      const garbled = await rpc('ov/ui-action', { action: 'browse', uri: 'viking://~/garbled' });
+      assert.equal(garbled.isError, true);
+      assert.match(garbled.content[0].text, /无法识别的结果格式/);
       const noHits = await rpc('ov/ui-action', { action: 'search', query: 'no hits' });
       assert.deepEqual(noHits.structuredContent.items, []);
+      const noContext = await rpc('ov/ui-action', { action: 'search', query: 'no context' });
+      assert.equal(Boolean(noContext.isError), false);
+      assert.deepEqual(noContext.structuredContent.items, []);
 
       const invalidRead = await rpc('ov/tool', { tool: 'call_tool', args: { name: 'read', args: { uris: 'not-an-array' } } });
       assert.equal(invalidRead.isError, true);

@@ -1271,6 +1271,8 @@ function normalizeStructuredExplorerItems(rawList, baseUri = '') {
   return out;
 }
 
+const EMPTY_EXPLORER_TEXT_RE = /^(?:Found 0 item\(s\):?|\(no (?:entries|items|files)(?: under [^\r\n]+)?\)|No (?:matching )?(?:context|items|results|entries|memories|files)(?: found)?[.!]?|(?:Directory|The directory) is empty[.!]?)$/i;
+
 function parseMcpListLines(rawText, baseUri = '') {
   const out = [];
   for (const line of String(rawText || '').split(/\r?\n/)) {
@@ -1470,7 +1472,7 @@ async function handleUiMemoryAction(params, cfg) {
       let items = normalizeStructuredExplorerItems(rows, targetUri);
       if (!structured) {
         items = searching ? parseMcpFindText(rawText) : parseMcpListLines(rawText, targetUri);
-        if (!items.length && rawText && !/^(?:Found 0 item\(s\):?|No (?:matching )?(?:items|results|entries|memories|files)(?: found)?[.!]?|(?:Directory|The directory) is empty[.!]?)$/i.test(rawText)) {
+        if (!items.length && rawText && !EMPTY_EXPLORER_TEXT_RE.test(rawText)) {
           throw new Error('OpenViking 返回了无法识别的结果格式。');
         }
       }
