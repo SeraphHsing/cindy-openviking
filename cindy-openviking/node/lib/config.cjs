@@ -1,6 +1,11 @@
 'use strict';
 
-const { normalizeRecallFallbackMode } = require('../../recall-policy.js');
+const {
+  RECALL_TIMEOUT_MIN_MS,
+  RECALL_TIMEOUT_MAX_MS,
+  DEFAULT_RECALL_TIMEOUT_MS,
+  normalizeRecallFallbackMode,
+} = require('../../recall-policy.js');
 
 const { createHash } = require('node:crypto');
 
@@ -12,7 +17,7 @@ const DEFAULT_CONFIG = Object.freeze({
   recallEnabled: true,
   captureEnabled: true,
   recallLimit: 8,
-  recallTimeoutMs: 1550,
+  recallTimeoutMs: DEFAULT_RECALL_TIMEOUT_MS,
   recallMaxContentChars: 12000,
   recallMaxTokens: 1600,
   recallPeerScope: 'all',
@@ -69,7 +74,7 @@ function normalizeConfig(raw = {}) {
     recallEnabled: recallEnabledVal !== false,
     captureEnabled: captureEnabledVal !== false,
     recallLimit: clampInt(src.recall_limit ?? src.recallLimit, DEFAULT_CONFIG.recallLimit, 1, 25),
-    recallTimeoutMs: clampInt(src.recall_timeout_ms ?? src.recallTimeoutMs, DEFAULT_CONFIG.recallTimeoutMs, 500, 1900),
+    recallTimeoutMs: clampInt(src.recall_timeout_ms ?? src.recallTimeoutMs, DEFAULT_CONFIG.recallTimeoutMs, RECALL_TIMEOUT_MIN_MS, RECALL_TIMEOUT_MAX_MS),
     recallMaxContentChars: clampInt(src.recall_max_content_chars ?? src.recallMaxContentChars, DEFAULT_CONFIG.recallMaxContentChars, 1000, 28000),
     recallMaxTokens: clampInt(src.recall_max_tokens ?? src.recallMaxTokens, DEFAULT_CONFIG.recallMaxTokens, 200, 8000),
     recallPeerScope,

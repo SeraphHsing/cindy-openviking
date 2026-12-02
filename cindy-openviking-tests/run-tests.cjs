@@ -11,10 +11,18 @@ const vm = require('node:vm');
 const PLUGIN_DIR = path.resolve(__dirname, '..', 'cindy-openviking');
 
 const recallPolicyCode = fs.readFileSync(path.join(PLUGIN_DIR, 'recall-policy.js'), 'utf8');
+const {
+  RECALL_TIMEOUT_MIN_MS,
+  RECALL_TIMEOUT_MAX_MS,
+  DEFAULT_RECALL_TIMEOUT_MS,
+  planWorkerRecallBudget,
+  planPrimarySearchBudget,
+  compactRecallQuery,
+} = require(path.join(PLUGIN_DIR, 'recall-policy.js'));
 
 const { connectionScope, normalizeConfig, resolveOvUrl, buildOvHeaders } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'config.cjs'));
 const { sanitizePeerId, normalizeGitRemote, resolveWorkspacePeer } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'workspace.cjs'));
-const { PrewarmManager, RecallManager, estimateTokens, isBypassed } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'recall.cjs'));
+const { PrewarmManager, RecallManager, PREWARM_TTL_MS, estimateTokens, isBypassed } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'recall.cjs'));
 const { sanitizeCapturedText, shouldCaptureSanitizedText, CaptureManager } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'capture.cjs'));
 const { McpProxyClient, formatListToolsResult, validateToolArgs } = require(path.join(PLUGIN_DIR, 'node', 'lib', 'mcp-proxy.cjs'));
 
@@ -3404,6 +3412,445 @@ async function main() {
       assert.equal(switchedCross.peerId, 'dev-remote');
       assert.equal(switchedCross.sessionId, 'sess-r3');
       assert.equal(switchedCross.title, 'Remote Switched');
+    });
+
+    await test('recall hot-path optimization: budget planner, deferred prewarm, resolveUserSpace 400 fix, query compaction, first-turn dedup, and fast 503 retry', async () => {
+      // 1. Shared budget policy invariants & defaults
+      assert.equal(RECALL_TIMEOUT_MIN_MS, 500);
+      assert.equal(RECALL_TIMEOUT_MAX_MS, 1900);
+      assert.equal(DEFAULT_RECALL_TIMEOUT_MS, 1900);
+      assert.equal(normalizeConfig({ endpoint: 'https://example.com' }).recallTimeoutMs, 1900);
+      assert.equal(PREWARM_TTL_MS, 20 * 60 * 1000);
+
+      const fastPlan = planWorkerRecallBudget({ hardBudgetMs: 1920, syncBeforeMs: 15, remainingMs: 1905 });
+      assert.equal(fastPlan.postWorkerReserveMs, 140);
+      assert.equal(fastPlan.workerBudgetMs, 1765);
+
+      const slowPlan = planWorkerRecallBudget({ hardBudgetMs: 1920, syncBeforeMs: 120, remainingMs: 1800 });
+      assert.equal(slowPlan.postWorkerReserveMs, 244);
+      assert.equal(slowPlan.workerBudgetMs, 1556);
+
+      const mcpBudget = planPrimarySearchBudget({ workerBudgetMs: 1765, configTimeoutMs: 1900, fallbackMode: 'mcp' });
+      assert.equal(mcpBudget.reqTimeout, 1765);
+      assert.equal(mcpBudget.primaryBudget, 1750);
+
+      const cacheBudget = planPrimarySearchBudget({ workerBudgetMs: 1765, configTimeoutMs: 1900, fallbackMode: 'cache' });
+      assert.equal(cacheBudget.primaryBudget, 1730);
+
+      const cappedUserBudget = planPrimarySearchBudget({ workerBudgetMs: 1765, configTimeoutMs: 1000, fallbackMode: 'mcp' });
+      assert.equal(cappedUserBudget.reqTimeout, 1000);
+      assert.equal(cappedUserBudget.primaryBudget, 985);
+
+      const freshBudget = planPrimarySearchBudget({ workerBudgetMs: 1765, configTimeoutMs: 1900, fallbackMode: 'cache', hasFreshExact: true });
+      assert.equal(freshBudget.primaryBudget, 300);
+
+      // 2. Head+tail query compaction keeps <=2000-char queries intact and compacts >2000-char text preserving head+tail
+      const midQuery = 'A'.repeat(500) + ' MIDDLE_CORE_REQUIREMENT ' + 'B'.repeat(500);
+      assert.equal(compactRecallQuery(midQuery), midQuery, 'queries <= 2000 chars must stay intact without dropping middle');
+      const longBody = 'HEAD_CONTEXT_START ' + 'x'.repeat(2400) + ' TRAILING_QUESTION_END?';
+      const compacted = compactRecallQuery(longBody);
+      assert.ok(compacted.length <= 2000, `expected compacted query <= 2000 chars, got ${compacted.length}`);
+      assert.ok(compacted.startsWith('HEAD_CONTEXT_START'));
+      assert.ok(compacted.endsWith('TRAILING_QUESTION_END?'));
+      assert.ok(compacted.includes('\n...\n'));
+
+      // 3. Deferred prewarm zero-contention + resolveUserSpace 400 fix + first-turn session_id omission + fast 503 retry
+      const savedFetch = globalThis.cindy.fetch;
+      const recorded = [];
+      let searchInFlight = false;
+      let prewarmSeenDuringSearch = 0;
+      let statusReturnsUser = false;
+      let searchAttempts = 0;
+      let retryMode = 'normal'; // 'normal' | 'fast-503-then-ok' | 'fast-400' | 'slow-timeout'
+
+      try {
+        globalThis.cindy.fetch = async (req) => {
+          const parsedUrl = new URL(req.url);
+          const pathname = parsedUrl.pathname;
+          const bodyObj = req.body ? JSON.parse(req.body) : null;
+          recorded.push({ method: req.method, pathname, search: parsedUrl.search, body: bodyObj });
+
+          if (pathname === '/api/v1/system/status') {
+            return {
+              ok: true,
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(statusReturnsUser ? { status: 'ok', result: { user: 'alice' } } : { status: 'ok', result: {} }),
+            };
+          }
+          if (pathname === '/api/v1/fs/ls' || pathname === '/api/v1/content/read' || pathname === '/api/v1/skills') {
+            if (searchInFlight) prewarmSeenDuringSearch++;
+            if (pathname === '/api/v1/fs/ls') {
+              assert.ok(!parsedUrl.search.includes('%2526'), `uri must not double-encode &output=original: ${parsedUrl.search}`);
+              if (parsedUrl.searchParams.get('uri') === 'viking://user') {
+                assert.equal(parsedUrl.searchParams.get('output'), 'original');
+                return {
+                  ok: true,
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ status: 'ok', result: [{ name: 'space-from-ls', isDir: true }] }),
+                };
+              }
+              return {
+                ok: true,
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ status: 'ok', result: [] }),
+              };
+            }
+            if (pathname === '/api/v1/content/read') {
+              return {
+                ok: true,
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ status: 'ok', result: '# Profile\nTest user' }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ status: 'ok', result: { skills: [] } }),
+            };
+          }
+          if (pathname === '/api/v1/search/search') {
+            searchAttempts++;
+            searchInFlight = true;
+            try {
+              if (retryMode === 'fast-503-then-ok' && searchAttempts === 1) {
+                await new Promise((r) => setTimeout(r, 20));
+                return { ok: true, status: 503, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'error', detail: 'transient 503' }) };
+              }
+              if (retryMode === 'fast-400') {
+                await new Promise((r) => setTimeout(r, 20));
+                return { ok: true, status: 400, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'error', detail: 'bad request' }) };
+              }
+              if (retryMode === 'slow-timeout') {
+                await new Promise((r) => setTimeout(r, 420));
+                return { ok: true, status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'ok', result: { digest: 'late', entries: [] } }) };
+              }
+              await new Promise((r) => setTimeout(r, 60));
+              return {
+                ok: true,
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  status: 'ok',
+                  result: {
+                    digest: '- [viking://user/default/memories/ok.md] hit',
+                    entries: [{ uri: 'viking://user/default/memories/ok.md', score: 0.88, text: 'hit' }],
+                  },
+                }),
+              };
+            } finally {
+              searchInFlight = false;
+            }
+          }
+          return { ok: true, status: 404, headers: { 'content-type': 'application/json' }, body: '{}' };
+        };
+
+        const cfg = normalizeConfig({ endpoint: 'http://127.0.0.1:1933', recall_fallback_mode: 'mcp' });
+        const pm = new PrewarmManager();
+        const rm = new RecallManager(pm);
+
+        // 3a. Cold prewarm must NOT fire during /search/search, and must fire after prewarmDeferMs
+        const r1 = await rm.recallForContext({
+          cfg,
+          sessionId: 'sess-first',
+          ovSessionId: 'cd-sess-first',
+          text: longBody,
+          peerId: 'peer-cold',
+          budgetMs: 1765,
+          hasUploadedSessionMessages: false,
+          prewarmDeferMs: 70,
+        });
+        assert.equal(r1.audit.source, 'search');
+        assert.equal(prewarmSeenDuringSearch, 0, 'prewarm requests must NEVER overlap with active /search/search');
+        const firstSearchReq = recorded.find((r) => r.pathname === '/api/v1/search/search');
+        assert.equal(firstSearchReq.body.session_id, undefined, 'first turn without uploaded messages must omit session_id');
+        assert.equal(firstSearchReq.body.dedup_turns, undefined, 'first turn without uploaded messages must omit dedup_turns');
+        assert.ok(firstSearchReq.body.query.length <= 2000 && firstSearchReq.body.query.endsWith('TRAILING_QUESTION_END?'));
+
+        // Back-to-back recall pauses pending timer from r1 so r2 also sees zero prewarm overlap
+        const r2 = await rm.recallForContext({
+          cfg,
+          sessionId: 'sess-first',
+          ovSessionId: 'cd-sess-first',
+          text: 'Second turn after messages uploaded',
+          peerId: 'peer-cold',
+          budgetMs: 1765,
+          hasUploadedSessionMessages: true,
+          prewarmDeferMs: 60,
+        });
+        assert.equal(r2.audit.source, 'search');
+        assert.equal(prewarmSeenDuringSearch, 0, 'back-to-back recall must pause deferred prewarm from previous turn');
+        const secondSearchReq = recorded.filter((r) => r.pathname === '/api/v1/search/search')[1];
+        assert.equal(secondSearchReq.body.session_id, 'cd-sess-first');
+        assert.equal(secondSearchReq.body.dedup_turns, 5);
+
+        // Wait for deferred prewarm after r2 to complete and verify resolveUserSpace fixed ls query
+        await new Promise((r) => setTimeout(r, 140));
+        const snapAfterDefer = pm.getSnapshot(cfg, 'peer-cold');
+        assert.ok(snapAfterDefer && snapAfterDefer.hasProfile, 'deferred prewarm should populate profile after recall finishes');
+        assert.equal(snapAfterDefer.space, 'space-from-ls', 'resolveUserSpace should parse viking://user with clean output=original');
+
+        // 3b. When /system/status returns user directly, resolveUserSpace skips redundant /fs/ls
+        statusReturnsUser = true;
+        const pmFastSpace = new PrewarmManager();
+        const beforeLsCount = recorded.filter((r) => r.pathname === '/api/v1/fs/ls').length;
+        const fastSpace = await pmFastSpace.resolveUserSpace(cfg);
+        assert.equal(fastSpace, 'alice');
+        assert.equal(recorded.filter((r) => r.pathname === '/api/v1/fs/ls').length, beforeLsCount, 'should skip /fs/ls when /system/status provides user');
+
+        // 3c. invalidateScope cancels pending deferred prewarm timers
+        const pmCancel = new PrewarmManager();
+        const rmCancel = new RecallManager(pmCancel);
+        const beforeCancelCount = recorded.length;
+        await rmCancel.recallForContext({ cfg, sessionId: 's-cancel', text: 'cancel timer test', peerId: 'peer-c', budgetMs: 1700, prewarmDeferMs: 60 });
+        pmCancel.invalidateScope(connectionScope(cfg));
+        await new Promise((r) => setTimeout(r, 110));
+        const afterCancelPrewarms = recorded.slice(beforeCancelCount).filter((r) => r.pathname !== '/api/v1/search/search');
+        assert.equal(afterCancelPrewarms.length, 0, 'invalidateScope must cancel pending deferred prewarm timers');
+
+        // 3d. Fast 503 retries once within remaining budget and succeeds
+        retryMode = 'fast-503-then-ok';
+        searchAttempts = 0;
+        const rRetry = await rm.recallForContext({ cfg, sessionId: 's-retry', text: 'transient gateway 503 test', peerId: 'peer-cold', budgetMs: 1700, prewarmDeferMs: 5000 });
+        assert.equal(searchAttempts, 2, 'fast 503 with ample budget should retry /search/search exactly once');
+        assert.equal(rRetry.audit.source, 'search');
+        assert.equal(rRetry.audit.fallbackUsed, '');
+        pm.pauseScheduledRefreshes();
+
+        // 3e. 400 and slow timeout must NOT retry /search/search
+        retryMode = 'fast-400';
+        searchAttempts = 0;
+        const r400 = await rm.recallForContext({ cfg, sessionId: 's-400', text: 'client 400 should not retry', peerId: 'peer-cold', budgetMs: 1700, prewarmDeferMs: 5000 });
+        assert.equal(searchAttempts, 1, '400 must not trigger fast retry');
+        assert.equal(r400.audit.fallbackUsed, 'mcp-fallback');
+        pm.pauseScheduledRefreshes();
+
+        retryMode = 'slow-timeout';
+        searchAttempts = 0;
+        const rTimeout = await rm.recallForContext({ cfg, sessionId: 's-to', text: 'slow search must not retry', peerId: 'peer-cold', budgetMs: 300, prewarmDeferMs: 5000 });
+        assert.equal(searchAttempts, 1, 'timeout must never trigger a second /search/search');
+        assert.equal(rTimeout.audit.fallbackUsed, 'mcp-fallback');
+        pm.pauseScheduledRefreshes();
+
+        // 3f. Timed-out in-flight HTTP search must finish BEFORE deferred prewarm starts (zero post-timeout overlap),
+        //     including when schedulePrewarmAfterIdle is called mid-flight (e.g. session switch in cache mode)
+        const pmSlowWait = new PrewarmManager();
+        const rmSlowWait = new RecallManager(pmSlowWait);
+        let slowOverlapPrewarm = 0;
+        let slowPostPrewarm = 0;
+        let slowHttpActive = false;
+        const prevInnerFetch = globalThis.cindy.fetch;
+        globalThis.cindy.fetch = async (req) => {
+          const u = new URL(req.url);
+          if (u.pathname === '/api/v1/search/search') {
+            slowHttpActive = true;
+            await new Promise((r) => setTimeout(r, 320));
+            slowHttpActive = false;
+            return { ok: true, status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'ok', result: { digest: 'late', entries: [] } }) };
+          }
+          if (slowHttpActive) slowOverlapPrewarm++;
+          else slowPostPrewarm++;
+          return await prevInnerFetch(req);
+        };
+        const cacheCfg = normalizeConfig({ endpoint: 'http://127.0.0.1:1933', recall_fallback_mode: 'cache' });
+        const rTimedOutWait = await rmSlowWait.recallForContext({ cfg: cacheCfg, sessionId: 's-wait', text: 'timed out in flight test', peerId: 'peer-wait', budgetMs: 280, prewarmDeferMs: 40 });
+        assert.equal(rTimedOutWait.audit.source, 'none');
+        assert.equal(rmSlowWait.hasInFlightRecallNetwork(), true, 'timed-out cache-mode search should still report in-flight network');
+        rmSlowWait.schedulePrewarmAfterIdle(cacheCfg, 'peer-switch-midflight', { delayMs: 0 });
+        await new Promise((r) => setTimeout(r, 260));
+        assert.equal(slowOverlapPrewarm, 0, 'deferred and idle-scheduled prewarm must wait until timed-out HTTP search settles');
+        assert.ok(slowPostPrewarm > 0, 'deferred prewarm should run after timed-out HTTP search completes');
+        assert.ok(pmSlowWait.getSnapshot(cacheCfg, 'peer-switch-midflight'), 'queued mid-flight peer prewarm should complete after search settles');
+        globalThis.cindy.fetch = prevInnerFetch;
+
+        // 3g. Multi-conversation paused peer timer resumes after another peer's recall finishes
+        const pmMulti = new PrewarmManager();
+        const rmMulti = new RecallManager(pmMulti);
+        const beforeMultiIdx = recorded.length;
+        retryMode = 'normal';
+        pmMulti.scheduleRefreshIfStale(cfg, 'peer-A', { delayMs: 70 });
+        await new Promise((r) => setTimeout(r, 15));
+        await rmMulti.recallForContext({ cfg, sessionId: 's-peer-b', text: 'peer B interrupts peer A timer', peerId: 'peer-B', budgetMs: 1200, prewarmDeferMs: 40 });
+        await new Promise((r) => setTimeout(r, 150));
+        const multiLsUris = recorded.slice(beforeMultiIdx).filter((r) => r.pathname === '/api/v1/fs/ls').map((r) => new URL('http://x' + r.pathname + r.search).searchParams.get('uri') || '');
+        assert.ok(multiLsUris.some((u) => u.includes('/peers/peer-A/')), 'paused peer-A prewarm must resume after peer-B recall');
+        assert.ok(multiLsUris.some((u) => u.includes('/peers/peer-B/')), 'peer-B prewarm should also run');
+
+        // 3h. 502 returning at 440ms with >=800ms left still retries once and succeeds
+        let slow502Attempts = 0;
+        globalThis.cindy.fetch = async (req) => {
+          const u = new URL(req.url);
+          if (u.pathname === '/api/v1/search/search') {
+            slow502Attempts++;
+            if (slow502Attempts === 1) {
+              await new Promise((r) => setTimeout(r, 440));
+              return { ok: true, status: 502, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'error', detail: 'bad gateway' }) };
+            }
+            await new Promise((r) => setTimeout(r, 30));
+            return { ok: true, status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'ok', result: { digest: 'ok', entries: [{ uri: 'viking://user/default/memories/ok.md', score: 0.9, text: 'ok' }] } }) };
+          }
+          return await prevInnerFetch(req);
+        };
+        const r502 = await rm.recallForContext({ cfg, sessionId: 's-502', text: '502 at 440ms with ample budget', peerId: 'peer-cold', budgetMs: 1600, prewarmDeferMs: 5000 });
+        assert.equal(slow502Attempts, 2, '502 with >=800ms remaining budget should retry once');
+        assert.equal(r502.audit.source, 'search');
+        pm.pauseScheduledRefreshes();
+
+        // 3h2. Fast 504 "Gateway Timeout" & fast status=0 "aborted" must still retry and fall back to /recall when budget allows
+        let fast504Attempts = 0;
+        let recallFallbackHits = 0;
+        globalThis.cindy.fetch = async (req) => {
+          const u = new URL(req.url);
+          if (u.pathname === '/api/v1/search/search') {
+            fast504Attempts++;
+            await new Promise((r) => setTimeout(r, 30));
+            return { ok: true, status: 504, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'error', detail: 'Gateway Timeout' }) };
+          }
+          if (u.pathname === '/api/v1/search/recall') {
+            recallFallbackHits++;
+            return { ok: true, status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'ok', result: { rendered: 'from recall fallback', entries: [{ uri: 'viking://user/default/memories/rec.md', score: 0.8 }] } }) };
+          }
+          return await prevInnerFetch(req);
+        };
+        const r504 = await rm.recallForContext({ cfg, sessionId: 's-504', text: 'fast 504 gateway timeout test', peerId: 'peer-cold', budgetMs: 1600, prewarmDeferMs: 5000 });
+        assert.equal(fast504Attempts, 2, 'fast 504 with Gateway Timeout text must retry once');
+        assert.equal(recallFallbackHits, 1, 'after two fast 504s with remaining budget, /recall fallback must still run');
+        assert.equal(r504.audit.source, 'recall');
+        pm.pauseScheduledRefreshes();
+
+        let fastAbortAttempts = 0;
+        globalThis.cindy.fetch = async (req) => {
+          const u = new URL(req.url);
+          if (u.pathname === '/api/v1/search/search') {
+            fastAbortAttempts++;
+            await new Promise((r) => setTimeout(r, 25));
+            if (fastAbortAttempts === 1) return { ok: false, status: 0, message: 'connection aborted by peer' };
+            return { ok: true, status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'ok', result: { digest: 'ok', entries: [{ uri: 'viking://user/default/memories/ok.md', score: 0.9, text: 'ok' }] } }) };
+          }
+          return await prevInnerFetch(req);
+        };
+        const rAbort = await rm.recallForContext({ cfg, sessionId: 's-abort', text: 'fast transport abort test', peerId: 'peer-cold', budgetMs: 1600, prewarmDeferMs: 5000 });
+        assert.equal(fastAbortAttempts, 2, 'fast status=0 abort with ample budget must retry once');
+        assert.equal(rAbort.audit.source, 'search');
+        pm.pauseScheduledRefreshes();
+        globalThis.cindy.fetch = prevInnerFetch;
+
+        // 3h3. Hydrated prewarm caps remaining freshness to 5 minutes after restart
+        const pmHydrateCap = new PrewarmManager();
+        const nowTs = Date.now();
+        pmHydrateCap.hydrateFromList([{
+          cacheKey: connectionScope(cfg),
+          kind: 'user',
+          fetchedAt: nowTs - 2 * 60 * 1000, // 2m old (18m left under 20m TTL) -> must cap to 5m left
+          space: 'default',
+          blockText: '<user-profile>\n# Restored\n</user-profile>',
+          hasProfile: true,
+        }]);
+        const cappedSnap = pmHydrateCap.getSnapshot(cfg);
+        const remainingFreshMs = PREWARM_TTL_MS - (Date.now() - cappedSnap.fetchedAt);
+        assert.ok(remainingFreshMs <= 5 * 60 * 1000 + 200 && remainingFreshMs >= 4 * 60 * 1000, `expected hydrated freshness capped near 5m, got ${remainingFreshMs}ms`);
+
+        // 3i. CaptureManager.hasUploadedSessionMessages ignores queued-only lastMessageId until remote upload succeeds
+        const cmUploadCheck = new CaptureManager();
+        await cmUploadCheck.handleHostEvent(cfg, { name: 'did-message-created', data: { sessionId: 's-queued-only', messageId: 'm-q1', role: 'user', content: 'queued but not uploaded' } });
+        assert.equal(cmUploadCheck.hasUploadedSessionMessages(cfg, 's-queued-only'), false, 'queued-only message must not count as uploaded');
+        cmUploadCheck.getSessionState(cfg, 's-queued-only').estPendingTokens = 120;
+        assert.equal(cmUploadCheck.hasUploadedSessionMessages(cfg, 's-queued-only'), true);
+
+        // 3j. workspace.cjs keeps 60s short TTL for git-remote so newly created .openviking peer file takes effect promptly
+        const wsDir = makeTempDir('ov-ws-ttl-');
+        fs.mkdirSync(path.join(wsDir, '.git'));
+        fs.writeFileSync(path.join(wsDir, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/org/demo.git\n');
+        const realDateNow = Date.now;
+        let wsClockOffset = 0;
+        Date.now = () => realDateNow() + wsClockOffset;
+        try {
+          assert.equal(resolveWorkspacePeer(wsDir, true).source, 'git-remote');
+          fs.mkdirSync(path.join(wsDir, '.openviking'));
+          fs.writeFileSync(path.join(wsDir, '.openviking', 'workspace.json'), JSON.stringify({ peerId: 'fresh-file-peer' }));
+          wsClockOffset += 65 * 1000;
+          const updatedPeer = resolveWorkspacePeer(wsDir, true);
+          assert.equal(updatedPeer.peerId, 'fresh-file-peer');
+          assert.ok(updatedPeer.source.startsWith('file:'));
+        } finally {
+          Date.now = realDateNow;
+          fs.rmSync(wsDir, { recursive: true, force: true });
+        }
+
+        // 3k. Root READMEs stay synced with default 1900
+        assert.ok(!fs.readFileSync(path.join(PLUGIN_DIR, '..', 'README.md'), 'utf8').includes('| `1550` |'));
+        assert.ok(!fs.readFileSync(path.join(PLUGIN_DIR, '..', 'README.en.md'), 'utf8').includes('| `1550` |'));
+      } finally {
+        globalThis.cindy.fetch = savedFetch;
+      }
+    });
+
+    await test('main.js recall hot-path clearing defers probes, sweeps, and list_sessions until verdict finishes', async () => {
+      let listSessionsCalls = 0;
+      let recallBudgetSeen = 0;
+      let resolveRecall;
+
+      const harness = createMainHarness();
+      harness.context.cindy.host = {
+        call: async (server, tool) => {
+          if (server === 'cindy_helper' && tool === 'list_sessions') {
+            listSessionsCalls++;
+            return { structuredContent: { sessions: [] } };
+          }
+          return {};
+        },
+      };
+      harness.recallHandler = async (method, params) => {
+        recallBudgetSeen = params.budgetMs;
+        await new Promise((r) => { resolveRecall = r; });
+        return {
+          ok: true,
+          result: {
+            action: 'context',
+            blocks: [{ id: 'openviking-memory', text: 'hit' }],
+            audit: { sessionId: 's-hot', count: 1, items: [] },
+          },
+        };
+      };
+      await new Promise((r) => setTimeout(r, 40));
+
+      const countMethod = (m) => harness.rpcCalls.filter((c) => c.method === m).length;
+      const probesBefore = countMethod('ov/probe-health');
+      const sweepsBefore = countMethod('ov/sweep-capture');
+      const listBefore = listSessionsCalls;
+
+      // Start an active will-compose-context turn
+      const hookPromise = harness.hostHandler({
+        type: 'event',
+        name: 'will-compose-context',
+        hookId: 'hot-clear-1',
+        deadline: Date.now() + 2000,
+        data: { sessionId: 's-hot', text: 'check hot path clearing' },
+      });
+      for (let i = 0; i < 30 && !resolveRecall; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(resolveRecall, 'expected ov/recall-context to be in flight');
+      assert.ok(recallBudgetSeen >= 1700, `expected workerBudgetMs >= 1700ms with tightened reserve, got ${recallBudgetSeen}ms`);
+
+      // Trigger background noise while will-compose-context is active
+      await harness.hostHandler({ type: 'node-notification', method: 'ov/sweep-due', params: {} });
+      await harness.hostHandler({ type: 'ui-consumers', consumers: [] });
+      await harness.context.listLocalHistorySessions(['s-hot'], false);
+
+      assert.equal(countMethod('ov/probe-health'), probesBefore, 'non-forced health probe must be deferred during active recall');
+      assert.equal(countMethod('ov/sweep-capture'), sweepsBefore, 'ov/sweep-due must be deferred during active recall');
+      assert.equal(listSessionsCalls, listBefore, 'listLocalHistorySessions must skip host RPC during active recall');
+
+      // Complete recall and verify deferred sweep runs cleanly afterwards
+      resolveRecall();
+      await hookPromise;
+      await new Promise((r) => setTimeout(r, 110));
+      assert.ok(countMethod('ov/sweep-capture') > sweepsBefore, 'deferred ov/sweep-due should flush after recall verdict completes');
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

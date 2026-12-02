@@ -1,6 +1,12 @@
 'use strict';
 
-const { normalizeRecallFallbackMode, formatMcpFallbackBlock } = require('../../recall-policy.js');
+const {
+  normalizeRecallFallbackMode,
+  getSearchTailSafetyMs,
+  planPrimarySearchBudget,
+  compactRecallQuery,
+  formatMcpFallbackBlock,
+} = require('../../recall-policy.js');
 
 const { connectionScope, parseListSetting } = require('./config.cjs');
 const {
@@ -20,7 +26,10 @@ const {
   findMemories,
 } = require('./ov-http.cjs');
 
-const PREWARM_TTL_MS = 8 * 60 * 1000;
+const PREWARM_TTL_MS = 20 * 60 * 1000;
+const PREWARM_HYDRATE_MAX_FRESH_MS = 5 * 60 * 1000;
+const PREWARM_DEFER_AFTER_RECALL_MS = 250;
+const FAST_RETRY_MIN_LEFT_MS = 800;
 const RECALL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const FRESH_EXACT_CACHE_TTL_MS = 60 * 1000;
 const FRESH_EXACT_REVALIDATE_BUDGET_MS = 300;
@@ -93,6 +102,17 @@ function formatBoundedXmlSection(openTag, closeTag, lines, maxTokens, maxChars) 
     usedTokens += addTokens;
   }
   return kept.length > 0 ? `${openTag}\n${kept.join('\n')}\n${closeTag}` : '';
+}
+
+const AUTH_INVALIDATED = Symbol('AUTH_INVALIDATED');
+
+function isTimeoutMessage(msg) {
+  return /timeout|超时|abort/i.test(String(msg || ''));
+}
+
+function isFastRetryableFailure(res, localTimedOut) {
+  if (localTimedOut || !res || res.ok) return false;
+  return !res.status || res.status === 502 || res.status === 503 || res.status === 504;
 }
 
 function looksLikeUnknownField(res) {
@@ -369,6 +389,8 @@ class PrewarmManager {
     this.inflight = new Map();
     this.peerCache = new Map();
     this.peerInflight = new Map();
+    this.pendingTimers = new Map();
+    this.pausedTimers = new Map();
     this.userSpaceByEndpoint = new Map();
   }
 
@@ -382,13 +404,91 @@ class PrewarmManager {
     return scope && pid ? `${scope}:${pid}` : '';
   }
 
+  clearPendingTimer(timerKey) {
+    const entry = this.pendingTimers.get(timerKey);
+    if (entry) {
+      clearTimeout(entry.timer);
+      this.pendingTimers.delete(timerKey);
+    }
+    this.pausedTimers.delete(timerKey);
+  }
+
+  pauseScheduledRefreshes() {
+    for (const [timerKey, entry] of this.pendingTimers.entries()) {
+      clearTimeout(entry.timer);
+      this.pausedTimers.set(timerKey, {
+        cfg: entry.cfg,
+        peerId: entry.peerId,
+        kind: entry.kind,
+        delayMs: entry.delayMs,
+      });
+    }
+    this.pendingTimers.clear();
+  }
+
+  resumeScheduledRefreshes(fallbackDelayMs = PREWARM_DEFER_AFTER_RECALL_MS) {
+    if (this.pausedTimers.size === 0) return;
+    const entries = Array.from(this.pausedTimers.entries());
+    this.pausedTimers.clear();
+    for (const [timerKey, entry] of entries) {
+      if (!entry.cfg?.enabled || !entry.cfg.recallEnabled) continue;
+      if (entry.cfg.isCurrent && !entry.cfg.isCurrent()) continue;
+      const delayMs = Math.max(0, Number(fallbackDelayMs) || entry.delayMs || 0);
+      this.scheduleTimerEntry(timerKey, { ...entry, delayMs });
+    }
+  }
+
+  matchesScopeTimerKey(timerKey, scope) {
+    return (
+      timerKey === `user:${scope}` ||
+      timerKey === `peer:${scope}` ||
+      timerKey.startsWith(`peer:${scope}:`)
+    );
+  }
+
   invalidateScope(scope) {
     this.userSpaceByEndpoint.delete(scope);
+    for (const [timerKey, entry] of this.pendingTimers.entries()) {
+      if (this.matchesScopeTimerKey(timerKey, scope)) {
+        clearTimeout(entry.timer);
+        this.pendingTimers.delete(timerKey);
+      }
+    }
+    for (const timerKey of Array.from(this.pausedTimers.keys())) {
+      if (this.matchesScopeTimerKey(timerKey, scope)) {
+        this.pausedTimers.delete(timerKey);
+      }
+    }
     for (const map of [this.cache, this.inflight, this.peerCache, this.peerInflight]) {
       for (const key of map.keys()) {
         if (key === scope || key.startsWith(scope + ':')) map.delete(key);
       }
     }
+  }
+
+  scheduleTimerEntry(timerKey, { cfg, peerId = '', kind = 'user', delayMs = 0 }) {
+    const scopeKey = kind === 'peer' ? this.peerCacheKey(cfg, peerId) : this.cacheKey(cfg);
+    if (!scopeKey) return;
+    const inflightMap = kind === 'peer' ? this.peerInflight : this.inflight;
+    const runRefresh = () => {
+      if (cfg.isCurrent && !cfg.isCurrent()) return;
+      if (kind === 'peer') void this.refreshPeer(cfg, peerId);
+      else void this.refreshUser(cfg, peerId);
+    };
+    const waitMs = Math.max(0, Math.round(Number(delayMs) || 0));
+    if (waitMs <= 0) {
+      this.clearPendingTimer(timerKey);
+      runRefresh();
+      return;
+    }
+    if (inflightMap.has(scopeKey) || this.pendingTimers.has(timerKey)) return;
+    this.pausedTimers.delete(timerKey);
+    const timer = setTimeout(() => {
+      this.pendingTimers.delete(timerKey);
+      runRefresh();
+    }, waitMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.pendingTimers.set(timerKey, { timer, cfg, peerId, kind, delayMs: waitMs });
   }
 
   getSnapshot(cfg, peerId = '') {
@@ -414,22 +514,54 @@ class PrewarmManager {
     };
   }
 
-  getFreshOrTrigger(cfg, peerId = '') {
+  scheduleRefreshIfStale(cfg, peerId = '', { delayMs = 0 } = {}) {
+    if (!cfg?.enabled || !cfg.recallEnabled) return;
+    if (cfg.isCurrent && !cfg.isCurrent()) return;
     const key = this.cacheKey(cfg);
-    const entry = this.cache.get(key);
+    if (!key) return;
     const now = Date.now();
+
+    const entry = this.cache.get(key);
     if (!entry || now - entry.fetchedAt > PREWARM_TTL_MS) {
-      void this.refreshUser(cfg, peerId);
+      this.scheduleTimerEntry(`user:${key}`, { cfg, peerId, kind: 'user', delayMs });
     }
+
     const pid = String(peerId || '').trim();
     const peerKey = this.peerCacheKey(cfg, pid);
     if (peerKey) {
       const peerEntry = this.peerCache.get(peerKey);
       if (!peerEntry || now - peerEntry.fetchedAt > PREWARM_TTL_MS) {
-        void this.refreshPeer(cfg, pid);
+        this.scheduleTimerEntry(`peer:${peerKey}`, { cfg, peerId: pid, kind: 'peer', delayMs });
       }
     }
-    return this.getSnapshot(cfg, pid);
+  }
+
+  queuePausedRefreshIfStale(cfg, peerId = '', { delayMs = PREWARM_DEFER_AFTER_RECALL_MS } = {}) {
+    if (!cfg?.enabled || !cfg.recallEnabled) return;
+    if (cfg.isCurrent && !cfg.isCurrent()) return;
+    const key = this.cacheKey(cfg);
+    if (!key) return;
+    const now = Date.now();
+    const waitMs = Math.max(0, Math.round(Number(delayMs) || 0));
+
+    const entry = this.cache.get(key);
+    if ((!entry || now - entry.fetchedAt > PREWARM_TTL_MS) && !this.inflight.has(key)) {
+      this.pausedTimers.set(`user:${key}`, { cfg, peerId, kind: 'user', delayMs: waitMs });
+    }
+
+    const pid = String(peerId || '').trim();
+    const peerKey = this.peerCacheKey(cfg, pid);
+    if (peerKey) {
+      const peerEntry = this.peerCache.get(peerKey);
+      if ((!peerEntry || now - peerEntry.fetchedAt > PREWARM_TTL_MS) && !this.peerInflight.has(peerKey)) {
+        this.pausedTimers.set(`peer:${peerKey}`, { cfg, peerId: pid, kind: 'peer', delayMs: waitMs });
+      }
+    }
+  }
+
+  getFreshOrTrigger(cfg, peerId = '', options = {}) {
+    this.scheduleRefreshIfStale(cfg, peerId, options);
+    return this.getSnapshot(cfg, peerId);
   }
 
   async resolveUserSpace(cfg, peerId = '') {
@@ -440,9 +572,11 @@ class PrewarmManager {
     try {
       const st = await getSystemStatus(cfg, 3000);
       if (st.ok && typeof st.result?.user === 'string' && st.result.user.trim()) {
-        fallback = st.result.user.trim();
+        const resolved = st.result.user.trim();
+        this.userSpaceByEndpoint.set(epKey, resolved);
+        return resolved;
       }
-      const ls = await listFs(cfg, 'viking://user&output=original'.replace('&', '%26'), 3000);
+      const ls = await listFs(cfg, 'viking://user', 3000, { outputOriginal: true });
       if (ls.ok && Array.isArray(ls.result)) {
         const dirs = ls.result
           .filter((e) => e && e.isDir && typeof e.name === 'string')
@@ -674,12 +808,16 @@ class PrewarmManager {
 
   hydrateFromList(entries = []) {
     if (!Array.isArray(entries)) return;
+    const maxHydratedFetchedAt = Date.now() - PREWARM_TTL_MS + PREWARM_HYDRATE_MAX_FRESH_MS;
     for (const item of entries) {
       if (!item || !item.cacheKey || item.blockText === undefined) continue;
-      if (item.kind === 'peer') {
-        if (!this.peerCache.has(item.cacheKey)) this.peerCache.set(item.cacheKey, item);
-      } else if (!this.cache.has(item.cacheKey)) {
-        this.cache.set(item.cacheKey, item);
+      const normalized = Number.isFinite(Number(item.fetchedAt)) && item.fetchedAt > maxHydratedFetchedAt
+        ? { ...item, fetchedAt: maxHydratedFetchedAt }
+        : item;
+      if (normalized.kind === 'peer') {
+        if (!this.peerCache.has(normalized.cacheKey)) this.peerCache.set(normalized.cacheKey, normalized);
+      } else if (!this.cache.has(normalized.cacheKey)) {
+        this.cache.set(normalized.cacheKey, normalized);
       }
     }
   }
@@ -694,6 +832,32 @@ class RecallManager {
     this.getCompiledQueryFiltersFromList = createMemoizedFilterCompiler();
     this.auditsBySession = new Map();
     this.latestAudit = null;
+    this.activeRecallCount = 0;
+    this.inFlightTimedOutSearches = 0;
+  }
+
+  hasInFlightRecallNetwork() {
+    return this.activeRecallCount > 0 || this.inFlightTimedOutSearches > 0;
+  }
+
+  schedulePrewarmAfterIdle(cfg, peerId = '', { delayMs = 0, allowColdPeerDuringLateHttp = false } = {}) {
+    const pid = String(peerId || '').trim();
+    const peerKey = pid && typeof this.prewarm.peerCacheKey === 'function'
+      ? this.prewarm.peerCacheKey(cfg, pid)
+      : '';
+    const isColdPeer = Boolean(peerKey && this.prewarm.peerCache && !this.prewarm.peerCache.has(peerKey));
+    const shouldDefer = this.activeRecallCount > 0 || (
+      this.inFlightTimedOutSearches > 0 && !(allowColdPeerDuringLateHttp && isColdPeer)
+    );
+    if (shouldDefer) {
+      if (typeof this.prewarm.queuePausedRefreshIfStale === 'function') {
+        this.prewarm.queuePausedRefreshIfStale(cfg, peerId, { delayMs: Math.max(delayMs, PREWARM_DEFER_AFTER_RECALL_MS) });
+      }
+      return;
+    }
+    if (typeof this.prewarm.scheduleRefreshIfStale === 'function') {
+      this.prewarm.scheduleRefreshIfStale(cfg, peerId, { delayMs });
+    }
   }
 
   getCompiledQueryFilters(cfg) {
@@ -886,7 +1050,19 @@ class RecallManager {
   /**
    * 2-second hard-capped recall path for Cindy `will-compose-context`.
    */
-  async recallForContext({ cfg, sessionId = '', ovSessionId = '', text = '', peerId = '', engine = '', workdir = '', budgetMs = 1500, recordAudit = true } = {}) {
+  async recallForContext({
+    cfg,
+    sessionId = '',
+    ovSessionId = '',
+    text = '',
+    peerId = '',
+    engine = '',
+    workdir = '',
+    budgetMs = 1500,
+    recordAudit = true,
+    hasUploadedSessionMessages = true,
+    prewarmDeferMs = PREWARM_DEFER_AFTER_RECALL_MS,
+  } = {}) {
     const startedAt = Date.now();
     if (!cfg?.enabled || !cfg.recallEnabled || !connectionScope(cfg)) {
       return { action: 'allow', blocks: [], audit: null };
@@ -895,7 +1071,22 @@ class RecallManager {
       return { action: 'allow', blocks: [], audit: null };
     }
 
-    const prewarmEntry = this.prewarm.getFreshOrTrigger(cfg, peerId);
+    this.activeRecallCount++;
+    if (typeof this.prewarm.pauseScheduledRefreshes === 'function') {
+      this.prewarm.pauseScheduledRefreshes();
+    }
+    const prewarmEntry = typeof this.prewarm.getSnapshot === 'function'
+      ? this.prewarm.getSnapshot(cfg, peerId)
+      : this.prewarm.getFreshOrTrigger(cfg, peerId);
+    let authInvalidated = false;
+    let pendingTimedOutHttp = null;
+    const guardAuth = (resp) => {
+      if (resp && this.invalidateOnAuthError(cfg, resp)) {
+        authInvalidated = true;
+        throw AUTH_INVALIDATED;
+      }
+    };
+    try {
     const rawQuery = String(text || '').trim();
     let query = rawQuery;
     let droppedByFilter = false;
@@ -912,15 +1103,27 @@ class RecallManager {
     const prewarmChars = prewarmEntry && prewarmEntry.blockText ? prewarmEntry.blockText.length : 0;
     const recallCharCap = Math.max(1500, hardLimit - prewarmChars - 300);
 
-    const parsedBudget = Number(budgetMs);
-    const reqTimeout = Math.max(0, Math.min(Number(cfg.recallTimeoutMs) || 1550, Number.isFinite(parsedBudget) ? parsedBudget : 1550));
+    const fallbackMode = normalizeRecallFallbackMode(cfg?.recallFallbackMode);
+    const useCacheFallback = fallbackMode === 'cache';
     const cacheKey = this.buildSearchCacheKey(cfg, ovSessionId, peerId, query);
     const scope = connectionScope(cfg);
     const peerScope = cfg.recallPeerScope === 'actor' ? 'actor' : 'all';
     const cacheMeta = { scope, peerScope, peerId, ovSessionId, keywords: extractRecallKeywords(query) };
 
-    const fallbackMode = normalizeRecallFallbackMode(cfg?.recallFallbackMode);
-    const useCacheFallback = fallbackMode === 'cache';
+    const exactHit = useCacheFallback ? this.getValidCache(cacheKey) : null;
+    const hasFreshExact = Boolean(
+      useCacheFallback &&
+      exactHit &&
+      (Date.now() - (exactHit.cachedAt || 0)) <= FRESH_EXACT_CACHE_TTL_MS &&
+      (exactHit.renderedText || (Array.isArray(exactHit.items) && exactHit.items.length > 0)),
+    );
+    const { reqTimeout, basePrimaryBudget, primaryBudget } = planPrimarySearchBudget({
+      workerBudgetMs: budgetMs,
+      configTimeoutMs: cfg.recallTimeoutMs,
+      fallbackMode,
+      hasFreshExact,
+      freshRevalidateBudgetMs: FRESH_EXACT_REVALIDATE_BUDGET_MS,
+    });
     let source = 'none';
     let fallbackUsed = '';
     let mcpFallbackReason = '';
@@ -934,8 +1137,10 @@ class RecallManager {
     const isAck = !droppedByFilter && isAckOrFillerQuery(query);
     if (!droppedByFilter && query.length >= 2 && !isAck && fallbackMode !== 'mcp-only' && reqTimeout > 250) {
       const usePeerScope = cfg.recallPeerScope === 'actor' && !this.peerScopeUnsupportedScopes.has(scope);
+      const searchQuery = compactRecallQuery(query);
+      const attachSessionDedup = Boolean(ovSessionId && hasUploadedSessionMessages !== false);
       const searchBody = {
-        query: query.slice(0, 2000),
+        query: searchQuery,
         mode: 'context',
         purpose: 'coding',
         quotas: scaleCodingQuotas(cfg.recallLimit || 8),
@@ -945,23 +1150,18 @@ class RecallManager {
         query_expansion: 'off',
         rewrite: cfg.recallRewrite ? 'auto' : 'off',
         ...(usePeerScope ? { peer_scope: 'actor' } : {}),
-        ...(ovSessionId ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
+        ...(attachSessionDedup ? { session_id: ovSessionId, dedup_turns: 5 } : {}),
       };
 
-      const exactHit = useCacheFallback ? this.getValidCache(cacheKey) : null;
-      const hasFreshExact = Boolean(
-        useCacheFallback &&
-        exactHit &&
-        (Date.now() - (exactHit.cachedAt || 0)) <= FRESH_EXACT_CACHE_TTL_MS &&
-        (exactHit.renderedText || (Array.isArray(exactHit.items) && exactHit.items.length > 0)),
-      );
-      const basePrimaryBudget = Math.max(200, reqTimeout - 40);
-      const primaryBudget = hasFreshExact
-        ? Math.min(basePrimaryBudget, FRESH_EXACT_REVALIDATE_BUDGET_MS)
-        : basePrimaryBudget;
       let effectiveSearchBody = searchBody;
-      let searchPromise = searchContext(cfg, effectiveSearchBody, peerId, Math.max(6000, basePrimaryBudget + 2000));
+      const computeHttpTimeoutMs = (localBudget) => (
+        useCacheFallback
+          ? Math.max(6000, localBudget + 2000)
+          : Math.max(1000, localBudget + 150)
+      );
+      let searchPromise = searchContext(cfg, effectiveSearchBody, peerId, computeHttpTimeoutMs(basePrimaryBudget));
       let raced = await raceLocalTimeout(searchPromise, primaryBudget);
+      pendingTimedOutHttp = raced.timedOut ? searchPromise : null;
       let res = raced.timedOut
         ? { ok: false, status: 0, result: null, error: { message: `请求超时(${primaryBudget}ms)` } }
         : (raced.value || { ok: false, status: 0, result: null, error: { message: 'Empty response' } });
@@ -973,14 +1173,28 @@ class RecallManager {
         const leftAfterReject = reqTimeout - (Date.now() - startedAt);
         if (leftAfterReject >= 220) {
           const retryBudget = Math.max(200, leftAfterReject - 20);
-          searchPromise = searchContext(cfg, effectiveSearchBody, peerId, Math.max(6000, retryBudget + 2000));
+          searchPromise = searchContext(cfg, effectiveSearchBody, peerId, computeHttpTimeoutMs(retryBudget));
           raced = await raceLocalTimeout(searchPromise, retryBudget);
+          pendingTimedOutHttp = raced.timedOut ? searchPromise : null;
           res = raced.timedOut
             ? { ok: false, status: 0, result: null, error: { message: `请求超时(${retryBudget}ms)` } }
             : (raced.value || { ok: false, status: 0, result: null, error: { message: 'Empty response' } });
         }
       }
-      if (!raced.timedOut && this.invalidateOnAuthError(cfg, res)) return { action: 'allow', blocks: [], audit: null };
+      if (!raced.timedOut) guardAuth(res);
+      if (!(res.ok && res.result)) {
+        const retryLeftMs = reqTimeout - (Date.now() - startedAt);
+        if (isFastRetryableFailure(res, raced.timedOut) && retryLeftMs >= FAST_RETRY_MIN_LEFT_MS) {
+          const retryBudget = Math.max(200, retryLeftMs - getSearchTailSafetyMs(fallbackMode));
+          searchPromise = searchContext(cfg, effectiveSearchBody, peerId, computeHttpTimeoutMs(retryBudget));
+          raced = await raceLocalTimeout(searchPromise, retryBudget);
+          pendingTimedOutHttp = raced.timedOut ? searchPromise : null;
+          res = raced.timedOut
+            ? { ok: false, status: 0, result: null, error: { message: `请求超时(${retryBudget}ms)` } }
+            : (raced.value || { ok: false, status: 0, result: null, error: { message: 'Empty response' } });
+          if (!raced.timedOut) guardAuth(res);
+        }
+      }
       if (res.ok && res.result) {
         source = 'search';
         const r = res.result;
@@ -1002,22 +1216,22 @@ class RecallManager {
         this.captureInFlightSearchForCache(cfg, searchPromise, cacheKey, cacheMeta, query);
       } else {
         errorMsg = res.error?.message || `HTTP ${res.status || 0}`;
-        const timedOut = raced.timedOut || /timeout|超时|abort/i.test(errorMsg);
+        const timedOut = raced.timedOut || isTimeoutMessage(errorMsg);
         const elapsed = Date.now() - startedAt;
         const leftMs = reqTimeout - elapsed;
-        if (!timedOut && leftMs >= 420 && (!res.status || res.status === 404 || res.status === 405 || res.status === 422 || res.status >= 500)) {
+        if (!raced.timedOut && leftMs >= 420 && (!res.status || res.status === 404 || res.status === 405 || res.status === 422 || res.status >= 500)) {
           const recBudget = Math.max(300, leftMs - 20);
           const recRaced = await raceLocalTimeout(
             recallContext(
               cfg,
-              { query: query.slice(0, 2000), max_chars: recallCharCap, min_score: 0.35, render: true },
+              { query: searchQuery, max_chars: recallCharCap, min_score: 0.35, render: true },
               peerId,
               recBudget,
             ),
             recBudget,
           );
           const recRes = recRaced.timedOut ? null : recRaced.value;
-          if (recRes && this.invalidateOnAuthError(cfg, recRes)) return { action: 'allow', blocks: [], audit: null };
+          guardAuth(recRes);
           if (recRes && recRes.ok && recRes.result) {
             source = 'recall';
             fallbackUsed = 'recall';
@@ -1026,21 +1240,21 @@ class RecallManager {
             if (renderedText || items.length > 0) this.putCache(cacheKey, items, renderedText, cacheMeta);
           }
         }
-        if (source === 'none' && !timedOut) {
+        if (source === 'none' && !raced.timedOut) {
           const finalLeft = reqTimeout - (Date.now() - startedAt);
           if (finalLeft >= 400) {
             const findBudget = Math.max(300, finalLeft - 20);
             const findRaced = await raceLocalTimeout(
               findMemories(
                 cfg,
-                { query: query.slice(0, 2000), target_uri: 'viking://~/memories', limit: cfg.recallLimit || 8, read_content: true },
+                { query: searchQuery, target_uri: 'viking://~/memories', limit: cfg.recallLimit || 8, read_content: true },
                 peerId,
                 findBudget,
               ),
               findBudget,
             );
             const findRes = findRaced.timedOut ? null : findRaced.value;
-            if (findRes && this.invalidateOnAuthError(cfg, findRes)) return { action: 'allow', blocks: [], audit: null };
+            guardAuth(findRes);
             if (findRes && findRes.ok && findRes.result) {
               source = 'find';
               fallbackUsed = 'find';
@@ -1202,6 +1416,32 @@ class RecallManager {
       blocks,
       audit,
     };
+    } catch (err) {
+      if (err === AUTH_INVALIDATED) return { action: 'allow', blocks: [], audit: null };
+      throw err;
+    } finally {
+      this.activeRecallCount = Math.max(0, this.activeRecallCount - 1);
+      const schedulePostRecallPrewarm = () => {
+        if (this.activeRecallCount > 0 || this.inFlightTimedOutSearches > 0) return;
+        if (typeof this.prewarm.resumeScheduledRefreshes === 'function') {
+          this.prewarm.resumeScheduledRefreshes(prewarmDeferMs);
+        }
+        if (!authInvalidated && typeof this.prewarm.scheduleRefreshIfStale === 'function') {
+          this.prewarm.scheduleRefreshIfStale(cfg, peerId, { delayMs: prewarmDeferMs });
+        }
+      };
+      if (pendingTimedOutHttp) {
+        this.inFlightTimedOutSearches++;
+        Promise.resolve(pendingTimedOutHttp)
+          .catch(() => null)
+          .finally(() => {
+            this.inFlightTimedOutSearches = Math.max(0, this.inFlightTimedOutSearches - 1);
+            schedulePostRecallPrewarm();
+          });
+      } else {
+        schedulePostRecallPrewarm();
+      }
+    }
   }
 
   /**

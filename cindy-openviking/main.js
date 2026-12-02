@@ -33,6 +33,8 @@ let persistChain = Promise.resolve();
 let lastProbeAt = 0;
 let probeInFlight = null;
 let localBusyCount = 0;
+let recallHotPathCount = 0;
+const deferredAfterRecall = [];
 let blinkWatchdog = null;
 const sessionWorkdirs = new Map();
 const turnFooters = new Map();
@@ -451,6 +453,7 @@ function hasHistoryCallApi() {
 
 async function listLocalHistorySessions(neededSessionIds = [], force = false) {
   if (!hasHistoryCallApi()) return cachedHistorySessions.byId;
+  if (!force && recallHotPathCount > 0) return cachedHistorySessions.byId;
   const now = Date.now();
   const cleanNeeded = Array.from(new Set((neededSessionIds || []).map((id) => String(id || '').trim()).filter(Boolean)));
   const hasUncheckedNeeded = cleanNeeded.some((id) => !cachedHistorySessions.byId.has(id) && !cachedHistorySessions.checkedIds.has(id));
@@ -934,6 +937,15 @@ async function flushRemotePush(peerId) {
     remoteSubscribers.delete(peerId);
     return;
   }
+  if (recallHotPathCount > 0) {
+    if (!sub.timer) {
+      sub.timer = setTimeout(() => {
+        sub.timer = null;
+        void flushRemotePush(peerId);
+      }, 250);
+    }
+    return;
+  }
   if (sub.inFlight) {
     sub.dirty = true;
     return;
@@ -1074,8 +1086,31 @@ async function withLocalBusy(fn) {
   }
 }
 
+function deferIfRecallHotPath(task) {
+  if (recallHotPathCount <= 0) return false;
+  if (deferredAfterRecall.length < 16) deferredAfterRecall.push(task);
+  return true;
+}
+
+function flushDeferredAfterRecall() {
+  if (recallHotPathCount > 0 || deferredAfterRecall.length === 0) return;
+  const queued = deferredAfterRecall.splice(0, deferredAfterRecall.length);
+  setTimeout(() => {
+    if (recallHotPathCount > 0) {
+      for (const fn of queued) deferIfRecallHotPath(fn);
+      return;
+    }
+    for (const fn of queued) {
+      try { void fn(); } catch { /* ignore deferred background error */ }
+    }
+  }, 50);
+}
+
 function scheduleHealthProbe(force = false) {
   if (probeInFlight) return probeInFlight;
+  if (!force && deferIfRecallHotPath(() => scheduleHealthProbe(false))) {
+    return Promise.resolve(null);
+  }
   if (!force && lastProbeAt > 0 && Date.now() - lastProbeAt < 15000) {
     return Promise.resolve(null);
   }
@@ -1927,9 +1962,12 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
     diag.syncBeforeMs = Date.now() - startedAt;
     const remaining = expiresAt - Date.now();
     if (!allowsAutoRecall(before) || remaining <= 40) return null;
-    const postWorkerReserveMs = Math.max(200, Math.min(300, Math.round(diag.syncBeforeMs * 1.1) + 145));
+    const { postWorkerReserveMs, workerBudgetMs } = planWorkerRecallBudget({
+      hardBudgetMs,
+      syncBeforeMs: diag.syncBeforeMs,
+      remainingMs: remaining,
+    });
     const workerDeadlineAt = expiresAt - postWorkerReserveMs;
-    const workerBudgetMs = Math.max(0, workerDeadlineAt - Date.now());
     diag.stage = 'worker';
     diag.workerBudgetMs = workerBudgetMs;
     const rpcStartedAt = Date.now();
@@ -1983,6 +2021,8 @@ async function handleHookEvent(msg) {
   }
 
   if (msg.name === 'will-compose-context') {
+    recallHotPathCount++;
+    try {
     const hardBudgetMs = msg.deadline ? Math.max(200, msg.deadline - Date.now() - 80) : 1870;
     const sid = String(msg.data?.sessionId || '');
     const workdir = sid ? sessionWorkdirs.get(sid) || '' : '';
@@ -2050,6 +2090,10 @@ async function handleHookEvent(msg) {
       }).catch(() => {});
     }
     return true;
+    } finally {
+      recallHotPathCount = Math.max(0, recallHotPathCount - 1);
+      flushDeferredAfterRecall();
+    }
   }
 
   if (msg.name === 'will-assistant-message') {
@@ -3015,13 +3059,18 @@ cindy.onHostMessage(async (msg) => {
     } else if (notifMethod === 'ov/persist' && notifParams) {
       enqueuePersist(notifParams);
     } else if (notifMethod === 'ov/sweep-due') {
-      const snapshot = await syncConfigToWorker();
-      if (snapshot) {
-        void cindy.node.request({
-          method: 'ov/sweep-capture',
-          params: { configRevision: snapshot.revision },
-          timeoutMs: 25000,
-        }).catch(() => {});
+      const runSweep = async () => {
+        const snapshot = await syncConfigToWorker();
+        if (snapshot) {
+          void cindy.node.request({
+            method: 'ov/sweep-capture',
+            params: { configRevision: snapshot.revision },
+            timeoutMs: 25000,
+          }).catch(() => {});
+        }
+      };
+      if (!deferIfRecallHotPath(runSweep)) {
+        await runSweep();
       }
     } else if (notifMethod === 'ov/panel-changed' && notifParams) {
       if (notifParams.summary) applyStatusSummary(notifParams.summary);

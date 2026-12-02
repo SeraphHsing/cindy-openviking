@@ -505,8 +505,9 @@
         {
           "id": "recall_timeout_ms",
           "title": "召回阶段网络预算 (ms)",
+          "description": "发前自动召回等待远端搜索的最大毫秒数（默认拉满，实际受 Cindy 2000ms 总时限与动态安全余量自动封顶；希望弱网时更快放行消息可手动调低）。",
           "type": "number",
-          "default": 1550,
+          "default": 1900,
           "min": 500,
           "max": 1900
         },

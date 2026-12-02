@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const IDENTITY_CACHE_TTL_MS = 60 * 1000;
+const FILE_PEER_CACHE_TTL_MS = 10 * 60 * 1000;
+const MISSING_DIR_CACHE_TTL_MS = 30 * 1000;
 const MAX_PEER_ID_LENGTH = 100;
 
 const workspaceCache = new Map();
@@ -125,7 +127,7 @@ function readWorkspacePeerFile(dirPath) {
 }
 
 /**
- * Resolve OpenViking workspace peerId from a local workdir (pure filesystem, 60s cached).
+ * Resolve OpenViking workspace peerId from a local workdir (explicit peer file cached 10m; git/none 60s; missing-dir 30s).
  */
 function resolveWorkspacePeer(workdir, workdirIsLocal = true) {
   const raw = typeof workdir === 'string' ? workdir.trim() : '';
@@ -134,7 +136,7 @@ function resolveWorkspacePeer(workdir, workdirIsLocal = true) {
   }
 
   const cached = workspaceCache.get(raw);
-  if (cached && Date.now() - cached.ts < IDENTITY_CACHE_TTL_MS) {
+  if (cached && Date.now() - cached.ts < (cached.ttlMs || IDENTITY_CACHE_TTL_MS)) {
     return cached.value;
   }
 
@@ -143,7 +145,7 @@ function resolveWorkspacePeer(workdir, workdirIsLocal = true) {
     current = path.resolve(raw);
     if (!fs.existsSync(current)) {
       const miss = { peerId: '', source: 'missing-dir', root: '' };
-      workspaceCache.set(raw, { ts: Date.now(), value: miss });
+      workspaceCache.set(raw, { ts: Date.now(), ttlMs: MISSING_DIR_CACHE_TTL_MS, value: miss });
       return miss;
     }
   } catch {
@@ -187,7 +189,8 @@ function resolveWorkspacePeer(workdir, workdirIsLocal = true) {
     current = parent;
   }
 
-  workspaceCache.set(raw, { ts: Date.now(), value: resolved });
+  const ttlMs = resolved.source.startsWith('file:') ? FILE_PEER_CACHE_TTL_MS : IDENTITY_CACHE_TTL_MS;
+  workspaceCache.set(raw, { ts: Date.now(), ttlMs, value: resolved });
   return resolved;
 }
 

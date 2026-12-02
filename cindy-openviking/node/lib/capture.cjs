@@ -331,6 +331,11 @@ class CaptureManager {
     return this.sessions.get(this.sessionKey(sessionId, connectionScope(cfg)));
   }
 
+  hasUploadedSessionMessages(cfg, sessionId) {
+    const st = this.getSessionState(cfg, sessionId);
+    return Boolean(st && (st.estPendingTokens > 0 || st.serverPendingTokens > 0 || st.commitCount > 0));
+  }
+
   ensureSessionState(sessionId, meta = {}, scope = '') {
     if (!sessionId) return null;
     const key = this.sessionKey(sessionId, scope);

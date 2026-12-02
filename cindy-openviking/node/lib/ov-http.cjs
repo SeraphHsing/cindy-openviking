@@ -241,7 +241,10 @@ async function readContent(cfg, uri, timeoutMs = 3000) {
 }
 
 async function listFs(cfg, uri, timeoutMs = 3000, options = {}) {
-  const suffix = options && options.recursive ? '&recursive=true&output=original' : '';
+  const parts = [];
+  if (options && options.recursive) parts.push('recursive=true');
+  if (options && (options.recursive || options.outputOriginal)) parts.push('output=original');
+  const suffix = parts.length > 0 ? `&${parts.join('&')}` : '';
   return await ovFetchJson(
     cfg,
     `/api/v1/fs/ls?uri=${encodeURIComponent(uri)}${suffix}`,
