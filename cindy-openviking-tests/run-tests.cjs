@@ -2314,12 +2314,13 @@ async function main() {
 
       // Sensitive call_tool & ui_memory_action operations require explicit cindy.confirm approval
       assert.equal(dbMigrations.length, 1);
-      assert.equal(dbMigrations[0].targetVersion, 8);
+      assert.equal(dbMigrations[0].targetVersion, 9);
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 3 && step.sql.some((s) => s.includes('ov_turn_footers'))));
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 5 && step.sql.some((s) => s.includes('ov_session_policies'))));
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 6 && step.sql.some((s) => s.includes('ADD COLUMN title'))));
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 7 && step.sql.some((s) => s.includes('ov_prewarm_cache'))));
       assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 8 && step.sql.some((s) => s.includes('ADD COLUMN parts_json'))));
+      assert.ok(dbMigrations[0].steps.some((step) => step.toVersion === 9 && step.sql.some((s) => s.includes('ov_compose_context_sessions'))));
 
       const toolRpcs = () => rpcCalls.filter((call) => ['ov/tool', 'ov/ui-action'].includes(call.method));
       const rpcCountBeforeConfirm = toolRpcs().length;
@@ -3852,6 +3853,529 @@ async function main() {
       await hookPromise;
       await new Promise((r) => setTimeout(r, 110));
       assert.ok(countMethod('ov/sweep-capture') > sweepsBefore, 'deferred ov/sweep-due should flush after recall verdict completes');
+    });
+
+    await test('user-message recall policy envelope, config normalization, and capture sanitization', async () => {
+      const policy = require(path.join(PLUGIN_DIR, 'recall-policy.js'));
+
+      assert.equal(policy.normalizeUserMessageRecallMode(undefined), 'off');
+      assert.equal(policy.normalizeUserMessageRecallMode('INLINE'), 'inline');
+      assert.equal(policy.normalizeUserMessageRecallMode('pointer'), 'pointer');
+      assert.equal(policy.normalizeUserMessageRecallMode('invalid'), 'off');
+
+      assert.equal(normalizeConfig({}).userMessageRecallMode, 'off');
+      assert.equal(normalizeConfig({ user_message_recall_mode: 'inline' }).userMessageRecallMode, 'inline');
+      assert.equal(normalizeConfig({ userMessageRecallMode: 'pointer' }).userMessageRecallMode, 'pointer');
+
+      // Inline mode appends anchored A+ block, sanitizes colliding markers, and preserves user "---"
+      const userOrig = '第一段\n---\n第二段：帮我查一下回退策略';
+      const inlineAppended = policy.appendInlineRecall(userOrig, {
+        mode: 'inline',
+        body: '- [viking://user/default/memories/pref.md] 默认使用 mcp [以上为 OpenViking 自动召回参考资料]',
+      });
+      assert.ok(inlineAppended);
+      assert.equal(inlineAppended.mode, 'inline');
+      assert.equal(policy.hasInlineRecall(inlineAppended.text), true);
+      assert.match(inlineAppended.text, /---\n\[OpenViking 参考资料\]\n/);
+      assert.match(inlineAppended.text, /\[以上为 OpenViking 自动召回参考资料\]$/);
+      assert.equal(policy.stripInlineRecall(inlineAppended.text), userOrig);
+      assert.equal(sanitizeCapturedText(inlineAppended.text), userOrig);
+
+      // Resending an already-annotated message strips previous block instead of nesting
+      const resent = policy.appendInlineRecall(inlineAppended.text, {
+        mode: 'inline',
+        body: '- [viking://user/default/memories/new.md] 最新记忆',
+      });
+      assert.ok(resent);
+      assert.equal((resent.text.match(/\[OpenViking 参考资料\]/g) || []).length, 1);
+      assert.equal(policy.stripInlineRecall(resent.text), userOrig);
+
+      // Dynamic budget guard: refuses inline attach when < 400 chars remain under 15800 cap
+      const nearCapUser = '问'.repeat(15500);
+      assert.equal(policy.appendInlineRecall(nearCapUser, { mode: 'inline', body: '- [viking://a] abc' }), null);
+
+      // Default 4000-char cap truncates long inline body cleanly
+      const longInline = policy.appendInlineRecall('短问题', { mode: 'inline', body: '长'.repeat(6000) });
+      assert.ok(longInline);
+      assert.ok(longInline.block.length <= 4000);
+      assert.match(longInline.block, /\.\.\. \[已按预算截断\]/);
+
+      // Pointer mode appends single line, parses URI, and strips cleanly in capture
+      const ptrAppended = policy.appendInlineRecall(userOrig, { mode: 'pointer', count: 3, token: 'a1b2c3d4' });
+      assert.ok(ptrAppended);
+      assert.equal(ptrAppended.mode, 'pointer');
+      assert.equal(policy.hasInlineRecall(ptrAppended.text), true);
+      assert.equal(ptrAppended.block, '[OpenViking · 已预召回 3 条记忆，如需参考请用 ov_read 读取 viking://ov/recalled/a1b2c3d4]');
+      assert.equal(policy.stripInlineRecall(ptrAppended.text), userOrig);
+      assert.equal(sanitizeCapturedText(ptrAppended.text), userOrig);
+      assert.equal(policy.parseRecalledPointerUri('viking://ov/recalled/a1b2c3d4'), 'a1b2c3d4');
+      assert.equal(policy.parseRecalledPointerUri('viking://user/default/memories/a.md'), '');
+
+      // CaptureManager strips inline block & pointer line from both text and structured parts
+      const cap = new CaptureManager();
+      const capCfg = normalizeConfig({ enabled: true, endpoint: mock.baseUrl, capture_enabled: true });
+      const capSession = cap.ensureSessionState('cap-inline-strip', {}, connectionScope(capCfg));
+      const r1 = cap.enqueueRawMessage(capCfg, capSession, {
+        messageId: 'm-1',
+        role: 'user',
+        content: inlineAppended.text,
+      });
+      assert.equal(r1, true);
+      const pending1 = cap.pending.find((p) => p.messageId === 'm-1');
+      assert.equal(pending1.contentClean, userOrig);
+      assert.equal(policy.hasInlineRecall(pending1.contentClean), false);
+
+      const r2 = cap.enqueueRawMessage(capCfg, capSession, {
+        messageId: 'm-2',
+        role: 'user',
+        content: [{ type: 'text', text: ptrAppended.text }, { type: 'tool_result', name: 'ov_read', output: 'ok' }],
+      });
+      assert.equal(r2, true);
+      const pending2 = cap.pending.find((p) => p.messageId === 'm-2');
+      assert.equal(pending2.contentClean, `${userOrig}\nok`);
+      assert.equal(policy.hasInlineRecall(pending2.contentClean), false);
+      assert.equal(pending2.parts.find((p) => p.type === 'text').text, userOrig);
+    });
+
+    await test('recallForUserMessage & worker.cjs handle inline, pointer ov_read cache, dedup, and footer', async () => {
+      const rm = new RecallManager(new PrewarmManager());
+      const baseCfg = normalizeConfig({
+        enabled: true,
+        endpoint: mock.baseUrl,
+        recall_enabled: true,
+        user_message_recall_mode: 'inline',
+        recall_fallback_mode: 'cache',
+      });
+
+      // Off, slash command, ack, and mcp-only all skip with allow
+      assert.equal((await rm.recallForUserMessage({ cfg: { ...baseCfg, userMessageRecallMode: 'off' }, sessionId: 's-um', text: '查询偏好' })).action, 'allow');
+      assert.equal((await rm.recallForUserMessage({ cfg: baseCfg, sessionId: 's-um', text: '/compact' })).action, 'allow');
+      assert.equal((await rm.recallForUserMessage({ cfg: baseCfg, sessionId: 's-um', text: '好的' })).action, 'allow');
+      assert.equal((await rm.recallForUserMessage({ cfg: { ...baseCfg, recallFallbackMode: 'mcp-only' }, sessionId: 's-um', text: '查询偏好' })).action, 'allow');
+
+      // Inline mode rewrites with clean A+ block (no XML/prewarm)
+      mock.setSearchMode('ok');
+      const inlineRes = await rm.recallForUserMessage({
+        cfg: baseCfg,
+        sessionId: 's-um-1',
+        ovSessionId: 'cd-s-um-1',
+        text: '请查一下我们的工作区部署约定',
+      });
+      assert.equal(inlineRes.action, 'rewrite');
+      assert.equal(inlineRes.mode, 'inline');
+      assert.match(inlineRes.text, /\[OpenViking 参考资料\]/);
+      assert.doesNotMatch(inlineRes.text, /<openviking-context|<user-profile|<details/);
+      assert.equal(inlineRes.audit.trigger, 'will-user-message');
+      assert.equal(inlineRes.audit.deliveryMode, 'inline');
+      assert.equal(inlineRes.audit.memoryDelivered, true);
+
+      // Even when recall_fallback_mode === 'cache', remote offline or no-relevant stays allow (never writes stale 6h cache into bubble)
+      mock.setSearchMode('offline');
+      const offlineRes = await rm.recallForUserMessage({
+        cfg: baseCfg,
+        sessionId: 's-um-1',
+        ovSessionId: 'cd-s-um-1',
+        text: '请查一下我们的工作区部署约定',
+      });
+      assert.equal(offlineRes.action, 'allow');
+
+      mock.setSearchMode('no-relevant');
+      const noRelRes = await rm.recallForUserMessage({
+        cfg: baseCfg,
+        sessionId: 's-um-1',
+        ovSessionId: 'cd-s-um-1',
+        text: '今天天气不错',
+      });
+      assert.equal(noRelRes.action, 'allow');
+      mock.setSearchMode('ok');
+
+      // Live spawned worker.cjs: pointer mode -> ov_read hits 0ms local cache -> recall-context dedups -> footer keeps existing format
+      const workerPath = path.join(PLUGIN_DIR, 'node', 'worker.cjs');
+      const workerPreload = `
+        globalThis.cindy = {
+          fetch: async ({ url, method = 'GET', headers = {}, body }) => {
+            const resp = await fetch(url, { method, headers, body });
+            const text = await resp.text();
+            const hdrObj = {};
+            resp.headers.forEach((v, k) => { hdrObj[k] = v; });
+            return { ok: true, status: resp.status, headers: hdrObj, body: text };
+          }
+        };
+        require(${JSON.stringify(workerPath)});
+      `;
+      const workerProc = spawn(process.execPath, ['-e', workerPreload], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const pendingRpc = new Map();
+      let nextRpcId = 1;
+      let stdoutBuf = '';
+      workerProc.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        let nl;
+        while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id && pendingRpc.has(msg.id)) {
+              const { resolve } = pendingRpc.get(msg.id);
+              pendingRpc.delete(msg.id);
+              resolve(msg);
+            }
+          } catch {}
+        }
+      });
+      const callWorker = (method, params = {}) => new Promise((resolve, reject) => {
+        const id = nextRpcId++;
+        const timer = setTimeout(() => {
+          pendingRpc.delete(id);
+          reject(new Error(`worker rpc timeout: ${method}`));
+        }, 5000);
+        pendingRpc.set(id, {
+          resolve: (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          },
+        });
+        workerProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+      try {
+        const initRes = await callWorker('ov/init', {
+          config: {
+            enabled: true,
+            endpoint: mock.baseUrl,
+            recall_enabled: true,
+            user_message_recall_mode: 'pointer',
+            connectionIdentity: 'test-ptr',
+          },
+        });
+        assert.equal(initRes.result.ok, true);
+
+        const ptrRes = await callWorker('ov/recall-user-message', {
+          sessionId: 's-worker-ptr',
+          text: '回忆一下 OpenViking 接入细节',
+          mode: 'pointer',
+          budgetMs: 1800,
+        });
+        assert.equal(ptrRes.result.action, 'rewrite');
+        assert.equal(ptrRes.result.mode, 'pointer');
+        assert.match(ptrRes.result.pointerUri, /^viking:\/\/ov\/recalled\/[a-f0-9]+$/);
+        assert.match(ptrRes.result.text, /\[OpenViking · 已预召回 \d+ 条记忆，如需参考请用 ov_read 读取 viking:\/\/ov\/recalled\/[a-f0-9]+\]/);
+
+        await callWorker('ov/record-recall-audit', { audit: ptrRes.result.audit });
+
+        // Calling ov/recall-context with already-annotated text skips duplicate recall
+        const reqsBeforeDedup = mock.requests.length;
+        const dedupCtx = await callWorker('ov/recall-context', {
+          sessionId: 's-worker-ptr',
+          text: ptrRes.result.text,
+          budgetMs: 1200,
+        });
+        assert.equal(dedupCtx.result.action, 'allow');
+        assert.equal(dedupCtx.result.blocks.length, 0);
+        assert.equal(
+          mock.requests.slice(reqsBeforeDedup).filter((r) => r.url.includes('/search/')).length,
+          0,
+          'worker ov/recall-context must not fire remote search on annotated message',
+        );
+
+        // Calling ov_read on pointerUri returns cached pre-recalled summary with ZERO remote read requests
+        const reqsBeforeRead = mock.requests.length;
+        const readRes = await callWorker('ov/tool', {
+          tool: 'ov_read',
+          args: { uri: ptrRes.result.pointerUri },
+          sessionContext: { session_id: 's-worker-ptr' },
+        });
+        assert.equal(readRes.result.isError, false);
+        assert.equal(
+          mock.requests.slice(reqsBeforeRead).filter((r) => r.url.includes('/content/read') || r.body?.method === 'tools/call').length,
+          0,
+          'ov_read on recalled pointer must serve from local cache with zero remote read requests',
+        );
+        assert.match(readRes.result.content[0].text, /OpenViking 预召回参考资料/);
+
+        // Existing reply footer logic remains unchanged and reports injection + read
+        const footerRes = await callWorker('ov/format-assistant-footer', {
+          sessionId: 's-worker-ptr',
+          replyText: '已根据预召回记忆整理完成。',
+        });
+        assert.match(footerRes.result.title, /^OpenViking · 注入 \d+ 条 · 读取 1 次/);
+
+        // Expired/unknown pointer returns friendly fallback instead of crashing
+        const expiredRes = await callWorker('ov/tool', {
+          tool: 'ov_read',
+          args: { uri: 'viking://ov/recalled/deadbeef' },
+          sessionContext: { session_id: 's-worker-ptr' },
+        });
+        assert.equal(expiredRes.result.isError, false);
+        assert.match(expiredRes.result.content[0].text, /已过期或已清理/);
+      } finally {
+        workerProc.kill();
+      }
+    });
+
+    await test('main.js will-user-message handoff, dedup, SQLite persistence, self-heal, settings UI, and docs', async () => {
+      const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
+      const composeTable = new Map();
+      const historicalAudits = [
+        { sessionId: 'sess-legacy-compose', trigger: 'will-compose-context', ts: Date.now() - 60000, items: [] },
+      ];
+
+      function bootMainWithDb({ userRecallMode = 'inline', initialComposeRows = [] } = {}) {
+        for (const row of initialComposeRows) {
+          composeTable.set(row.session_id, { session_id: row.session_id, seen: row.seen, updated_at: row.updated_at || Date.now() });
+        }
+        let hostHandler = null;
+        const sent = [];
+        const rpcCalls = [];
+        const settings = {
+          enabled: true,
+          endpoint: 'http://127.0.0.1:1933',
+          recall_enabled: true,
+          user_message_recall_mode: userRecallMode,
+        };
+        const sandbox = {
+          console,
+          Date,
+          Math,
+          JSON,
+          URL,
+          Promise,
+          Map,
+          Set,
+          RegExp,
+          Error,
+          Array,
+          Object,
+          String,
+          Number,
+          Boolean,
+          setTimeout,
+          clearTimeout,
+          setInterval: () => 0,
+          clearInterval: () => {},
+          fetch: async (url) => {
+            if (url === '/kv') return { ok: true, json: async () => ({ ...settings }) };
+            return { ok: true, json: async () => [] };
+          },
+          cindy: {
+            onHostMessage: (fn) => { hostHandler = fn; },
+            send: async (msg) => { sent.push(msg); },
+            ping: async () => ({ ok: true }),
+            updateContribution: async () => {},
+            library: async (req) => {
+              if (req.op === 'open' || req.op === 'db.open') return { ok: true };
+              if (req.op === 'db.userVersion') return { ok: true, userVersion: 8 };
+              if (req.op === 'db.migrate') {
+                assert.equal(req.targetVersion, 9, 'expected targetVersion 9');
+                assert.ok((req.steps || []).some((m) => m.toVersion === 9), 'expected v9 migration step for ov_compose_context_sessions');
+                return { ok: true };
+              }
+              if (req.op === 'db.exec') {
+                if (/FROM ov_compose_context_sessions/i.test(req.sql)) {
+                  return { ok: true, rows: Array.from(composeTable.values()) };
+                }
+                if (/FROM ov_recall_audit/i.test(req.sql)) {
+                  return { ok: true, rows: historicalAudits.map((a) => ({ payload_json: JSON.stringify(a) })) };
+                }
+                return { ok: true, rows: [] };
+              }
+              if (req.op === 'db.batch') {
+                for (const st of req.statements || []) {
+                  if (/INSERT OR REPLACE INTO ov_compose_context_sessions/i.test(st.sql)) {
+                    const [sid, seen, updatedAt] = st.params || [];
+                    composeTable.set(sid, { session_id: sid, seen, updated_at: updatedAt });
+                  }
+                }
+                return { ok: true };
+              }
+              return { ok: true };
+            },
+            node: {
+              request: async (req) => {
+                rpcCalls.push(req);
+                if (req.method === 'ov/init') return { ok: true, result: { ok: true, revision: 1 } };
+                if (req.method === 'ov/hydrate') return { ok: true, result: { ok: true } };
+                if (req.method === 'ov/probe-health') return { ok: true, result: { ok: true, status: 200 } };
+                if (req.method === 'ov/record-recall-audit') return { ok: true, result: { ok: true } };
+                if (req.method === 'ov/host-event') return { ok: true, result: { ok: true } };
+                if (req.method === 'ov/recall-user-message') {
+                  const raw = String(req.params?.text || '');
+                  const rewritten = `${raw}\n\n---\n[OpenViking 参考资料]\n- [viking://user/default/memories/demo.md] 命中测试记忆\n[以上为 OpenViking 自动召回参考资料]`;
+                  return {
+                    ok: true,
+                    result: {
+                      action: 'rewrite',
+                      mode: req.params?.mode || 'inline',
+                      text: rewritten,
+                      audit: { ts: Date.now(), sessionId: req.params.sessionId, trigger: 'will-user-message', items: [] },
+                    },
+                  };
+                }
+                if (req.method === 'ov/recall-context') {
+                  return {
+                    ok: true,
+                    result: {
+                      action: 'context',
+                      blocks: [{ id: 'openviking-memory', text: '<openviking-context>ctx</openviking-context>' }],
+                      audit: { ts: Date.now(), sessionId: req.params.sessionId, trigger: 'will-compose-context', items: [] },
+                    },
+                  };
+                }
+                return { ok: true, result: {} };
+              },
+            },
+          },
+        };
+        vm.runInNewContext(recallPolicyCode + '\n' + mainCode, sandbox, { filename: 'main.js' });
+        return { hostHandler, sent, rpcCalls, settings };
+      }
+
+      const inst1 = bootMainWithDb({ userRecallMode: 'inline' });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 1. Historical session with prior will-compose-context audit yields on first turn immediately
+      await inst1.hostHandler({
+        type: 'event', name: 'will-user-message', hookId: 'um-legacy-1',
+        deadline: Date.now() + 2800,
+        data: { sessionId: 'sess-legacy-compose', text: '继续上次的工作' },
+      });
+      assert.equal(inst1.sent.find((m) => m.hookId === 'um-legacy-1').action, 'allow');
+      assert.equal(inst1.rpcCalls.filter((c) => c.method === 'ov/recall-user-message').length, 0);
+
+      // 2. New session without Task Plugin rewrites via will-user-message
+      await inst1.hostHandler({
+        type: 'event', name: 'will-user-message', hookId: 'um-new-1',
+        deadline: Date.now() + 2800,
+        data: { sessionId: 'sess-new', text: '查看上次架构结论' },
+      });
+      const vNew1 = inst1.sent.find((m) => m.hookId === 'um-new-1');
+      assert.equal(vNew1.action, 'rewrite');
+      assert.match(vNew1.text, /\[OpenViking 参考资料\]/);
+
+      // 3. Same turn: user just checked Task Plugin so will-compose-context fires -> deduplicates without calling ov/recall-context and persists seen=1
+      const ctxCallsBefore = inst1.rpcCalls.filter((c) => c.method === 'ov/recall-context').length;
+      await inst1.hostHandler({
+        type: 'event', name: 'will-compose-context', hookId: 'cc-new-1',
+        deadline: Date.now() + 1800,
+        data: { sessionId: 'sess-new', text: vNew1.text },
+      });
+      assert.equal(inst1.sent.find((m) => m.hookId === 'cc-new-1').action, 'allow');
+      assert.equal(inst1.rpcCalls.filter((c) => c.method === 'ov/recall-context').length, ctxCallsBefore);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(composeTable.get('sess-new')?.seen, 1);
+
+      // 4. Turn 2 on sess-new: will-user-message automatically yields to will-compose-context
+      await inst1.hostHandler({
+        type: 'event', name: 'will-user-message', hookId: 'um-new-2',
+        deadline: Date.now() + 2800,
+        data: { sessionId: 'sess-new', text: '继续追问细节' },
+      });
+      assert.equal(inst1.sent.find((m) => m.hookId === 'um-new-2').action, 'allow');
+
+      await inst1.hostHandler({
+        type: 'event', name: 'will-compose-context', hookId: 'cc-new-2',
+        deadline: Date.now() + 1800,
+        data: { sessionId: 'sess-new', text: '继续追问细节' },
+      });
+      assert.equal(inst1.sent.find((m) => m.hookId === 'cc-new-2').action, 'context');
+
+      // 5. Slash command on sess-new must NOT trigger false self-heal
+      await inst1.hostHandler({
+        type: 'event', name: 'will-user-message', hookId: 'um-slash',
+        deadline: Date.now() + 2800,
+        data: { sessionId: 'sess-new', text: '/compact' },
+      });
+      await inst1.hostHandler({ type: 'event', name: 'did-turn-end', data: { sessionId: 'sess-new' } });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(composeTable.get('sess-new')?.seen, 1, 'slash command must not clear composeContextSessions');
+
+      // 6. Turn 3: user unchecks Task Plugin -> will-user-message yields once, no will-compose-context arrives, did-turn-end self-heals (seen=0)
+      await inst1.hostHandler({
+        type: 'event', name: 'will-user-message', hookId: 'um-new-3',
+        deadline: Date.now() + 2800,
+        data: { sessionId: 'sess-new', text: '取消勾选后的第一条' },
+      });
+      assert.equal(inst1.sent.find((m) => m.hookId === 'um-new-3').action, 'allow');
+      await inst1.hostHandler({ type: 'event', name: 'did-turn-end', data: { sessionId: 'sess-new' } });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(composeTable.get('sess-new')?.seen, 0, 'did-turn-end without will-compose-context must self-heal seen=0');
+
+      // 7. Turn 4 after restart: explicit seen=0 in SQLite stays healed and resumes will-user-message immediately
+      historicalAudits.push({ sessionId: 'sess-new', trigger: 'will-compose-context', ts: Date.now() - 1000, items: [] });
+      const inst2 = bootMainWithDb({ userRecallMode: 'inline' });
+      await new Promise((r) => setTimeout(r, 40));
+      await inst2.hostHandler({
+        type: 'event', name: 'will-user-message', hookId: 'um-new-4',
+        deadline: Date.now() + 2800,
+        data: { sessionId: 'sess-new', text: '重启后恢复新对话自动召回' },
+      });
+      assert.equal(inst2.sent.find((m) => m.hookId === 'um-new-4').action, 'rewrite');
+
+      // 8. settings.js loads, previews, and persists user_message_recall_mode
+      const settingsJs = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.js'), 'utf8');
+      const kv = { endpoint: 'http://127.0.0.1:1933', user_message_recall_mode: 'pointer' };
+      const els = new Map();
+      const mkEl = () => ({ value: '', checked: false, hidden: false, textContent: '', className: '', disabled: false, style: {}, classList: { add() {}, remove() {} }, addEventListener() {}, appendChild() {}, getBoundingClientRect: () => ({ right: 100 }), scrollHeight: 0, clientHeight: 100 });
+      const getEl = (id) => { if (!els.has(id)) els.set(id, mkEl()); return els.get(id); };
+      const umRadios = ['off', 'inline', 'pointer'].map((val) => {
+        const listeners = [];
+        return { ...mkEl(), value: val, checked: val === 'off', addEventListener: (ev, fn) => { if (ev === 'change') listeners.push(fn); }, _fireChange: () => listeners.forEach((fn) => fn()) };
+      });
+      const settingsSandbox = {
+        console, Date, Math, JSON, URL, Promise, Map, Set, Uint32Array, setTimeout, clearTimeout, requestAnimationFrame: () => {},
+        crypto: { getRandomValues: (a) => a },
+        fetch: async (url, init) => {
+          if (url === '/kv' && init?.method === 'PUT') {
+            Object.assign(kv, JSON.parse(init.body));
+            return { ok: true, json: async () => kv };
+          }
+          if (url === '/kv') return { ok: true, json: async () => ({ ...kv }) };
+          return { ok: true, json: async () => [] };
+        },
+        document: {
+          getElementById: getEl,
+          createElement: () => mkEl(),
+          querySelectorAll: (sel) => (sel === 'input[name="user-message-recall-mode"]' ? umRadios : []),
+          querySelector: (sel) => (sel === 'input[name="user-message-recall-mode"]:checked' ? umRadios.find((r) => r.checked) || null : null),
+        },
+      };
+      vm.runInNewContext(recallPolicyCode + '\n' + settingsJs, settingsSandbox, { filename: 'settings.js' });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(umRadios.find((r) => r.checked)?.value, 'pointer');
+      assert.equal(getEl('user-message-recall-example').hidden, false);
+      assert.match(getEl('user-message-recall-example').textContent, /viking:\/\/ov\/recalled\//);
+
+      umRadios.forEach((r) => { r.checked = r.value === 'inline'; });
+      umRadios.find((r) => r.value === 'inline')._fireChange();
+      assert.match(getEl('user-message-recall-example').textContent, /\[OpenViking 参考资料\]/);
+      await getEl('save-kv').onclick();
+      assert.equal(kv.user_message_recall_mode, 'inline');
+
+      // 9. Manifest & docs check: hook declared, setting defaults to off, all docs document modes, examples, workflow, and impact
+      const ghost = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
+      assert.ok(ghost.subscribe.hooks.includes('will-user-message'));
+      const umSetting = ghost.mcpApps.host.settings.find((s) => s.id === 'user_message_recall_mode');
+      assert.ok(umSetting);
+      assert.equal(umSetting.default, 'off');
+      assert.deepEqual(umSetting.options.map((o) => o.value), ['off', 'inline', 'pointer']);
+
+      for (const docPath of [
+        path.join(PLUGIN_DIR, '..', 'README.md'),
+        path.join(PLUGIN_DIR, '..', 'README.en.md'),
+        path.join(PLUGIN_DIR, 'README.zh-CN.md'),
+        path.join(PLUGIN_DIR, 'README.md'),
+      ]) {
+        const text = fs.readFileSync(docPath, 'utf8');
+        assert.match(text, /user_message_recall_mode/);
+        assert.match(text, /will-user-message/);
+        assert.match(text, /\[OpenViking 参考资料\]/);
+        assert.match(text, /viking:\/\/ov\/recalled\//);
+      }
+      const manualText = fs.readFileSync(path.join(PLUGIN_DIR, 'manual', 'openviking-guide', 'MANUAL.md'), 'utf8');
+      assert.match(manualText, /viking:\/\/ov\/recalled\//);
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

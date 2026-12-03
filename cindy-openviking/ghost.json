@@ -250,12 +250,12 @@
   ],
   "subscribe": {
     "topics": ["message", "task-state", "turn", "session", "native-recovery"],
-    "hooks": ["will-compose-context", "will-search-memory", "will-tool-call", "did-tool-result", "will-assistant-message"]
+    "hooks": ["will-user-message", "will-compose-context", "will-search-memory", "will-tool-call", "did-tool-result", "will-assistant-message"]
   },
   "systemPrompt": [
     {
       "id": "openviking-core-rules",
-      "text": "When <openviking-context> is present in the turn context, use its recalled memories and <available-skills> first. Never pass viking:// URIs to local file tools (Read/Grep/Glob); always use ov_read, ov_search, ov_remember, or call_tool instead.",
+      "text": "When <openviking-context> or an OpenViking inline recall block is present in the turn context, use its recalled memories and <available-skills> first. If a message includes a viking://ov/recalled/<id> pointer, call ov_read with that URI when prior context is needed. Never pass viking:// URIs to local file tools (Read/Grep/Glob); always use ov_read, ov_search, ov_remember, or call_tool instead.",
       "order": 100,
       "scope": "selected-task",
       "agentKinds": ["cc", "codex", "pi"]
@@ -448,6 +448,18 @@
           "title": "为已选中插件的任务启用自动召回",
           "type": "boolean",
           "default": true
+        },
+        {
+          "id": "user_message_recall_mode",
+          "title": "新对话自动召回（无需逐对话勾选任务插件，会附在用户消息中）",
+          "description": "默认关闭。开启后，在未勾选「任务插件」的普通主会话发消息前自动召回并改写用户消息正文（会显示在气泡并写入聊天记录）；勾选任务插件后自动让位给无痕上下文注入，取消勾选后自动恢复；自动采集时会自动剥离附加内容不回流污染记忆。",
+          "type": "string",
+          "default": "off",
+          "options": [
+            { "label": "关闭（仅对勾选任务插件的对话无痕注入）", "value": "off" },
+            { "label": "附加精简参考资料（推荐 · 首轮直达模型）", "value": "inline" },
+            { "label": "仅附一行预召回指针（气泡不显示条目，模型按需 ov_read 读取）", "value": "pointer" }
+          ]
         },
         {
           "id": "capture_enabled",

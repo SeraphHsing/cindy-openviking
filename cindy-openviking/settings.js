@@ -10,6 +10,46 @@
 
   const $ = (id) => document.getElementById(id);
 
+  const USER_MESSAGE_RECALL_META = {
+    off: {
+      desc: '不改写用户消息气泡，只对在「任务插件」中勾选了 OpenViking 的会话无痕注入上下文。',
+      example: '',
+    },
+    inline: {
+      desc: '发消息前通过 will-user-message 自动检索，把命中摘要附在消息末尾（会进入气泡与聊天记录；超 14 行宿主自动折叠；勾选任务插件后自动让位给无痕注入；采集时自动剥离不回流）。',
+      example: [
+        '示例（用户气泡实际显示）：',
+        '帮我看看上次我们定下来的 OpenViking 召回回退策略是什么？',
+        '',
+        '---',
+        '[OpenViking 参考资料]',
+        '- [viking://~/memories/preferences/recall-policy.md] 默认采用 mcp 档位，超时或失败时提示模型按需调用 ov_search / ov_read。',
+        '[以上为 OpenViking 自动召回参考资料]',
+      ].join('\n'),
+    },
+    pointer: {
+      desc: '发消息前提前检索并将完整结果暂存插件内存（5 分钟有效），气泡只附一行指针不显示具体条目；模型需多 1 轮调用 ov_read 零延迟取回；勾选任务插件后自动让位给无痕注入；采集时自动剥离。',
+      example: [
+        '示例（用户气泡实际显示）：',
+        '帮我看看上次我们定下来的 OpenViking 召回回退策略是什么？',
+        '',
+        '[OpenViking · 已预召回 2 条记忆，如需参考请用 ov_read 读取 viking://ov/recalled/a1b2c3d4]',
+      ].join('\n'),
+    },
+  };
+
+  function updateUserMessageRecallPreview(modeValue) {
+    const mode = normalizeUserMessageRecallMode(modeValue);
+    const meta = USER_MESSAGE_RECALL_META[mode] || USER_MESSAGE_RECALL_META.off;
+    const descEl = $('user-message-recall-desc');
+    const exEl = $('user-message-recall-example');
+    if (descEl) descEl.textContent = meta.desc;
+    if (exEl) {
+      exEl.textContent = meta.example;
+      exEl.hidden = !meta.example;
+    }
+  }
+
   function setStatus(text, kind) {
     const el = $('status');
     el.textContent = text || '';
@@ -139,6 +179,15 @@
           radio.checked = radio.value === fallbackMode;
         }
       }
+      const userMessageRecallMode = normalizeUserMessageRecallMode(
+        cfg.user_message_recall_mode ?? cfg.userMessageRecallMode,
+      );
+      if (typeof document.querySelectorAll === 'function') {
+        for (const radio of document.querySelectorAll('input[name="user-message-recall-mode"]')) {
+          radio.checked = radio.value === userMessageRecallMode;
+        }
+      }
+      updateUserMessageRecallPreview(userMessageRecallMode);
       const mode = typeof cfg.footer_mode === 'string' && ['inline', 'native', 'off'].includes(cfg.footer_mode)
         ? cfg.footer_mode
         : (cfg.native_footer === false ? 'off' : 'inline');
@@ -377,6 +426,10 @@
         ? document.querySelector('input[name="recall-fallback-mode"]:checked')
         : null;
       const recallFallbackMode = normalizeRecallFallbackMode(checkedFallbackRadio?.value);
+      const checkedUserMsgRecallRadio = typeof document.querySelector === 'function'
+        ? document.querySelector('input[name="user-message-recall-mode"]:checked')
+        : null;
+      const userMessageRecallMode = normalizeUserMessageRecallMode(checkedUserMsgRecallRadio?.value);
       await saveKvPatch({
         endpoint: $('endpoint').value.trim() || DEFAULT_ENDPOINT,
         account: $('account').value.trim(),
@@ -384,6 +437,7 @@
         send_identity_headers: $('send-identity').checked,
         recall_rewrite: $('recall-rewrite').checked,
         recall_fallback_mode: recallFallbackMode,
+        user_message_recall_mode: userMessageRecallMode,
         footer_mode: footerMode,
         native_footer: footerMode === 'native',
         show_nav_status: $('show-nav-status') ? $('show-nav-status').checked : true,
@@ -424,6 +478,15 @@
     if (distanceFromEdge >= 0 && distanceFromEdge <= 12) showScrollbar();
   }, { passive: true });
   requestAnimationFrame(showScrollbar);
+
+  if (typeof document.querySelectorAll === 'function') {
+    for (const radio of document.querySelectorAll('input[name="user-message-recall-mode"]')) {
+      radio.addEventListener('change', () => {
+        if (radio.checked) updateUserMessageRecallPreview(radio.value);
+      });
+    }
+  }
+  updateUserMessageRecallPreview('off');
 
   void ensureAwake().then(requestStatusPageInfo);
   void Promise.all([loadKv(), loadSecrets(), loadConnections()]);

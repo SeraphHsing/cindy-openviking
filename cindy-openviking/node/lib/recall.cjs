@@ -1,11 +1,17 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const {
+  INLINE_RECALL_DEFAULT_MAX_CHARS,
+  RECALLED_POINTER_URI_PREFIX,
   normalizeRecallFallbackMode,
+  normalizeUserMessageRecallMode,
   getSearchTailSafetyMs,
   planPrimarySearchBudget,
   compactRecallQuery,
   formatMcpFallbackBlock,
+  appendInlineRecall,
+  stripInlineRecall,
 } = require('../../recall-policy.js');
 
 const { connectionScope, parseListSetting } = require('./config.cjs');
@@ -35,6 +41,9 @@ const FRESH_EXACT_CACHE_TTL_MS = 60 * 1000;
 const FRESH_EXACT_REVALIDATE_BUDGET_MS = 300;
 const SESSION_RECENT_CACHE_TTL_MS = 30 * 60 * 1000;
 const RECALL_CACHE_MAX_ENTRIES = 64;
+const PRE_RECALLED_TTL_MS = 5 * 60 * 1000;
+const PRE_RECALLED_MAX_ENTRIES = 64;
+const USER_MESSAGE_SLASH_COMMAND_RE = /^\/[a-z0-9_-]{1,64}\b/i;
 const CINDY_MAX_CONTEXT_CHARS = 28000; // safe margin below Cindy's 32768 JSON wrapper cap
 const CINDY_MAX_MEMORY_CHARS = 30000;
 const CODING_QUOTA_WEIGHTS = {
@@ -827,6 +836,7 @@ class RecallManager {
   constructor(prewarmManager) {
     this.prewarm = prewarmManager || new PrewarmManager();
     this.resultCache = new Map();
+    this.preRecalledSnapshots = new Map();
     this.bgWarmInFlight = new Set();
     this.peerScopeUnsupportedScopes = new Set();
     this.getCompiledQueryFiltersFromList = createMemoizedFilterCompiler();
@@ -1018,8 +1028,77 @@ class RecallManager {
     if (!authRejected(reply)) return false;
     const scope = connectionScope(cfg);
     for (const key of this.resultCache.keys()) if (key.startsWith(scope + ':')) this.resultCache.delete(key);
+    for (const [token, snap] of this.preRecalledSnapshots.entries()) {
+      if (!scope || snap.scope === scope) this.preRecalledSnapshots.delete(token);
+    }
     this.prewarm.invalidateScope(scope);
     return true;
+  }
+
+  putPreRecalledSnapshot({ sessionId = '', scope = '', items = [], body = '', count = 0 } = {}) {
+    const now = Date.now();
+    for (const [key, entry] of this.preRecalledSnapshots.entries()) {
+      if (entry.expiresAt <= now) this.preRecalledSnapshots.delete(key);
+    }
+    while (this.preRecalledSnapshots.size >= PRE_RECALLED_MAX_ENTRIES) {
+      const oldest = this.preRecalledSnapshots.keys().next().value;
+      if (!oldest) break;
+      this.preRecalledSnapshots.delete(oldest);
+    }
+    const token = crypto.randomBytes(4).toString('hex');
+    const uris = Array.isArray(items)
+      ? items.map((it) => String(it?.uri || '').trim()).filter(Boolean)
+      : [];
+    this.preRecalledSnapshots.set(token, {
+      token,
+      sessionId: String(sessionId || ''),
+      scope: String(scope || ''),
+      uris,
+      body: String(body || ''),
+      count: Math.max(1, Number(count) || uris.length || 1),
+      createdAt: now,
+      expiresAt: now + PRE_RECALLED_TTL_MS,
+    });
+    return token;
+  }
+
+  getPreRecalledSnapshot(token, scope = '') {
+    const key = String(token || '').trim();
+    if (!key) return null;
+    const entry = this.preRecalledSnapshots.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      this.preRecalledSnapshots.delete(key);
+      return null;
+    }
+    if (scope && entry.scope && entry.scope !== scope) return null;
+    return entry;
+  }
+
+  formatInlineMemoryBody(renderedText, items = [], { maxItemChars = 280, maxTotalChars = 12000 } = {}) {
+    const lines = [];
+    if (Array.isArray(items) && items.length > 0) {
+      for (const it of items) {
+        if (!it || typeof it !== 'object') continue;
+        const uri = String(it.uri || '').trim();
+        const rawText = String(it.abstract || it.overview || it.text || it.content || '').replace(/\s+/g, ' ').trim();
+        const clipped = rawText.length > maxItemChars ? rawText.slice(0, maxItemChars - 1).trimEnd() + '…' : rawText;
+        const line = uri && clipped ? `- [${uri}] ${clipped}` : (clipped ? `- ${clipped}` : (uri ? `- [${uri}]` : ''));
+        if (line) lines.push(line);
+      }
+    }
+    let body = lines.join('\n').trim();
+    if (!body && renderedText) {
+      body = sanitizeWrapperTags(String(renderedText))
+        .replace(/<\/?(?:openviking-context|relevant-memor(?:y|ies)|memory)\b[^>]*>/gi, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    }
+    if (!body) return '';
+    if (body.length > maxTotalChars) {
+      body = body.slice(0, Math.max(0, maxTotalChars - 18)).trimEnd() + '\n... [已按预算截断]';
+    }
+    return body;
   }
 
   formatContextBlock(renderedText, items = [], maxChars = 12000) {
@@ -1060,6 +1139,7 @@ class RecallManager {
     workdir = '',
     budgetMs = 1500,
     recordAudit = true,
+    _inlineOnly = false,
     hasUploadedSessionMessages = true,
     prewarmDeferMs = PREWARM_DEFER_AFTER_RECALL_MS,
   } = {}) {
@@ -1075,7 +1155,7 @@ class RecallManager {
     if (typeof this.prewarm.pauseScheduledRefreshes === 'function') {
       this.prewarm.pauseScheduledRefreshes();
     }
-    const prewarmEntry = typeof this.prewarm.getSnapshot === 'function'
+    const prewarmEntry = _inlineOnly ? null : typeof this.prewarm.getSnapshot === 'function'
       ? this.prewarm.getSnapshot(cfg, peerId)
       : this.prewarm.getFreshOrTrigger(cfg, peerId);
     let authInvalidated = false;
@@ -1104,7 +1184,7 @@ class RecallManager {
     const recallCharCap = Math.max(1500, hardLimit - prewarmChars - 300);
 
     const fallbackMode = normalizeRecallFallbackMode(cfg?.recallFallbackMode);
-    const useCacheFallback = fallbackMode === 'cache';
+    const useCacheFallback = !_inlineOnly && fallbackMode === 'cache';
     const cacheKey = this.buildSearchCacheKey(cfg, ovSessionId, peerId, query);
     const scope = connectionScope(cfg);
     const peerScope = cfg.recallPeerScope === 'actor' ? 'actor' : 'all';
@@ -1324,7 +1404,7 @@ class RecallManager {
       totalChars += memBlockText.length;
     }
 
-    if (fallbackUsed === 'mcp-fallback' || fallbackUsed === 'mcp-only') {
+    if (!_inlineOnly && (fallbackUsed === 'mcp-fallback' || fallbackUsed === 'mcp-only')) {
       const mcpHintText = formatMcpFallbackBlock({
         reason: mcpFallbackReason || 'timeout',
         hasProfile: Boolean(prewarmEntry && prewarmEntry.blockText),
@@ -1411,11 +1491,25 @@ class RecallManager {
 
     if (recordAudit) this.storeAudit(audit);
 
-    return {
+    const out = {
       action: blocks.length > 0 ? 'context' : 'allow',
       blocks,
       audit,
     };
+    if (_inlineOnly) {
+      out._raw = {
+        renderedText,
+        items,
+        source,
+        fallbackUsed,
+        rewriteState,
+        errorMsg,
+        keywords,
+        rewrittenQuery,
+        startedAt,
+      };
+    }
+    return out;
     } catch (err) {
       if (err === AUTH_INVALIDATED) return { action: 'allow', blocks: [], audit: null };
       throw err;
@@ -1426,7 +1520,7 @@ class RecallManager {
         if (typeof this.prewarm.resumeScheduledRefreshes === 'function') {
           this.prewarm.resumeScheduledRefreshes(prewarmDeferMs);
         }
-        if (!authInvalidated && typeof this.prewarm.scheduleRefreshIfStale === 'function') {
+        if (!_inlineOnly && !authInvalidated && typeof this.prewarm.scheduleRefreshIfStale === 'function') {
           this.prewarm.scheduleRefreshIfStale(cfg, peerId, { delayMs: prewarmDeferMs });
         }
       };
@@ -1442,6 +1536,138 @@ class RecallManager {
         schedulePostRecallPrewarm();
       }
     }
+  }
+
+  /**
+   * Bounded pre-send recall handler for Cindy `will-user-message`.
+   * Reuses recallForContext search pipeline with no prewarm, no 6h cache fallback, and no MCP fallback block.
+   */
+  async recallForUserMessage({ cfg, sessionId = '', ovSessionId = '', text = '', peerId = '', engine = '', workdir = '', budgetMs = 1800, mode = '', recordAudit = true } = {}) {
+    const effectiveMode = normalizeUserMessageRecallMode(mode || cfg?.userMessageRecallMode);
+    if (effectiveMode === 'off') {
+      return { action: 'allow', text: '', audit: null };
+    }
+    const scope = connectionScope(cfg);
+    if (!cfg?.enabled || !cfg.recallEnabled || !scope) {
+      return { action: 'allow', text: '', audit: null };
+    }
+    if (isBypassed(cfg, { sessionId, engine, workdir })) {
+      return { action: 'allow', text: '', audit: null };
+    }
+    if (normalizeRecallFallbackMode(cfg?.recallFallbackMode) === 'mcp-only') {
+      return { action: 'allow', text: '', audit: null };
+    }
+
+    const baseText = stripInlineRecall(text);
+    if (!baseText || baseText.length < 2 || USER_MESSAGE_SLASH_COMMAND_RE.test(baseText) || isAckOrFillerQuery(baseText)) {
+      return { action: 'allow', text: '', audit: null };
+    }
+
+    const ctxRes = await this.recallForContext({
+      cfg,
+      sessionId,
+      ovSessionId,
+      text: baseText,
+      peerId,
+      engine,
+      workdir,
+      budgetMs,
+      recordAudit: false,
+      _inlineOnly: true,
+    });
+    const raw = ctxRes?._raw;
+    if (!raw || raw.source === 'none' || raw.rewriteState === 'no_relevant') {
+      return { action: 'allow', text: '', audit: null };
+    }
+
+    const items = Array.isArray(raw.items) ? raw.items : [];
+    const inlineBody = this.formatInlineMemoryBody(raw.renderedText, items);
+    if (!inlineBody) {
+      return { action: 'allow', text: '', audit: null };
+    }
+    const hitCount = items.length > 0 ? items.length : 1;
+
+    if (effectiveMode === 'pointer') {
+      const snapshotBody = this.formatInlineMemoryBody(raw.renderedText, items, { maxItemChars: 800, maxTotalChars: 12000 }) || inlineBody;
+      const token = this.putPreRecalledSnapshot({ sessionId, scope, items, body: snapshotBody, count: hitCount });
+      const appended = appendInlineRecall(baseText, { mode: 'pointer', count: hitCount, token });
+      if (!appended) {
+        this.preRecalledSnapshots.delete(token);
+        return { action: 'allow', text: '', audit: null };
+      }
+      const pointerUri = RECALLED_POINTER_URI_PREFIX + token;
+      const auditItems = (ctxRes.audit?.items || []).map((item) => ({ ...item, injection: 'submitted' }));
+      const audit = {
+        ...(ctxRes.audit || {}),
+        ts: Date.now(),
+        startedAt: raw.startedAt || Date.now(),
+        sessionId,
+        ovSessionId,
+        peerId,
+        trigger: 'will-user-message',
+        deliveryMode: 'pointer',
+        pointerUri,
+        triggerReason: `新对话自动召回（预召回指针）：已缓存 ${hitCount} 条记忆，模型可经 ov_read(${pointerUri}) 读取`,
+        count: auditItems.length || hitCount,
+        blockChars: appended.block.length,
+        estimatedTokens: estimateTokens(appended.block),
+        hasProfile: false,
+        memoryDelivered: true,
+        queryPreview: baseText.slice(0, 140),
+        items: auditItems,
+      };
+      if (recordAudit) this.storeAudit(audit);
+      return {
+        action: 'rewrite',
+        text: appended.text,
+        block: appended.block,
+        mode: 'pointer',
+        pointerUri,
+        audit,
+      };
+    }
+
+    const maxBlockChars = Math.min(INLINE_RECALL_DEFAULT_MAX_CHARS, Number(cfg.recallMaxContentChars) || INLINE_RECALL_DEFAULT_MAX_CHARS);
+    const appended = appendInlineRecall(baseText, { mode: 'inline', body: inlineBody, maxBlockChars });
+    if (!appended) {
+      return { action: 'allow', text: '', audit: null };
+    }
+    const truncated = appended.block.includes('... [已按预算截断]');
+    const auditItems = (ctxRes.audit?.items || []).map((item) => {
+      let injection = 'submitted';
+      if (truncated && item.uri && !mentionsUri(appended.block, item.uri)) {
+        const snippet = String(item.preview || '').trim().slice(0, 24);
+        injection = snippet.length >= 6 && appended.block.includes(snippet) ? 'submitted' : 'budget';
+      }
+      return { ...item, injection };
+    });
+    const deliveredCount = auditItems.filter((item) => item.injection === 'submitted').length || hitCount;
+    const audit = {
+      ...(ctxRes.audit || {}),
+      ts: Date.now(),
+      startedAt: raw.startedAt || Date.now(),
+      sessionId,
+      ovSessionId,
+      peerId,
+      trigger: 'will-user-message',
+      deliveryMode: 'inline',
+      triggerReason: `新对话自动召回（消息附加）：已附加 ${deliveredCount} 条参考资料`,
+      count: auditItems.length || deliveredCount,
+      blockChars: appended.block.length,
+      estimatedTokens: estimateTokens(appended.block),
+      hasProfile: false,
+      memoryDelivered: true,
+      queryPreview: baseText.slice(0, 140),
+      items: auditItems,
+    };
+    if (recordAudit) this.storeAudit(audit);
+    return {
+      action: 'rewrite',
+      text: appended.text,
+      block: appended.block,
+      mode: 'inline',
+      audit,
+    };
   }
 
   /**

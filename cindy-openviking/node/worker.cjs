@@ -2,6 +2,7 @@
 
 const readline = require('node:readline');
 const { randomUUID } = require('node:crypto');
+const { hasInlineRecall, parseRecalledPointerUri } = require('../recall-policy.js');
 const { connectionScope, normalizeConfig, normalizeEndpoint } = require('./lib/config.cjs');
 const { getHealth, getSystemStatus, setRemoteActivityListener } = require('./lib/ov-http.cjs');
 const { repositoryAction } = require('./lib/repository.cjs');
@@ -815,6 +816,27 @@ async function executeStartupRead(args, actorPeerId, cfg) {
     return { isError: true, content: [{ type: 'text', text: 'ov_read 需要合法的 viking:// URI。' }] };
   }
 
+  const recalledToken = parseRecalledPointerUri(uri);
+  if (recalledToken) {
+    const snap = recallManager.getPreRecalledSnapshot(recalledToken, connectionScope(cfg));
+    if (!snap) {
+      return {
+        isError: false,
+        content: [{ type: 'text', text: '该预召回缓存已过期或已清理，请改用 ov_search 直接检索相关记忆。' }],
+      };
+    }
+    const text = [
+      `[OpenViking 预召回参考资料（共 ${snap.count} 条）]`,
+      '以下为本轮发前预召回的记忆摘要；如需查看某条目的完整正文，请对具体 viking:// 路径再次调用 ov_read。',
+      snap.body,
+    ].join('\n');
+    return {
+      isError: false,
+      content: [{ type: 'text', text }],
+      _recalledUris: snap.uris,
+    };
+  }
+
   try {
     if (mode === 'list' || mode === 'tree') {
       const payload = { uri };
@@ -917,7 +939,14 @@ async function handleModelToolCall(params, cfg) {
     const audit = cindySessionId ? recallManager.getAudit(cindySessionId) : null;
     const result = await executeStartupRead(args, actorPeer.peerId, cfg);
     if (!result.isError && String(args.mode || 'read').toLowerCase() === 'read') {
-      observeRecallReferences(audit, 'read', [String(args.uri || '').trim()]);
+      const observedUris = Array.isArray(result._recalledUris) && result._recalledUris.length > 0
+        ? result._recalledUris
+        : [String(args.uri || '').trim()];
+      observeRecallReferences(audit, 'read', observedUris);
+    }
+    if (result && Object.prototype.hasOwnProperty.call(result, '_recalledUris')) {
+      const { _recalledUris: _ignored, ...cleanResult } = result;
+      return cleanResult;
     }
     return result;
   }
@@ -1473,7 +1502,87 @@ async function handleRequest(request) {
     return await probeHealth();
   }
 
+  if (method === 'ov/recall-user-message') {
+    return await runWithWorking(async () => {
+      const enteredAt = Date.now();
+      const cfg = currentConfig;
+      const sessionId = String(params.sessionId || '').trim();
+      turnToolUsage.delete(sessionId);
+      pendingAssistantFooterMsg.delete(sessionId);
+      lastComputedFooterBySession.delete(sessionId);
+      let deferredRemoteEvent = null;
+      if (sessionId) {
+        recordInteractiveActivity(sessionId, 'recall', { running: true, workdir: params.workdir || '', notifyRemote: false });
+        deferredRemoteEvent = {
+          kind: lastInteractiveActivity.kind,
+          sessionId,
+          interactive: true,
+          interactiveAt: lastInteractiveActivity.at,
+          running: lastInteractiveActivity.running,
+          workdir: lastInteractiveActivity.workdir,
+          title: lastInteractiveActivity.title,
+          revision: panelRevision(),
+        };
+      }
+      if (sessionId && getSessionPolicy(sessionId).recallEnabled === false) {
+        if (deferredRemoteEvent) setImmediate(() => notifyHost('ov/remote-event', deferredRemoteEvent));
+        return { action: 'allow', text: '', audit: null };
+      }
+      const st = captureManager.getSessionState(cfg, sessionId);
+      const workdir = String(params.workdir || st?.workdir || '').trim();
+      const peer = resolveWorkspacePeer(workdir, Boolean(params.workdir) && params.workdirIsLocal === true);
+      const effectiveBudgetMs = resolveEffectiveBudgetMs(params, enteredAt, 1800);
+      const result = await recallManager.recallForUserMessage({
+        cfg,
+        sessionId,
+        ovSessionId: ovSessionIdFromCindy(sessionId),
+        text: params.text || '',
+        peerId: peer.peerId,
+        engine: st?.engine || '',
+        workdir,
+        budgetMs: effectiveBudgetMs,
+        mode: params.mode || cfg.userMessageRecallMode,
+        recordAudit: false,
+      });
+      if (cfg !== currentConfig) return { action: 'allow', text: '', audit: null };
+      let deferredStatus = null;
+      if (result.audit) {
+        result.audit.scope = connectionScope(cfg);
+        const prevHealth = lastHealthSnapshot;
+        const currentEndpoint = normalizeEndpoint(currentConfig.endpoint);
+        const hadHealthy = prevHealth?.ok === true && normalizeEndpoint(prevHealth.endpoint) === currentEndpoint;
+        if (!hadHealthy) {
+          lastHealthSnapshot = {
+            ok: !result.audit.error,
+            endpoint: currentConfig.endpoint,
+            status: result.audit.error ? 0 : 200,
+            latencyMs: result.audit.latencyMs,
+            checkedAt: Date.now(),
+            error: result.audit.error || '',
+          };
+        }
+        const healthChanged =
+          !prevHealth ||
+          prevHealth.ok !== lastHealthSnapshot.ok ||
+          prevHealth.status !== lastHealthSnapshot.status ||
+          prevHealth.error !== lastHealthSnapshot.error ||
+          normalizeEndpoint(prevHealth.endpoint) !== normalizeEndpoint(lastHealthSnapshot.endpoint);
+        deferredStatus = { snapshot: lastHealthSnapshot, panelChanged: healthChanged };
+      }
+      if (deferredRemoteEvent || deferredStatus) {
+        setImmediate(() => {
+          if (deferredRemoteEvent) notifyHost('ov/remote-event', deferredRemoteEvent);
+          if (deferredStatus) emitStatusSummary(deferredStatus.snapshot, { panelChanged: deferredStatus.panelChanged });
+        });
+      }
+      return result;
+    });
+  }
+
   if (method === 'ov/recall-context') {
+    if (hasInlineRecall(params.text || '')) {
+      return { action: 'allow', blocks: [], audit: null };
+    }
     return await runWithWorking(async () => {
       const enteredAt = Date.now();
       const cfg = currentConfig;

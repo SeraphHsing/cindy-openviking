@@ -56,6 +56,107 @@ function compactRecallQuery(query, maxChars = RECALL_QUERY_MAX_CHARS) {
   return `${clean.slice(0, headLen).trimEnd()}${sep}${clean.slice(clean.length - tailLen).trimStart()}`;
 }
 
+function normalizeUserMessageRecallMode(value) {
+  const mode = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return ['off', 'inline', 'pointer'].includes(mode) ? mode : 'off';
+}
+
+var USER_MESSAGE_REWRITE_MAX_CHARS = 15800;
+var INLINE_RECALL_DEFAULT_MAX_CHARS = 4000;
+var INLINE_RECALL_MIN_BUDGET_CHARS = 400;
+var RECALLED_POINTER_URI_PREFIX = 'viking://ov/recalled/';
+var INLINE_RECALL_HEADER = '---\n[OpenViking 参考资料]';
+var INLINE_RECALL_FOOTER = '[以上为 OpenViking 自动召回参考资料]';
+var INLINE_RECALL_BLOCK_RE = /\n*---\n\[OpenViking 参考资料\]\n[\s\S]*?\n\[以上为 OpenViking 自动召回参考资料\]/g;
+var POINTER_RECALL_LINE_RE = /\n*\[OpenViking · 已预召回 \d+ 条记忆，如需参考请用 ov_read 读取 viking:\/\/ov\/recalled\/[a-z0-9_-]+\]/gi;
+var RECALLED_POINTER_URI_RE = /^viking:\/\/ov\/recalled\/([a-z0-9_-]{4,64})$/i;
+
+function parseRecalledPointerUri(uri) {
+  const match = String(uri || '').trim().match(RECALLED_POINTER_URI_RE);
+  return match ? match[1] : '';
+}
+
+function hasInlineRecall(text) {
+  const raw = String(text || '');
+  if (!raw) return false;
+  INLINE_RECALL_BLOCK_RE.lastIndex = 0;
+  if (INLINE_RECALL_BLOCK_RE.test(raw)) return true;
+  POINTER_RECALL_LINE_RE.lastIndex = 0;
+  return POINTER_RECALL_LINE_RE.test(raw);
+}
+
+function stripInlineRecall(text) {
+  const raw = String(text || '');
+  if (!raw) return '';
+  INLINE_RECALL_BLOCK_RE.lastIndex = 0;
+  POINTER_RECALL_LINE_RE.lastIndex = 0;
+  return raw
+    .replace(INLINE_RECALL_BLOCK_RE, '')
+    .replace(POINTER_RECALL_LINE_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function sanitizeInlineBody(body) {
+  return stripInlineRecall(String(body || ''))
+    .replace(/\[以上为 OpenViking 自动召回参考资料\]/g, '（以上为 OpenViking 自动召回参考资料）')
+    .replace(/\[OpenViking 参考资料\]/g, '（OpenViking 参考资料）')
+    .trim();
+}
+
+function formatInlineRecallBlock(body, maxBlockChars = INLINE_RECALL_DEFAULT_MAX_CHARS) {
+  const clean = sanitizeInlineBody(body);
+  if (!clean) return '';
+  const overhead = INLINE_RECALL_HEADER.length + INLINE_RECALL_FOOTER.length + 2;
+  const maxBody = Math.max(0, Number(maxBlockChars) - overhead);
+  if (maxBody <= 0) return '';
+  let content = clean;
+  if (content.length > maxBody) {
+    const suffix = '\n... [已按预算截断]';
+    const cut = Math.max(0, maxBody - suffix.length);
+    content = content.slice(0, cut).trimEnd() + suffix;
+  }
+  return `${INLINE_RECALL_HEADER}\n${content}\n${INLINE_RECALL_FOOTER}`;
+}
+
+function formatPointerRecallLine(count, token) {
+  const safeCount = Math.max(1, Math.round(Number(count) || 0));
+  const safeToken = String(token || '').replace(/[^a-z0-9_-]/gi, '');
+  if (!safeToken) return '';
+  return `[OpenViking · 已预召回 ${safeCount} 条记忆，如需参考请用 ov_read 读取 ${RECALLED_POINTER_URI_PREFIX}${safeToken}]`;
+}
+
+function appendInlineRecall(rawText, {
+  mode = 'inline',
+  body = '',
+  count = 0,
+  token = '',
+  maxBlockChars = INLINE_RECALL_DEFAULT_MAX_CHARS,
+  maxTotalChars = USER_MESSAGE_REWRITE_MAX_CHARS,
+} = {}) {
+  const normalizedMode = normalizeUserMessageRecallMode(mode);
+  if (normalizedMode === 'off') return null;
+  const baseText = stripInlineRecall(rawText);
+  if (!baseText) return null;
+
+  if (normalizedMode === 'pointer') {
+    const line = formatPointerRecallLine(count, token);
+    if (!line) return null;
+    const text = `${baseText}\n\n${line}`;
+    if (text.length > maxTotalChars) return null;
+    return { text, block: line, mode: 'pointer', baseText };
+  }
+
+  const remaining = maxTotalChars - baseText.length - 2;
+  const effectiveCap = Math.min(Number(maxBlockChars) || INLINE_RECALL_DEFAULT_MAX_CHARS, remaining);
+  if (effectiveCap < INLINE_RECALL_MIN_BUDGET_CHARS) return null;
+  const block = formatInlineRecallBlock(body, effectiveCap);
+  if (!block) return null;
+  const text = `${baseText}\n\n${block}`;
+  if (text.length > maxTotalChars) return null;
+  return { text, block, mode: 'inline', baseText };
+}
+
 function formatMcpFallbackBlock({ reason = 'timeout', hasProfile = false } = {}) {
   const lead = reason === 'on-demand'
     ? 'Auto-recall is configured in on-demand MCP mode (remote pre-turn search was intentionally skipped).'
@@ -101,6 +202,21 @@ if (typeof module !== 'undefined' && module.exports) {
     planPrimarySearchBudget,
     compactRecallQuery,
     formatMcpFallbackBlock,
+    USER_MESSAGE_REWRITE_MAX_CHARS,
+    INLINE_RECALL_DEFAULT_MAX_CHARS,
+    INLINE_RECALL_MIN_BUDGET_CHARS,
+    RECALLED_POINTER_URI_PREFIX,
+    INLINE_RECALL_HEADER,
+    INLINE_RECALL_FOOTER,
+    normalizeRecallFallbackMode,
+    normalizeUserMessageRecallMode,
+    formatMcpFallbackBlock,
+    formatInlineRecallBlock,
+    formatPointerRecallLine,
+    appendInlineRecall,
+    hasInlineRecall,
+    stripInlineRecall,
+    parseRecalledPointerUri,
     estimateTokens,
   };
 }

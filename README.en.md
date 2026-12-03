@@ -69,12 +69,56 @@ In Cindy Developer Mode, you can load the `cindy-openviking/` directory directly
 ### 4.1 Automatic Background Capabilities (Agent Side)
 
 - **Pre-Turn Auto-Recall**: Before each turn's context is assembled, searches relevant memories, user profiles, and available skills for the current prompt and workspace, injecting them as `<openviking-context>`.
+- **New-Chat Auto-Recall (Optional, `user_message_recall_mode`)**: Off by default. When enabled, uses the resident `will-user-message` hook to auto-recall memories in ordinary main sessions even without enabling the per-task plugin toggle, supporting both **Inline Reference Block (`inline`)** and **One-Line Pre-Recalled Pointer (`pointer`)** modes (see **Section 4.2** below).
 - **Smart Timeout/Error Fallback**: Within the pre-turn hook time budget, if remote search times out or fails, the plugin keeps the prewarmed memory index and instructs the model to call `ov_search` / `ov_read` on demand (or optionally falls back to a 6-hour local cache or pure MCP on-demand mode).
 - **Auto-Capture & Commit**: Records messages in enabled sessions and commits them to OpenViking for memory extraction when accumulated tokens reach the threshold (default `20000`) or when idle sessions are detected on startup (default `30` minutes).
 - **Reply Footer**: Appends or displays per-turn OpenViking recall/capture telemetry, supporting cross-device inline footers (visible on local desktop, remote desktop, and mobile) or local-only native footers.
 - **Cross-Engine Consistency**: Bundles a cross-engine guide (`manual/openviking-guide`) and 4 skills (`openviking-memory`, `openviking-skills`, `ov-experience-memory`, `openviking-rule-search`) for Pi, Codex, Claude Code, and Antigravity ACP.
 
-### 4.2 User Interface & Commands
+### 4.2 New-Chat Auto-Recall (Without Per-Task Plugin Selection)
+
+In Cindy, silent context injection (`will-compose-context`) only runs on tasks where OpenViking is explicitly enabled in **Task Plugins**. To support automatic recall in **new ordinary main sessions before you toggle Task Plugins**, the plugin provides an opt-in **`user_message_recall_mode`** setting (default `off`, configurable in both Cindy host settings and the plugin settings page).
+
+#### How It Works & Automatic Handoff
+
+1. **Pre-Send Retrieval**: When enabled, every eligible user message in an ordinary main session triggers `will-user-message` before the model request. It honors `enabled`, `recall_enabled`, `bypass_engines`, `bypass_session_patterns`, and per-session recall bypasses, while automatically skipping `/commands` and short filler acknowledgements (e.g., "ok", "continue").
+2. **Automatic Deduplication & Handoff to Task Plugins**:
+   - If you later enable OpenViking in **Task Plugins** for that session, `will-compose-context` detects that the current turn was already handled by `will-user-message` and skips duplicate injection, while persisting that `sessionId` in SQLite so **`will-user-message` automatically yields from the next turn onward**, returning to clean bubbles with silent `<openviking-context>` injection (including prewarmed profiles and fallback hints).
+   - Existing historical sessions that previously ran `will-compose-context` are recognized automatically on startup from SQLite and historical recall audits, yielding immediately on the first turn.
+   - If you later **uncheck** OpenViking in Task Plugins, the plugin detects the missing `will-compose-context` at `did-turn-end` (or on the next turn) and self-heals automatically (at most 1 turn missed before `will-user-message` resumes).
+3. **Fail-Open Behavior**: This channel never injects prewarmed profiles, MCP fallback prompts, or 6-hour stale cache entries. On empty results, timeout, error, `recall_fallback_mode = mcp-only`, or insufficient character budget, the original user message is sent untouched.
+
+#### Modes & Bubble Examples
+
+- **Mode 1: `inline` (Append Compact Reference Block · Recommended)**
+  Appends matched memory summaries at the end of the user message in a clean plain-text/light-Markdown block (default cap 4,000 chars, bounded by a 15,800-char total limit and a 400-char minimum budget). **The model sees all recalled memories on the very first request** with zero extra tool round-trips:
+
+  ```text
+  What fallback policy did we choose for OpenViking recall?
+
+  ---
+  [OpenViking 参考资料]
+  - [viking://~/memories/preferences/recall-policy.md] Default to mcp mode; on timeout or error prompt the model to call ov_search / ov_read on demand.
+  [以上为 OpenViking 自动召回参考资料]
+  ```
+
+- **Mode 2: `pointer` (One-Line Pre-Recalled Pointer Only · No Entries Shown in Bubble)**
+  Runs the same pre-send search, stores full matched summaries in plugin memory (5-minute TTL), and appends only a single short pointer line to the user bubble. The model can call `ov_read` on that virtual URI to retrieve the cached summaries in 0 ms without a second remote search (adds 1 tool-call round-trip and depends on the model choosing to read it):
+
+  ```text
+  What fallback policy did we choose for OpenViking recall?
+
+  [OpenViking · 已预召回 2 条记忆，如需参考请用 ov_read 读取 viking://ov/recalled/a1b2c3d4]
+  ```
+
+#### Impact & Trade-Offs
+
+- **Visible in Chat Bubbles & Saved in Chat History**: Because `will-user-message` uses `rewrite` to modify the outgoing message text, appended references or pointer lines appear inside the user bubble and are stored with the conversation history (desktop user bubbles render plain text and auto-collapse messages over 14 visual lines to 10 lines). If you require user bubbles to show only verbatim user input, keep this setting **`off`** and enable OpenViking in **Task Plugins**.
+- **No Self-Feedback Pollution in Auto-Capture**: Both conversation capture and resend queries automatically strip the anchored reference block and pointer line before storing or searching, preserving only your original message.
+- **Consistent Audit & Reply Footer**: Rewritten turns are recorded in recall audits (`trigger: "will-user-message"`) and trigger the existing reply footer logic unchanged.
+- **Permission Upgrade Prompt**: Upgrading to a version with this feature asks you to approve the new `will-user-message` capability in Cindy. Even after approval, the feature remains **`off`** by default until you explicitly opt in.
+
+### 4.3 User Interface & Commands
 
 | Entry Point | Location | Purpose & Usage |
 | --- | --- | --- |
@@ -86,7 +130,7 @@ In Cindy Developer Mode, you can load the `cindy-openviking/` directory directly
 | **Slash Command `/openviking`** | Chat input | Invoke OpenViking actions directly from chat; command palette also provides **Open OpenViking Memory Panel** and **Open OpenViking Global Memory**. |
 | **Mobile / Cross-Device Status Page** | Settings page (shown in cross-device contexts) | Creates a cross-device status page accessible from mobile or remote clients. |
 
-### 4.3 Agent Tool Catalog
+### 4.4 Agent Tool Catalog
 
 #### Startup Tools (Always Available)
 
@@ -129,6 +173,7 @@ Settings are organized into **Credentials & Connection (Plugin Settings UI)** an
 | --- | --- | --- | --- |
 | **Enable OpenViking Memory** (`enabled`) | `boolean` | `true` | Master switch for the plugin. Disable to pause all auto-recall and capture without uninstalling. |
 | **Enable Auto-Recall for Selected Tasks** (`recall_enabled`) | `boolean` | `true` | Controls automatic pre-turn `<openviking-context>` injection. Manual `ov_search` / `ov_read` calls still work when disabled. |
+| **New-Chat Auto-Recall** (`user_message_recall_mode`) | `off` / `inline` / `pointer` | `off` | Auto-recalls in ordinary main sessions without Task Plugin selection via `will-user-message` rewrite: `off` disabled; `inline` appends compact reference entries (first-turn visible); `pointer` appends only a one-line pre-recalled pointer (no entries in bubble; model reads via `ov_read`). Automatically yields when Task Plugins are enabled. |
 | **Auto-Capture & Commit Conversations** (`capture_enabled`) | `boolean` | `true` | Controls automatic recording and server commit of conversations. Disable for sensitive or temporary test sessions. |
 
 ### 5.3 Auto-Recall & Performance Budget

@@ -39,6 +39,36 @@ let blinkWatchdog = null;
 const sessionWorkdirs = new Map();
 const turnFooters = new Map();
 const pendingFooterWrites = new Map();
+const composeContextSessions = new Set();
+const composeContextExplicit = new Map();
+const pendingComposeWrites = new Map();
+const pendingComposeCheckSessions = new Map();
+const recentUserMessageRecallBySession = new Map();
+const USER_MESSAGE_SLASH_RE = /^\/[a-z0-9_-]{1,64}\b/i;
+
+function markComposeContextSeen(sessionId, seen) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return;
+  const flag = Boolean(seen);
+  composeContextExplicit.set(sid, flag);
+  if (composeContextExplicit.size > 500) {
+    composeContextExplicit.delete(composeContextExplicit.keys().next().value);
+  }
+  if (flag) {
+    composeContextSessions.add(sid);
+    if (composeContextSessions.size > 500) {
+      composeContextSessions.delete(composeContextSessions.values().next().value);
+    }
+  } else {
+    composeContextSessions.delete(sid);
+  }
+  const record = { sessionId: sid, seen: flag, updatedAt: Date.now() };
+  if (dbReady) {
+    enqueuePersist({ upsertComposeContextSessions: [record] });
+  } else {
+    pendingComposeWrites.set(sid, record);
+  }
+}
 let footerConsumers = [];
 let statusPageTaskId = '';
 let lastPublishedPagePreview = '';
@@ -1383,11 +1413,11 @@ async function initLibraryAndHydrate() {
     const uvRes = await cindy.library({ op: 'db.userVersion', dbPath: DB_PATH }).catch(() => null);
     const currentVersion = uvRes && uvRes.ok ? Number(uvRes.userVersion || 0) : 0;
 
-    if (currentVersion < 8) {
+    if (currentVersion < 9) {
       const migrated = await cindy.library({
         op: 'db.migrate',
         dbPath: DB_PATH,
-        targetVersion: 8,
+        targetVersion: 9,
         steps: [
           {
             toVersion: 1,
@@ -1493,13 +1523,23 @@ async function initLibraryAndHydrate() {
               "ALTER TABLE ov_pending ADD COLUMN parts_json TEXT DEFAULT ''",
             ],
           },
+          {
+            toVersion: 9,
+            sql: [
+              `CREATE TABLE IF NOT EXISTS ov_compose_context_sessions (
+                session_id TEXT PRIMARY KEY,
+                seen INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER DEFAULT 0
+              )`,
+            ],
+          },
         ],
       });
       if (!migrated || !migrated.ok) return;
     }
     dbReady = true;
 
-    const [sessionRows, pendingRows, auditRes, footerRows, policyRows, prewarmRows] = await Promise.all([
+    const [sessionRows, pendingRows, auditRes, footerRows, policyRows, prewarmRows, composeRows] = await Promise.all([
       readCaptureRows('SELECT * FROM ov_sessions_scoped ORDER BY last_activity_at DESC, session_id, scope'),
       readCaptureRows('SELECT * FROM ov_pending ORDER BY created_at, rowid'),
       cindy.library({
@@ -1510,6 +1550,7 @@ async function initLibraryAndHydrate() {
       readCaptureRows('SELECT footer_key, session_id, client_id, title FROM ov_turn_footers ORDER BY updated_at DESC, rowid DESC', 500),
       readCaptureRows('SELECT session_id, recall_enabled, capture_enabled, updated_at FROM ov_session_policies ORDER BY updated_at DESC', 500).catch(() => []),
       readCaptureRows('SELECT cache_key, kind, payload_json FROM ov_prewarm_cache ORDER BY updated_at DESC', 64).catch(() => []),
+      readCaptureRows('SELECT session_id, seen, updated_at FROM ov_compose_context_sessions ORDER BY updated_at DESC', 500).catch(() => []),
     ]);
 
     if (footerRows.length > 0) {
@@ -1593,6 +1634,27 @@ async function initLibraryAndHydrate() {
         }
       })
       .filter(Boolean);
+
+    for (const r of [...(composeRows || [])].reverse()) {
+      const sid = String(r?.session_id || '').trim();
+      if (!sid || composeContextExplicit.has(sid)) continue;
+      const seen = Number(r.seen) !== 0;
+      composeContextExplicit.set(sid, seen);
+      if (seen) composeContextSessions.add(sid);
+      else composeContextSessions.delete(sid);
+    }
+    for (const a of audits) {
+      const sid = String(a?.sessionId || '').trim();
+      if (!sid || composeContextExplicit.has(sid)) continue;
+      if (a.trigger !== 'will-user-message') {
+        composeContextSessions.add(sid);
+      }
+    }
+    if (pendingComposeWrites.size > 0) {
+      const bufferedCompose = Array.from(pendingComposeWrites.values());
+      pendingComposeWrites.clear();
+      enqueuePersist({ upsertComposeContextSessions: bufferedCompose });
+    }
 
     const sessionPolicies = (policyRows || []).map((r) => ({
       sessionId: r.session_id,
@@ -1755,6 +1817,23 @@ function enqueuePersist(payload) {
         statements.push({
           sql: `DELETE FROM ov_turn_footers WHERE footer_key NOT IN (
             SELECT footer_key FROM ov_turn_footers ORDER BY updated_at DESC, rowid DESC LIMIT 500
+          )`,
+          params: [],
+        });
+      }
+
+      const composeItems = payload.upsertComposeContextSessions || [];
+      for (const c of composeItems) {
+        if (!c || !c.sessionId) continue;
+        statements.push({
+          sql: 'INSERT OR REPLACE INTO ov_compose_context_sessions (session_id, seen, updated_at) VALUES (?, ?, ?)',
+          params: [String(c.sessionId), c.seen ? 1 : 0, Number(c.updatedAt) || now],
+        });
+      }
+      if (composeItems.length > 0) {
+        statements.push({
+          sql: `DELETE FROM ov_compose_context_sessions WHERE session_id NOT IN (
+            SELECT session_id FROM ov_compose_context_sessions ORDER BY updated_at DESC LIMIT 500
           )`,
           params: [],
         });
@@ -2020,11 +2099,102 @@ async function handleHookEvent(msg) {
     return true;
   }
 
+  if (msg.name === 'will-user-message') {
+    try {
+      const sid = String(msg.data?.sessionId || '').trim();
+      const rawText = typeof msg.data?.text === 'string' ? msg.data.text : '';
+      const trimmedText = rawText.trim();
+      const hardBudgetMs = msg.deadline ? Math.max(200, Math.min(2400, msg.deadline - Date.now() - 250)) : 2200;
+      await readFreshKvConfig(5000);
+      const userRecallMode = normalizeUserMessageRecallMode(
+        configCache.user_message_recall_mode ?? configCache.userMessageRecallMode,
+      );
+      if (
+        !sid ||
+        !trimmedText ||
+        USER_MESSAGE_SLASH_RE.test(trimmedText) ||
+        userRecallMode === 'off' ||
+        configCache.enabled === false ||
+        configCache.recall_enabled === false ||
+        normalizeRecallFallbackMode(configCache.recall_fallback_mode ?? configCache.recallFallbackMode) === 'mcp-only'
+      ) {
+        await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+        return true;
+      }
+      if (pendingComposeCheckSessions.has(sid)) {
+        pendingComposeCheckSessions.delete(sid);
+        markComposeContextSeen(sid, false);
+      }
+      if (composeContextSessions.has(sid)) {
+        pendingComposeCheckSessions.set(sid, Date.now());
+        if (pendingComposeCheckSessions.size > 500) {
+          pendingComposeCheckSessions.delete(pendingComposeCheckSessions.keys().next().value);
+        }
+        await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+        return true;
+      }
+      const workdir = sessionWorkdirs.get(sid) || '';
+      const checked = await requestAutoRecall('ov/recall-user-message', {
+        sessionId: sid,
+        text: rawText,
+        mode: userRecallMode,
+        workdir,
+        workdirIsLocal: Boolean(workdir),
+      }, hardBudgetMs);
+      const res = checked?.response;
+      const verdict = res && res.ok && res.result ? res.result : null;
+      if (verdict && verdict.action === 'rewrite' && typeof verdict.text === 'string' && verdict.text.trim()) {
+        recentUserMessageRecallBySession.set(sid, { ts: Date.now(), mode: verdict.mode || userRecallMode });
+        if (recentUserMessageRecallBySession.size > 200) {
+          recentUserMessageRecallBySession.delete(recentUserMessageRecallBySession.keys().next().value);
+        }
+        await cindy.send({
+          type: 'event-verdict',
+          hookId: msg.hookId,
+          action: 'rewrite',
+          text: verdict.text,
+        });
+        if (verdict.audit) {
+          void cindy.node.request({
+            method: 'ov/record-recall-audit',
+            params: { audit: verdict.audit, workdir, workdirIsLocal: Boolean(workdir), configRevision: checked.revision },
+            timeoutMs: 3000,
+          }).catch(() => {});
+        }
+        return true;
+      }
+    } catch {
+      // Fail-open so will-user-message never trips host circuit breaker.
+    }
+    await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+    return true;
+  }
+
   if (msg.name === 'will-compose-context') {
     recallHotPathCount++;
     try {
     const hardBudgetMs = msg.deadline ? Math.max(200, msg.deadline - Date.now() - 80) : 1870;
-    const sid = String(msg.data?.sessionId || '');
+    const sid = String(msg.data?.sessionId || '').trim();
+    if (sid) {
+      pendingComposeCheckSessions.delete(sid);
+      markComposeContextSeen(sid, true);
+    }
+    const incomingText = String(msg.data?.text || '');
+    const recentInline = sid ? recentUserMessageRecallBySession.get(sid) : null;
+    if (hasInlineRecall(incomingText) || (recentInline && (Date.now() - recentInline.ts) < 15000)) {
+      if (sid) recentUserMessageRecallBySession.delete(sid);
+      if (configCache.prompt_disclosure === true && configCache.enabled !== false && resolveFooterMode(configCache) !== 'inline') {
+        await cindy.send({
+          type: 'event-verdict',
+          hookId: msg.hookId,
+          action: 'context',
+          blocks: [{ id: 'openviking-disclosure', text: disclosureText }],
+        });
+      } else {
+        await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
+      }
+      return true;
+    }
     const workdir = sid ? sessionWorkdirs.get(sid) || '' : '';
     const checked = await requestAutoRecall('ov/recall-context', {
       sessionId: sid,
@@ -3154,6 +3324,16 @@ cindy.onHostMessage(async (msg) => {
         void cindy.node.request({ method: 'ov/wake-panel-waiters', params: {}, timeoutMs: 2000 }).catch(() => {});
       }
       return;
+    }
+    if (msg.name === 'did-turn-end' && data.sessionId) {
+      const turnSid = String(data.sessionId).trim();
+      if (turnSid) {
+        recentUserMessageRecallBySession.delete(turnSid);
+        if (pendingComposeCheckSessions.has(turnSid)) {
+          pendingComposeCheckSessions.delete(turnSid);
+          markComposeContextSeen(turnSid, false);
+        }
+      }
     }
     if ([
       'did-message-created',
