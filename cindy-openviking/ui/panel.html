@@ -925,7 +925,12 @@ pre.viewer {
       return null;
     }
 
-    function applyTheme(ctx) {
+    function applyHostContext(ctx) {
+      // Inline cards measure content to resize the iframe, so viewport height would keep them at their starting size.
+      const maxHeight = ctx?.containerDimensions?.maxHeight;
+      document.body.style.height = maxHeight ? 'auto' : '';
+      document.body.style.maxHeight = maxHeight ? `${maxHeight}px` : '';
+
       let theme = ctx?.theme;
       if (theme !== 'light' && theme !== 'dark') {
         const inferred = detectDarkFromVar(ctx?.styles?.variables?.['--color-background-primary']);
@@ -2928,7 +2933,7 @@ pre.viewer {
 
     let lastLaunchInputKey = '';
     app.onhostcontextchanged = () => {
-      applyTheme(app.getHostContext() ?? {});
+      applyHostContext(app.getHostContext() ?? {});
       if (panelConnected && !getBoundTaskSessionId()) {
         const nextInput = app.getHostContext()?.cindy?.input;
         const inputKey = nextInput && typeof nextInput === 'object' ? JSON.stringify(nextInput) : '';
@@ -3014,7 +3019,7 @@ pre.viewer {
 
     try {
       await connectPromise;
-      applyTheme(app.getHostContext() ?? {});
+      applyHostContext(app.getHostContext() ?? {});
       let autoFocused = false;
       if (!getBoundTaskSessionId()) {
         const launchInput = app.getHostContext()?.cindy?.input;
