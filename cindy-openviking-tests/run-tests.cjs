@@ -2932,7 +2932,7 @@ async function main() {
       assert.doesNotMatch(settingsCode, /ovcli|import-ovcli|copy-ovcli|parsed\.api_key|parsed\.apiKey|file\.text\(/i);
 
       const ghost = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
-      assert.equal(ghost.version, '1.1.0');
+      assert.equal(ghost.version, '1.3.0');
       assert.equal(ghost.name, 'OpenViking（第三方适配）');
       assert.equal(typeof ghost.releaseNotes, 'string');
       assert.ok(ghost.releaseNotes.trim().length > 0 && ghost.releaseNotes.includes('1.0.2'));
