@@ -1437,6 +1437,11 @@ pre.viewer {
       const globalCaptureOff = state?.config?.captureEnabled === false;
       $('#policy-recall-toggle').checked = policy.recallEnabled !== false;
       $('#policy-capture-toggle').checked = policy.captureEnabled !== false;
+      if (policy.persisted === false) {
+        const detail = policy.policyPersistError ? `（${policy.policyPersistError}）` : '';
+        $('#policy-hint').textContent = `⚠ 当前会话开关尚未写入本机数据库${detail}，仅本次运行暂生效，重启宿主后将恢复旧设置。`;
+        return;
+      }
       const notes = [];
       if (globalRecallOff) notes.push('全局召回已关闭');
       if (globalCaptureOff) notes.push('全局采集已关闭');
@@ -2870,13 +2875,18 @@ pre.viewer {
       recallInput.disabled = true;
       captureInput.disabled = true;
       try {
-        await callTool('ui_memory_action', withTargetArgs({
+        const res = await callTool('ui_memory_action', withTargetArgs({
           action: 'set_session_policy',
           sessionId: sid,
           workingDir: getWorkingDir(),
           ...patch,
         }));
-        showToast('✓ 已更新当前会话的 OpenViking 开关。');
+        if (res?.persisted === false) {
+          const detail = res.persistError ? `（${res.persistError}）` : '';
+          showToast(`⚠ 会话开关未写入本机数据库${detail}，仅当前运行暂生效，重启宿主后将恢复旧设置。`, { sticky: true });
+        } else {
+          showToast('✓ 已更新当前会话的 OpenViking 开关。');
+        }
         await refreshState(false, { fast: true, silent: true });
       } catch (err) {
         showToast('更新会话开关失败：' + err.message);

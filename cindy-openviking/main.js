@@ -29,7 +29,13 @@ let statusBadgeTitle = 'OV ⚪';
 let lastPublishedBadgeTitle = '';
 let dbReady = false;
 let footerHydrated = false;
+let workerHydration = null;
 let persistChain = Promise.resolve();
+const pendingPolicyWrites = [];
+let policyWriteInFlight = null;
+let policyWriteSeq = 0;
+let lastPolicyPersistError = '';
+let policyPersistVersion = 0;
 let lastProbeAt = 0;
 let probeInFlight = null;
 let localBusyCount = 0;
@@ -42,27 +48,16 @@ const pendingFooterWrites = new Map();
 const composeContextSessions = new Set();
 const composeContextExplicit = new Map();
 const pendingComposeWrites = new Map();
-const pendingComposeCheckSessions = new Map();
 const recentUserMessageRecallBySession = new Map();
+const lastAppendedRecallBlockBySession = new Map();
 const USER_MESSAGE_SLASH_RE = /^\/[a-z0-9_-]{1,64}\b/i;
 
-function markComposeContextSeen(sessionId, seen) {
+function markComposeContextSeen(sessionId) {
   const sid = String(sessionId || '').trim();
-  if (!sid) return;
-  const flag = Boolean(seen);
-  composeContextExplicit.set(sid, flag);
-  if (composeContextExplicit.size > 500) {
-    composeContextExplicit.delete(composeContextExplicit.keys().next().value);
-  }
-  if (flag) {
-    composeContextSessions.add(sid);
-    if (composeContextSessions.size > 500) {
-      composeContextSessions.delete(composeContextSessions.values().next().value);
-    }
-  } else {
-    composeContextSessions.delete(sid);
-  }
-  const record = { sessionId: sid, seen: flag, updatedAt: Date.now() };
+  if (!sid || composeContextExplicit.get(sid) === true) return;
+  composeContextExplicit.set(sid, true);
+  composeContextSessions.add(sid);
+  const record = { sessionId: sid, seen: true, updatedAt: Date.now() };
   if (dbReady) {
     enqueuePersist({ upsertComposeContextSessions: [record] });
   } else {
@@ -479,6 +474,18 @@ async function listLocalTaskTargets(force = false) {
 
 function hasHistoryCallApi() {
   return typeof cindy.host?.call === 'function';
+}
+
+async function readSessionHarness(sessionId) {
+  if (!hasHistoryCallApi()) return '';
+  try {
+    const result = await cindy.host.call('cindy_helper', 'get_task_digest', { session_id: sessionId });
+    if (!result || result.isError) return '';
+    const digest = result.structuredContent ?? JSON.parse(result.content?.find((item) => item?.type === 'text')?.text || 'null');
+    return digest?.session_id === sessionId ? String(digest.current_route?.harness || '').trim() : '';
+  } catch {
+    return '';
+  }
 }
 
 async function listLocalHistorySessions(neededSessionIds = [], force = false) {
@@ -1313,7 +1320,7 @@ function createConfigGate() {
     return invalidationSeq;
   }
 
-  return { readKv, readFreshKv, invalidate, resetWorker, syncFull, verifyQuick, currentSeq };
+  return { readKv, readFreshKv, invalidate, resetWorker, syncFull, verifyQuick, currentSeq, workerEpoch: () => workerEpoch };
 }
 
 const configGate = createConfigGate();
@@ -1398,7 +1405,39 @@ async function readCaptureRows(sql, maxRows = Infinity) {
   return rows;
 }
 
-async function initLibraryAndHydrate() {
+async function readSessionPolicyRows() {
+  const rows = [];
+  const pageSize = 100;
+  let cursor = '';
+  for (;;) {
+    const page = await cindy.library({
+      op: 'db.exec', dbPath: DB_PATH,
+      sql: 'SELECT session_id, recall_enabled, capture_enabled, updated_at FROM ov_session_policies WHERE session_id > ? ORDER BY session_id LIMIT ?',
+      params: [cursor, pageSize],
+    });
+    if (!page?.ok || !Array.isArray(page.rows)) throw new Error('Could not restore OpenViking session policies');
+    rows.push(...page.rows);
+    if (page.rows.length < pageSize) return rows;
+    cursor = page.rows.at(-1).session_id;
+  }
+}
+
+function ensureWorkerHydration() {
+  const epoch = configGate.workerEpoch();
+  if (workerHydration?.epoch === epoch && workerHydration.state !== 'failed') return workerHydration;
+  const hydration = { epoch, state: 'pending' };
+  workerHydration = hydration;
+  hydration.promise = initLibraryAndHydrate(epoch).then((ok) => {
+    hydration.state = ok ? 'ready' : 'failed';
+  });
+  return hydration;
+}
+
+function isWorkerHydrated(epoch = configGate.workerEpoch()) {
+  return workerHydration?.epoch === epoch && workerHydration.state === 'ready';
+}
+
+async function initLibraryAndHydrate(epoch) {
   if (typeof cindy.library !== 'function') {
     footerHydrated = true;
     return;
@@ -1538,6 +1577,10 @@ async function initLibraryAndHydrate() {
       if (!migrated || !migrated.ok) return;
     }
     dbReady = true;
+    policyPersistVersion++;
+    await flushPolicyWrites();
+    if (pendingPolicyWrites.length > 0) return false;
+    const policySeqAtRead = policyWriteSeq;
 
     const [sessionRows, pendingRows, auditRes, footerRows, policyRows, prewarmRows, composeRows] = await Promise.all([
       readCaptureRows('SELECT * FROM ov_sessions_scoped ORDER BY last_activity_at DESC, session_id, scope'),
@@ -1548,9 +1591,9 @@ async function initLibraryAndHydrate() {
         sql: 'SELECT payload_json FROM ov_recall_audit ORDER BY updated_at DESC LIMIT 100',
       }),
       readCaptureRows('SELECT footer_key, session_id, client_id, title FROM ov_turn_footers ORDER BY updated_at DESC, rowid DESC', 500),
-      readCaptureRows('SELECT session_id, recall_enabled, capture_enabled, updated_at FROM ov_session_policies ORDER BY updated_at DESC', 500).catch(() => []),
+      readSessionPolicyRows(),
       readCaptureRows('SELECT cache_key, kind, payload_json FROM ov_prewarm_cache ORDER BY updated_at DESC', 64).catch(() => []),
-      readCaptureRows('SELECT session_id, seen, updated_at FROM ov_compose_context_sessions ORDER BY updated_at DESC', 500).catch(() => []),
+      readCaptureRows('SELECT session_id, seen, updated_at FROM ov_compose_context_sessions ORDER BY updated_at DESC, session_id').catch(() => []),
     ]);
 
     if (footerRows.length > 0) {
@@ -1675,11 +1718,14 @@ async function initLibraryAndHydrate() {
       .filter(Boolean);
 
     const snapshot = await syncConfigToWorker();
-    await cindy.node.request({
+    if (snapshot?.epoch !== epoch || configGate.workerEpoch() !== epoch ||
+      pendingPolicyWrites.length > 0 || policyWriteSeq !== policySeqAtRead) return false;
+    const hydrated = await cindy.node.request({
       method: 'ov/hydrate',
-      params: { sessions, pending, audits, sessionPolicies, prewarms, startup: Boolean(snapshot), configRevision: snapshot?.revision },
+      params: { sessions, pending, audits, sessionPolicies, prewarms, configRevision: snapshot.revision },
       timeoutMs: 8000,
     });
+    return configGate.workerEpoch() === epoch && hydrated?.ok === true && hydrated.result?.hydrated === true;
   } catch {
     // keep running cleanly in memory if library is temporarily unavailable
   } finally {
@@ -1687,8 +1733,137 @@ async function initLibraryAndHydrate() {
   }
 }
 
+function hasUnconfirmedPolicyWrite(sessionId) {
+  const sid = String(sessionId || '').trim();
+  return Boolean(sid && pendingPolicyWrites.some((entry) => entry.sessionId === sid));
+}
+
+function policyPersistRevisionTag(sessionId) {
+  const sid = String(sessionId || '').trim();
+  const persisted = dbReady && !hasUnconfirmedPolicyWrite(sid);
+  return `;p=${policyPersistVersion}:${persisted ? 1 : 0}`;
+}
+
+function splitPolicyRevision(revision) {
+  const raw = String(revision || '');
+  const idx = raw.lastIndexOf(';p=');
+  if (idx < 0) return { workerRevision: raw, policyTag: '' };
+  return { workerRevision: raw.slice(0, idx), policyTag: raw.slice(idx) };
+}
+
+function queuePolicyWrites({ upsertSessionPolicies, deleteSessionPolicyIds }) {
+  const previousLength = pendingPolicyWrites.length;
+  for (const p of upsertSessionPolicies || []) {
+    if (!p?.sessionId) continue;
+    pendingPolicyWrites.push({
+      sessionId: p.sessionId,
+      sql: `INSERT INTO ov_session_policies (session_id, recall_enabled, capture_enabled, updated_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          recall_enabled = CASE WHEN ? THEN excluded.recall_enabled ELSE recall_enabled END,
+          capture_enabled = CASE WHEN ? THEN excluded.capture_enabled ELSE capture_enabled END,
+          updated_at = excluded.updated_at`,
+      params: [
+        p.sessionId,
+        p.recallEnabled == null ? null : Number(p.recallEnabled),
+        p.captureEnabled == null ? null : Number(p.captureEnabled),
+        Number(p.updatedAt) || Date.now(),
+        Number(p.recallEnabled !== undefined),
+        Number(p.captureEnabled !== undefined),
+      ],
+    }, {
+      sessionId: p.sessionId,
+      sql: 'DELETE FROM ov_session_policies WHERE session_id = ? AND recall_enabled IS NULL AND capture_enabled IS NULL',
+      params: [p.sessionId],
+    });
+  }
+  for (const sid of deleteSessionPolicyIds || []) {
+    const cleanSid = String(sid || '').trim();
+    if (!cleanSid) continue;
+    pendingPolicyWrites.push({
+      sessionId: cleanSid,
+      sql: 'DELETE FROM ov_session_policies WHERE session_id = ?',
+      params: [cleanSid],
+    });
+  }
+  if (pendingPolicyWrites.length !== previousLength) {
+    policyWriteSeq++;
+    policyPersistVersion++;
+    void flushPolicyWrites();
+  }
+}
+
+async function flushPolicyWrites() {
+  while (policyWriteInFlight) {
+    const prev = await policyWriteInFlight;
+    if (!prev?.ok || pendingPolicyWrites.length === 0) {
+      return prev || { ok: false, error: lastPolicyPersistError || '写入本机数据库失败' };
+    }
+  }
+  if (typeof cindy.library !== 'function') {
+    const error = '当前宿主不支持本机持久化存储';
+    if (lastPolicyPersistError !== error) policyPersistVersion++;
+    lastPolicyPersistError = error;
+    return { ok: false, error };
+  }
+  if (!dbReady) {
+    const error = lastPolicyPersistError || '本机数据库尚未就绪';
+    if (lastPolicyPersistError !== error) policyPersistVersion++;
+    lastPolicyPersistError = error;
+    return { ok: false, error };
+  }
+  if (pendingPolicyWrites.length === 0) {
+    await persistChain;
+    if (pendingPolicyWrites.length === 0) {
+      if (lastPolicyPersistError) {
+        lastPolicyPersistError = '';
+        policyPersistVersion++;
+      }
+      return { ok: true, error: '' };
+    }
+  }
+  const prevHadError = Boolean(lastPolicyPersistError);
+  const startPersistVersion = policyPersistVersion;
+  let didDrain = false;
+  const run = persistChain.then(async () => {
+    while (pendingPolicyWrites.length > 0) {
+      const batch = pendingPolicyWrites.slice(0, 100);
+      const result = await cindy.library({
+        op: 'db.batch',
+        dbPath: DB_PATH,
+        statements: batch.map(({ sql, params }) => ({ sql, params })),
+      });
+      if (result?.ok !== true) {
+        const error = String(result?.error || '写入本机数据库失败');
+        if (lastPolicyPersistError !== error) policyPersistVersion++;
+        lastPolicyPersistError = error;
+        return { ok: false, error };
+      }
+      pendingPolicyWrites.splice(0, batch.length);
+      didDrain = true;
+    }
+    if (prevHadError || didDrain) policyPersistVersion++;
+    lastPolicyPersistError = '';
+    return { ok: true, error: '' };
+  }).catch((err) => {
+    const error = err instanceof Error ? err.message : String(err || '写入本机数据库失败');
+    if (lastPolicyPersistError !== error) policyPersistVersion++;
+    lastPolicyPersistError = error;
+    return { ok: false, error };
+  }).finally(() => {
+    if (policyWriteInFlight === run) policyWriteInFlight = null;
+    if (policyPersistVersion !== startPersistVersion) {
+      scheduleRemotePush({ kind: 'panel-changed', revision: policyPersistVersion });
+    }
+  });
+  policyWriteInFlight = run;
+  persistChain = run.then(() => {});
+  return await run;
+}
+
 function enqueuePersist(payload) {
-  if (!dbReady || !payload || typeof cindy.library !== 'function') return;
+  if (!payload || typeof cindy.library !== 'function') return;
+  queuePolicyWrites(payload);
+  if (!dbReady) return;
   persistChain = persistChain
     .then(async () => {
       const statements = [];
@@ -1767,27 +1942,6 @@ function enqueuePersist(payload) {
         });
       }
 
-      for (const p of payload.upsertSessionPolicies || []) {
-        if (!p || !p.sessionId) continue;
-        statements.push({
-          sql: 'INSERT OR REPLACE INTO ov_session_policies (session_id, recall_enabled, capture_enabled, updated_at) VALUES (?, ?, ?, ?)',
-          params: [
-            p.sessionId,
-            p.recallEnabled === null || p.recallEnabled === undefined ? null : (p.recallEnabled ? 1 : 0),
-            p.captureEnabled === null || p.captureEnabled === undefined ? null : (p.captureEnabled ? 1 : 0),
-            Number(p.updatedAt) || now,
-          ],
-        });
-      }
-
-      for (const sid of payload.deleteSessionPolicyIds || []) {
-        if (!sid) continue;
-        statements.push({
-          sql: 'DELETE FROM ov_session_policies WHERE session_id = ?',
-          params: [String(sid)],
-        });
-      }
-
       const prewarmItems = payload.upsertPrewarms || [];
       for (const pw of prewarmItems) {
         if (!pw || !pw.cacheKey) continue;
@@ -1830,15 +1984,6 @@ function enqueuePersist(payload) {
           params: [String(c.sessionId), c.seen ? 1 : 0, Number(c.updatedAt) || now],
         });
       }
-      if (composeItems.length > 0) {
-        statements.push({
-          sql: `DELETE FROM ov_compose_context_sessions WHERE session_id NOT IN (
-            SELECT session_id FROM ov_compose_context_sessions ORDER BY updated_at DESC LIMIT 500
-          )`,
-          params: [],
-        });
-      }
-
       if (statements.length === 0) return;
       for (let i = 0; i < statements.length; i += 100) {
         await cindy.library({
@@ -2011,7 +2156,7 @@ function raceWithBudget(promise, budgetMs, fallbackValue) {
         settled = true;
         resolve(fallbackValue);
       }
-    }, Math.max(50, budgetMs));
+    }, Math.max(0, budgetMs));
     Promise.resolve(promise)
       .then((val) => {
         if (!settled) {
@@ -2030,7 +2175,16 @@ function raceWithBudget(promise, budgetMs, fallbackValue) {
   });
 }
 
-async function requestAutoRecall(method, params, hardBudgetMs) {
+async function requestAutoRecall(method, prepareParams, hardBudgetMs) {
+  if (!isWorkerHydrated()) {
+    ensureWorkerHydration();
+    return null;
+  }
+  if (pendingPolicyWrites.length > 0) {
+    void flushPolicyWrites();
+    return null;
+  }
+  const policySeq = policyWriteSeq;
   const startedAt = Date.now();
   const expiresAt = startedAt + hardBudgetMs;
   const invalidationSeqBefore = configGate.currentSeq();
@@ -2039,8 +2193,11 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
   const execute = async () => {
     before = await configGate.verifyQuick(invalidationSeqBefore);
     diag.syncBeforeMs = Date.now() - startedAt;
+    if (!allowsAutoRecall(before) || expiresAt <= Date.now()) return null;
+    const params = typeof prepareParams === 'function' ? await prepareParams(before.config, expiresAt) : prepareParams;
     const remaining = expiresAt - Date.now();
-    if (!allowsAutoRecall(before) || remaining <= 40) return null;
+    if (!params || remaining <= 140 || configGate.currentSeq() !== invalidationSeqBefore) return null;
+    if (!isWorkerHydrated(before.epoch) || policyWriteSeq !== policySeq) return null;
     const { postWorkerReserveMs, workerBudgetMs } = planWorkerRecallBudget({
       hardBudgetMs,
       syncBeforeMs: diag.syncBeforeMs,
@@ -2060,15 +2217,18 @@ async function requestAutoRecall(method, params, hardBudgetMs) {
     diag.stage = 'after';
     const afterStartedAt = Date.now();
     const after = await configGate.verifyQuick(invalidationSeqBefore);
-    diag.syncAfterMs = Date.now() - afterStartedAt;
+    const checkedAt = Date.now();
+    diag.syncAfterMs = checkedAt - afterStartedAt;
     diag.stage = 'done';
-    return allowsAutoRecall(after) && sameConfig(before, after)
+    return checkedAt < expiresAt && allowsAutoRecall(after) && sameConfig(before, after)
       ? { response, revision: after.revision, diag }
       : null;
   };
   const checked = await withLocalBusy(() => raceWithBudget(execute(), hardBudgetMs, null));
-  if (checked) return checked;
-  if (allowsAutoRecall(before) && Date.now() >= expiresAt) {
+  if (policyWriteSeq !== policySeq) return null;
+  if (checked && Date.now() < expiresAt) return checked;
+  if (diag.stage === 'worker' && allowsAutoRecall(before) && isWorkerHydrated(before.epoch) &&
+    configGate.currentSeq() === invalidationSeqBefore && Date.now() >= expiresAt) {
     diag.elapsedMs = Date.now() - startedAt;
     return { timedOut: true, revision: before.revision, diag };
   }
@@ -2104,56 +2264,76 @@ async function handleHookEvent(msg) {
       const sid = String(msg.data?.sessionId || '').trim();
       const rawText = typeof msg.data?.text === 'string' ? msg.data.text : '';
       const trimmedText = rawText.trim();
-      const hardBudgetMs = msg.deadline ? Math.max(200, Math.min(2400, msg.deadline - Date.now() - 250)) : 2200;
-      await readFreshKvConfig(5000);
-      const userRecallMode = normalizeUserMessageRecallMode(
-        configCache.user_message_recall_mode ?? configCache.userMessageRecallMode,
-      );
-      if (
-        !sid ||
-        !trimmedText ||
-        USER_MESSAGE_SLASH_RE.test(trimmedText) ||
-        userRecallMode === 'off' ||
-        configCache.enabled === false ||
-        configCache.recall_enabled === false ||
-        normalizeRecallFallbackMode(configCache.recall_fallback_mode ?? configCache.recallFallbackMode) === 'mcp-only'
-      ) {
+      const now = Date.now();
+      const hardBudgetMs = msg.deadline ? Math.min(2400, msg.deadline - now - 250)
+        : Number.isFinite(msg.ts) ? Math.min(2200, msg.ts + 2200 - now) : 2200;
+      if (!sid || !trimmedText || USER_MESSAGE_SLASH_RE.test(trimmedText) || hardBudgetMs <= 0) {
         await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
         return true;
       }
-      if (pendingComposeCheckSessions.has(sid)) {
-        pendingComposeCheckSessions.delete(sid);
-        markComposeContextSeen(sid, false);
-      }
       if (composeContextSessions.has(sid)) {
-        pendingComposeCheckSessions.set(sid, Date.now());
-        if (pendingComposeCheckSessions.size > 500) {
-          pendingComposeCheckSessions.delete(pendingComposeCheckSessions.keys().next().value);
-        }
         await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'allow' });
         return true;
       }
       const workdir = sessionWorkdirs.get(sid) || '';
-      const checked = await requestAutoRecall('ov/recall-user-message', {
-        sessionId: sid,
-        text: rawText,
-        mode: userRecallMode,
-        workdir,
-        workdirIsLocal: Boolean(workdir),
+      const checked = await requestAutoRecall('ov/recall-user-message', async (config, expiresAt) => {
+        const mode = normalizeUserMessageRecallMode(config.user_message_recall_mode ?? config.userMessageRecallMode);
+        if (mode === 'off' ||
+          normalizeRecallFallbackMode(config.recall_fallback_mode ?? config.recallFallbackMode) === 'mcp-only') return null;
+        if (composeContextSessions.has(sid) || expiresAt <= Date.now()) return null;
+        const bypassEngines = String(config.bypass_engines ?? config.bypassEngines ?? '')
+          .toLowerCase().split(/[\n,;]/).map((name) => name.trim()).filter(Boolean);
+        const needsEngine = bypassEngines.length > 0;
+        const bypassPatterns = String(config.bypass_session_patterns ?? config.bypassSessionPatterns ?? '').trim();
+        const needsWorkspace = !workdir && (mode === 'pointer' || Boolean(bypassPatterns));
+        const [harness, history] = await Promise.all([
+          needsEngine ? readSessionHarness(sid) : '',
+          needsWorkspace || needsEngine ? listLocalHistorySessions([sid], !cachedHistorySessions.byId.has(sid)) : null,
+        ]);
+        const session = history?.get(sid);
+        const engine = harness || session?.engine || '';
+        if (needsEngine && !engine) return null;
+        // Older Cindy task digests can report an ACP session as Claude Code.
+        if (harness === 'claude-code' && bypassEngines.includes('acp') &&
+          (!session?.engine || session.engine === 'acp')) return null;
+        const hostWorkdir = workdir || session?.workdir;
+        if (needsWorkspace && hostWorkdir === undefined) return null;
+        return {
+          sessionId: sid,
+          text: rawText,
+          previousBlock: lastAppendedRecallBlockBySession.get(sid),
+          engine,
+          mode,
+          workdir: hostWorkdir,
+          // History can identify a workspace, but only the tool context proves locality.
+          workdirIsLocal: workdir ? true : undefined,
+        };
       }, hardBudgetMs);
       const res = checked?.response;
       const verdict = res && res.ok && res.result ? res.result : null;
       if (verdict && verdict.action === 'rewrite' && typeof verdict.text === 'string' && verdict.text.trim()) {
-        recentUserMessageRecallBySession.set(sid, { ts: Date.now(), mode: verdict.mode || userRecallMode });
+        const mark = { ts: Date.now() };
+        const previousMark = recentUserMessageRecallBySession.get(sid);
+        recentUserMessageRecallBySession.set(sid, mark);
+        try {
+          await cindy.send({ type: 'event-verdict', hookId: msg.hookId, action: 'rewrite', text: verdict.text });
+        } catch (error) {
+          if (recentUserMessageRecallBySession.get(sid) === mark) {
+            if (previousMark) recentUserMessageRecallBySession.set(sid, previousMark);
+            else recentUserMessageRecallBySession.delete(sid);
+          }
+          throw error;
+        }
         if (recentUserMessageRecallBySession.size > 200) {
           recentUserMessageRecallBySession.delete(recentUserMessageRecallBySession.keys().next().value);
         }
-        await cindy.send({
-          type: 'event-verdict',
-          hookId: msg.hookId,
-          action: 'rewrite',
-          text: verdict.text,
-        });
+        if (typeof verdict.block === 'string' && verdict.block) {
+          lastAppendedRecallBlockBySession.delete(sid);
+          lastAppendedRecallBlockBySession.set(sid, verdict.block);
+          if (lastAppendedRecallBlockBySession.size > 200) {
+            lastAppendedRecallBlockBySession.delete(lastAppendedRecallBlockBySession.keys().next().value);
+          }
+        }
         if (verdict.audit) {
           void cindy.node.request({
             method: 'ov/record-recall-audit',
@@ -2176,8 +2356,7 @@ async function handleHookEvent(msg) {
     const hardBudgetMs = msg.deadline ? Math.max(200, msg.deadline - Date.now() - 80) : 1870;
     const sid = String(msg.data?.sessionId || '').trim();
     if (sid) {
-      pendingComposeCheckSessions.delete(sid);
-      markComposeContextSeen(sid, true);
+      markComposeContextSeen(sid);
     }
     const incomingText = String(msg.data?.text || '');
     const recentInline = sid ? recentUserMessageRecallBySession.get(sid) : null;
@@ -2546,9 +2725,15 @@ async function resolveLocalSessionWorkdir(sessionId, requestedDir = '', { explic
 }
 
 async function runLocalUiGetState(params, snapshot) {
-  const res = await cindy.node.request({
+  const initialPolicyTag = policyPersistRevisionTag(params.sessionId);
+  const { workerRevision: waitWorkerRev, policyTag: waitPolicyTag } = splitPolicyRevision(params.waitAfter);
+  const skipWaitAfter = Boolean(waitPolicyTag && waitPolicyTag !== initialPolicyTag);
+  const reqParams = skipWaitAfter
+    ? { ...params, waitAfter: undefined, configRevision: snapshot.revision }
+    : { ...params, ...(params.waitAfter !== undefined ? { waitAfter: waitWorkerRev } : {}), configRevision: snapshot.revision };
+  let res = await cindy.node.request({
     method: 'ov/ui-state',
-    params: { ...params, configRevision: snapshot.revision },
+    params: reqParams,
     timeoutMs: 35000,
   });
   if (!res || !res.ok) {
@@ -2557,8 +2742,23 @@ async function runLocalUiGetState(params, snapshot) {
       content: [{ type: 'text', text: res?.message || 'OpenViking Worker 请求失败' }],
     };
   }
+  if (res.result?.structuredContent?.unchanged && policyPersistRevisionTag(params.sessionId) !== initialPolicyTag) {
+    res = await cindy.node.request({
+      method: 'ov/ui-state',
+      params: { ...params, waitAfter: undefined, configRevision: snapshot.revision },
+      timeoutMs: 35000,
+    });
+    if (!res || !res.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: res?.message || 'OpenViking Worker 请求失败' }],
+      };
+    }
+  }
   const result = res.result;
   const sc = result?.structuredContent;
+  const policySid = String(sc?.sessionPolicy?.sessionId || params.sessionId || '').trim();
+  const policyTag = policyPersistRevisionTag(policySid);
   if (sc && !sc.unchanged) {
     const neededSessionIds = [];
     if (params.sessionId) neededSessionIds.push(params.sessionId);
@@ -2638,16 +2838,61 @@ async function runLocalUiGetState(params, snapshot) {
       statusPageTaskId: statusPageTaskId || '',
     };
     sc.targetPeer = null;
+    if (sc.sessionPolicy) {
+      const policyPersisted = dbReady && !hasUnconfirmedPolicyWrite(policySid);
+      sc.sessionPolicy = {
+        ...sc.sessionPolicy,
+        persisted: policyPersisted,
+        policyPersistError: policyPersisted ? '' : (lastPolicyPersistError || (!dbReady ? '本机数据库尚未就绪' : '策略尚未确认写入本机数据库')),
+      };
+    }
+    sc.revision = `${sc.revision || ''}${policyTag}`;
     result.content = [{ type: 'text', text: JSON.stringify(sc) }];
-  } else if (sc?.unchanged && params.followActive && hasDeviceSync()) {
-    void getDeviceSyncStatus().then((syncStatus) => {
-      if (!syncStatus.supported) return;
-      for (const peer of syncStatus.peers.slice(0, 4)) {
-        void sendDeviceSyncRequest(peer.deviceId, { op: 'subscribe' });
-      }
-    }).catch(() => {});
+  } else if (sc?.unchanged) {
+    sc.revision = `${sc.revision || ''}${policyTag}`;
+    result.content = [{ type: 'text', text: JSON.stringify(sc) }];
+    if (params.followActive && hasDeviceSync()) {
+      void getDeviceSyncStatus().then((syncStatus) => {
+        if (!syncStatus.supported) return;
+        for (const peer of syncStatus.peers.slice(0, 4)) {
+          void sendDeviceSyncRequest(peer.deviceId, { op: 'subscribe' });
+        }
+      }).catch(() => {});
+    }
   }
   return result;
+}
+
+async function invokeUiAction(params, configRevision) {
+  const action = String(params.action || '').toLowerCase();
+  const isPolicyUpdate = action === 'set_session_policy';
+  const res = await cindy.node.request({
+    method: 'ov/ui-action',
+    params: {
+      ...params,
+      ...(isPolicyUpdate ? { confirmPolicyPersist: true } : {}),
+      configRevision,
+    },
+    timeoutMs: 35000,
+  });
+  if (!res || !res.ok || !isPolicyUpdate || !res.result?.structuredContent) return res;
+  const { _persistPatch: persistPatch, ...publicSc } = res.result.structuredContent;
+  if (persistPatch) queuePolicyWrites(persistPatch);
+  const flushRes = await flushPolicyWrites();
+  const sessionId = String(params.sessionId || '').trim();
+  const persisted = dbReady && !hasUnconfirmedPolicyWrite(sessionId);
+  const persistError = persisted ? '' : String(flushRes?.error || lastPolicyPersistError || '写入本机数据库失败');
+  const content = persisted
+    ? res.result.content
+    : [{ type: 'text', text: `⚠ 当前会话开关仅在本轮运行中生效，未写入本机数据库（${persistError}），重启宿主后将恢复旧设置。` }];
+  return {
+    ...res,
+    result: {
+      ...res.result,
+      content,
+      structuredContent: { ...publicSc, ok: true, persisted, persistError },
+    },
+  };
 }
 
 async function handleRemoteUiGetState(cleanArgs) {
@@ -2918,17 +3163,12 @@ async function handleDeviceSyncRequest(msg) {
       }
       const sessionId = String(p.sessionId || '').trim();
       const dirInfo = await resolveLocalSessionWorkdir(sessionId, p.workingDir || '');
-      const res = await cindy.node.request({
-        method: 'ov/ui-action',
-        params: {
-          ...p,
-          sessionId,
-          workingDir: dirInfo.workingDir,
-          workdirIsLocal: dirInfo.workdirIsLocal,
-          configRevision: snapshot.revision,
-        },
-        timeoutMs: 35000,
-      });
+      const res = await invokeUiAction({
+        ...p,
+        sessionId,
+        workingDir: dirInfo.workingDir,
+        workdirIsLocal: dirInfo.workdirIsLocal,
+      }, snapshot.revision);
       if (!res || !res.ok) {
         await sendReply({ ok: false, error: res?.message || '远端 OpenViking 操作执行失败。' });
         return;
@@ -3153,11 +3393,13 @@ async function handleToolCall(msg) {
       return;
     }
 
-    const invokeRpc = () => cindy.node.request({
-      method,
-      params: { ...params, configRevision: snapshot.revision },
-      timeoutMs: 35000,
-    });
+    const invokeRpc = () => method === 'ov/ui-action'
+      ? invokeUiAction(params, snapshot.revision)
+      : cindy.node.request({
+        method,
+        params: { ...params, configRevision: snapshot.revision },
+        timeoutMs: 35000,
+      });
     const res = await withLocalBusy(invokeRpc);
 
     if (!res || !res.ok) {
@@ -3283,6 +3525,7 @@ cindy.onHostMessage(async (msg) => {
 
   if (msg.type === 'event' && msg.name === 'node-status') {
     configGate.resetWorker();
+    if (msg.state === 'running' || msg.state === 'ready') ensureWorkerHydration();
     if (msg.state === 'crashed') {
       localBusyCount = 0;
       statusSummary = { connected: false, latencyMs: null, pendingMessages: statusSummary.pendingMessages, working: false };
@@ -3329,10 +3572,6 @@ cindy.onHostMessage(async (msg) => {
       const turnSid = String(data.sessionId).trim();
       if (turnSid) {
         recentUserMessageRecallBySession.delete(turnSid);
-        if (pendingComposeCheckSessions.has(turnSid)) {
-          pendingComposeCheckSessions.delete(turnSid);
-          markComposeContextSeen(turnSid, false);
-        }
       }
     }
     if ([
@@ -3380,7 +3619,7 @@ cindy.onHostMessage(async (msg) => {
 void (async () => {
   await Promise.all([syncConfigToWorker(), cindy.ping().catch(() => {})]);
   updateGlobalIndicators(true);
-  await Promise.all([initLibraryAndHydrate(), scheduleHealthProbe(true)]);
+  await Promise.all([ensureWorkerHydration().promise, scheduleHealthProbe(true)]);
   if (hasDeviceSync()) {
     void getMultiDeviceSummary({ refreshPeers: true, subscribe: true }).catch(() => {});
   }

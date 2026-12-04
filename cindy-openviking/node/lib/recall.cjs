@@ -11,7 +11,7 @@ const {
   compactRecallQuery,
   formatMcpFallbackBlock,
   appendInlineRecall,
-  stripInlineRecall,
+  removeAppendedRecall,
 } = require('../../recall-policy.js');
 
 const { connectionScope, parseListSetting } = require('./config.cjs');
@@ -205,8 +205,9 @@ function globToRegex(glob) {
 }
 
 function isBypassed(cfg, { sessionId = '', engine = '', workdir = '' } = {}) {
-  const bypassedEngines = parseListSetting(cfg?.bypassEngines).map((e) => e.toLowerCase());
-  if (engine && bypassedEngines.includes(String(engine).toLowerCase())) {
+  const normalizeEngine = (value) => String(value).toLowerCase().replace(/^claude-code$/, 'cc');
+  const bypassedEngines = parseListSetting(cfg?.bypassEngines).map(normalizeEngine);
+  if (engine && bypassedEngines.includes(normalizeEngine(engine))) {
     return true;
   }
   const patterns = parseListSetting(cfg?.bypassSessionPatterns);
@@ -1035,7 +1036,7 @@ class RecallManager {
     return true;
   }
 
-  putPreRecalledSnapshot({ sessionId = '', scope = '', items = [], body = '', count = 0 } = {}) {
+  putPreRecalledSnapshot({ sessionId, scope, workdir, workdirIsLocal, items, body, count }) {
     const now = Date.now();
     for (const [key, entry] of this.preRecalledSnapshots.entries()) {
       if (entry.expiresAt <= now) this.preRecalledSnapshots.delete(key);
@@ -1051,8 +1052,10 @@ class RecallManager {
       : [];
     this.preRecalledSnapshots.set(token, {
       token,
-      sessionId: String(sessionId || ''),
-      scope: String(scope || ''),
+      sessionId,
+      scope,
+      workdir,
+      workdirIsLocal,
       uris,
       body: String(body || ''),
       count: Math.max(1, Number(count) || uris.length || 1),
@@ -1062,7 +1065,7 @@ class RecallManager {
     return token;
   }
 
-  getPreRecalledSnapshot(token, scope = '') {
+  getPreRecalledSnapshot(token, { sessionId, scope, workdir, workdirIsLocal }) {
     const key = String(token || '').trim();
     if (!key) return null;
     const entry = this.preRecalledSnapshots.get(key);
@@ -1071,7 +1074,8 @@ class RecallManager {
       this.preRecalledSnapshots.delete(key);
       return null;
     }
-    if (scope && entry.scope && entry.scope !== scope) return null;
+    if (!sessionId || !scope || entry.sessionId !== sessionId || entry.scope !== scope ||
+      entry.workdir !== workdir || (entry.workdirIsLocal != null && entry.workdirIsLocal !== workdirIsLocal)) return null;
     return entry;
   }
 
@@ -1542,9 +1546,16 @@ class RecallManager {
    * Bounded pre-send recall handler for Cindy `will-user-message`.
    * Reuses recallForContext search pipeline with no prewarm, no 6h cache fallback, and no MCP fallback block.
    */
-  async recallForUserMessage({ cfg, sessionId = '', ovSessionId = '', text = '', peerId = '', engine = '', workdir = '', budgetMs = 1800, mode = '', recordAudit = true } = {}) {
+  async recallForUserMessage({
+    cfg, sessionId = '', ovSessionId = '', text = '', previousBlock = '', peerId = '', engine = '',
+    workdir = '', workspace, budgetMs = 1800, mode = '', recordAudit = true,
+    hasUploadedSessionMessages = false,
+  } = {}) {
     const effectiveMode = normalizeUserMessageRecallMode(mode || cfg?.userMessageRecallMode);
     if (effectiveMode === 'off') {
+      return { action: 'allow', text: '', audit: null };
+    }
+    if (effectiveMode === 'pointer' && (!sessionId || !workspace)) {
       return { action: 'allow', text: '', audit: null };
     }
     const scope = connectionScope(cfg);
@@ -1558,8 +1569,9 @@ class RecallManager {
       return { action: 'allow', text: '', audit: null };
     }
 
-    const baseText = stripInlineRecall(text);
-    if (!baseText || baseText.length < 2 || USER_MESSAGE_SLASH_COMMAND_RE.test(baseText) || isAckOrFillerQuery(baseText)) {
+    const baseText = removeAppendedRecall(text, previousBlock);
+    const query = baseText.trim();
+    if (query.length < 2 || USER_MESSAGE_SLASH_COMMAND_RE.test(query) || isAckOrFillerQuery(query)) {
       return { action: 'allow', text: '', audit: null };
     }
 
@@ -1574,6 +1586,7 @@ class RecallManager {
       budgetMs,
       recordAudit: false,
       _inlineOnly: true,
+      hasUploadedSessionMessages,
     });
     const raw = ctxRes?._raw;
     if (!raw || raw.source === 'none' || raw.rewriteState === 'no_relevant') {
@@ -1589,7 +1602,9 @@ class RecallManager {
 
     if (effectiveMode === 'pointer') {
       const snapshotBody = this.formatInlineMemoryBody(raw.renderedText, items, { maxItemChars: 800, maxTotalChars: 12000 }) || inlineBody;
-      const token = this.putPreRecalledSnapshot({ sessionId, scope, items, body: snapshotBody, count: hitCount });
+      const token = this.putPreRecalledSnapshot({
+        sessionId, scope, ...workspace, items, body: snapshotBody, count: hitCount,
+      });
       const appended = appendInlineRecall(baseText, { mode: 'pointer', count: hitCount, token });
       if (!appended) {
         this.preRecalledSnapshots.delete(token);

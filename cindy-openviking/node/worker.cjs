@@ -2,8 +2,10 @@
 
 const readline = require('node:readline');
 const { randomUUID } = require('node:crypto');
-const { hasInlineRecall, parseRecalledPointerUri } = require('../recall-policy.js');
-const { connectionScope, normalizeConfig, normalizeEndpoint } = require('./lib/config.cjs');
+const {
+  hasInlineRecall, parseRecalledPointerUri, PRE_RECALLED_RESULT_TITLE, PRE_RECALLED_RESULT_INTRO,
+} = require('../recall-policy.js');
+const { connectionScope, normalizeConfig, normalizeEndpoint, parseListSetting } = require('./lib/config.cjs');
 const { getHealth, getSystemStatus, setRemoteActivityListener } = require('./lib/ov-http.cjs');
 const { repositoryAction } = require('./lib/repository.cjs');
 const { parseExplorerToolResult } = require('./lib/explorer-parser.cjs');
@@ -30,6 +32,7 @@ const REMOTE_ACTIVITY_FRESH_MS = 60 * 1000;
 
 let currentConfig = normalizeConfig({ enabled: false, connectionIdentity: null });
 let configRevision = 0;
+let recallStateHydrated = false;
 let lastHealthSnapshot = null;
 let lastRemoteOk = { endpoint: '', at: 0 };
 let healthProbeInFlight = null;
@@ -44,6 +47,7 @@ let prewarmManager = new PrewarmManager({ onPersist: (patch) => { if (!stdinClos
 let recallManager = new RecallManager(prewarmManager);
 const turnToolUsage = new Map();
 const sessionPolicies = new Map();
+const policyChangesBeforeHydrate = new Map();
 const pendingHistoryPointerBySession = new Map();
 
 function formatSessionHistoryPointer(ovSessionId) {
@@ -74,27 +78,37 @@ function getSessionPolicy(sessionId) {
   return { ...existing };
 }
 
-function setSessionPolicy(sessionId, patch = {}) {
+function setSessionPolicy(sessionId, patch = {}, { deferPersist = false } = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return null;
-  const prev = getSessionPolicy(sid);
-  const recallEnabled = patch.recallEnabled !== undefined ? normalizePolicyFlag(patch.recallEnabled) : prev.recallEnabled;
-  const captureEnabled = patch.captureEnabled !== undefined ? normalizePolicyFlag(patch.captureEnabled) : prev.captureEnabled;
-  if (recallEnabled === null && captureEnabled === null) {
-    sessionPolicies.delete(sid);
-    schedulePersist({ deleteSessionPolicyIds: [sid] });
-    return { sessionId: sid, recallEnabled: null, captureEnabled: null, updatedAt: Date.now() };
+  const change = { sessionId: sid, updatedAt: Date.now() };
+  if (patch.recallEnabled !== undefined) change.recallEnabled = normalizePolicyFlag(patch.recallEnabled);
+  if (patch.captureEnabled !== undefined) change.captureEnabled = normalizePolicyFlag(patch.captureEnabled);
+  const next = { ...getSessionPolicy(sid), ...change };
+  storeSessionPolicy(next);
+  let persistPatch;
+  if (!recallStateHydrated) {
+    policyChangesBeforeHydrate.set(sid, { ...policyChangesBeforeHydrate.get(sid), ...change });
+    persistPatch = { upsertSessionPolicies: [change] };
+  } else if (sessionPolicies.has(sid)) {
+    persistPatch = { upsertSessionPolicies: [next] };
+  } else {
+    persistPatch = { deleteSessionPolicyIds: [sid] };
   }
-  const next = { sessionId: sid, recallEnabled, captureEnabled, updatedAt: Date.now() };
-  sessionPolicies.set(sid, next);
-  schedulePersist({ upsertSessionPolicies: [next] });
-  return { ...next };
+  if (!deferPersist) schedulePersist(persistPatch);
+  return { policy: { ...next }, persistPatch };
+}
+
+function storeSessionPolicy(policy) {
+  if (policy.recallEnabled === null && policy.captureEnabled === null) sessionPolicies.delete(policy.sessionId);
+  else sessionPolicies.set(policy.sessionId, policy);
 }
 
 function recordToolUsage(params, result) {
   const sessionId = params.sessionContext?.session_id;
   if (!sessionId || !result || result.isError) return;
   const operation = params.tool === 'call_tool' ? params.args?.name : params.tool;
+  if (operation === 'ov_read' && parseRecalledPointerUri(params.args?.uri) && !result._recalledUris) return;
   const kind = ['ov_remember', 'remember', 'write', 'edit', 'add_skill'].includes(operation) ? 'writes'
     : ['ov_search', 'ov_read', 'read', 'find', 'search', 'grep', 'glob', 'list', 'tree', 'rule_search', 'session_history'].includes(operation) ? 'reads'
       : '';
@@ -324,7 +338,7 @@ function schedulePersist(patch = {}) {
   for (const p of patch.upsertSessionPolicies || []) {
     if (p && p.sessionId) {
       persistBuffer.deleteSessionPolicyIds.delete(p.sessionId);
-      persistBuffer.upsertSessionPolicies.set(p.sessionId, { ...p });
+      persistBuffer.upsertSessionPolicies.set(p.sessionId, { ...persistBuffer.upsertSessionPolicies.get(p.sessionId), ...p });
       changed = true;
     }
   }
@@ -809,7 +823,7 @@ async function executeStartupRemember(args, actorPeerId, cfg) {
   }
 }
 
-async function executeStartupRead(args, actorPeerId, cfg) {
+async function executeStartupRead(args, actorPeerId, cfg, sessionContext) {
   const uri = String(args?.uri || '').trim();
   const mode = String(args?.mode || 'read').toLowerCase();
   if (!uri || !uri.startsWith('viking://')) {
@@ -818,7 +832,13 @@ async function executeStartupRead(args, actorPeerId, cfg) {
 
   const recalledToken = parseRecalledPointerUri(uri);
   if (recalledToken) {
-    const snap = recallManager.getPreRecalledSnapshot(recalledToken, connectionScope(cfg));
+    const snap = recallManager.getPreRecalledSnapshot(recalledToken, {
+      sessionId: String(sessionContext?.session_id || '').trim(),
+      scope: connectionScope(cfg),
+      workdir: sessionContext?.workdir === null ? '' :
+        typeof sessionContext?.workdir === 'string' ? sessionContext.workdir.trim() : undefined,
+      workdirIsLocal: sessionContext?.workdir_is_local,
+    });
     if (!snap) {
       return {
         isError: false,
@@ -826,8 +846,8 @@ async function executeStartupRead(args, actorPeerId, cfg) {
       };
     }
     const text = [
-      `[OpenViking 预召回参考资料（共 ${snap.count} 条）]`,
-      '以下为本轮发前预召回的记忆摘要；如需查看某条目的完整正文，请对具体 viking:// 路径再次调用 ov_read。',
+      `${PRE_RECALLED_RESULT_TITLE}${snap.count} 条）]`,
+      PRE_RECALLED_RESULT_INTRO,
       snap.body,
     ].join('\n');
     return {
@@ -937,16 +957,11 @@ async function handleModelToolCall(params, cfg) {
   if (tool === 'ov_remember') return await executeStartupRemember(args, actorPeer.peerId, cfg);
   if (tool === 'ov_read') {
     const audit = cindySessionId ? recallManager.getAudit(cindySessionId) : null;
-    const result = await executeStartupRead(args, actorPeer.peerId, cfg);
-    if (!result.isError && String(args.mode || 'read').toLowerCase() === 'read') {
-      const observedUris = Array.isArray(result._recalledUris) && result._recalledUris.length > 0
-        ? result._recalledUris
-        : [String(args.uri || '').trim()];
+    const result = await executeStartupRead(args, actorPeer.peerId, cfg, sessionContext);
+    const uri = String(args.uri || '').trim();
+    const observedUris = parseRecalledPointerUri(uri) ? result._recalledUris : [uri];
+    if (!result.isError && observedUris && String(args.mode || 'read').toLowerCase() === 'read') {
       observeRecallReferences(audit, 'read', observedUris);
-    }
-    if (result && Object.prototype.hasOwnProperty.call(result, '_recalledUris')) {
-      const { _recalledUris: _ignored, ...cleanResult } = result;
-      return cleanResult;
     }
     return result;
   }
@@ -1325,15 +1340,16 @@ async function handleUiMemoryAction(params, cfg) {
       if (!sessionId) {
         return { isError: true, content: [{ type: 'text', text: '缺少目标会话 ID，无法更新会话旁路开关。' }] };
       }
-      const policy = setSessionPolicy(sessionId, {
+      const confirmPersist = params.confirmPolicyPersist === true;
+      const { policy, persistPatch } = setSessionPolicy(sessionId, {
         ...(params.recallEnabled !== undefined ? { recallEnabled: params.recallEnabled } : {}),
         ...(params.captureEnabled !== undefined ? { captureEnabled: params.captureEnabled } : {}),
-      });
-      flushPersistNotification();
+      }, { deferPersist: confirmPersist });
+      if (!confirmPersist) flushPersistNotification();
       emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
       return {
         content: [{ type: 'text', text: '已更新当前会话的 OpenViking 策略。' }],
-        structuredContent: { ok: true, policy },
+        structuredContent: confirmPersist ? { ok: true, policy, _persistPatch: persistPatch } : { ok: true, policy },
       };
     }
 
@@ -1460,6 +1476,9 @@ async function handleRequest(request) {
   }
 
   if (method === 'ov/hydrate') {
+    if (params.configRevision !== undefined && params.configRevision !== configRevision) {
+      throw new Error('OpenViking 配置已变更，请重试。');
+    }
     captureManager.hydrate({
       sessions: params.sessions || [],
       pending: params.pending || [],
@@ -1469,18 +1488,21 @@ async function handleRequest(request) {
       audits: (params.audits || []).filter((audit) => audit.scope && audit.scope === activeScope),
       prewarms: (params.prewarms || []).filter((pw) => pw && pw.cacheKey && (pw.cacheKey === activeScope || pw.cacheKey.startsWith(activeScope + ':'))),
     });
-    for (const p of params.sessionPolicies || []) {
-      if (p && p.sessionId && !sessionPolicies.has(p.sessionId)) {
-        const recallEnabled = normalizePolicyFlag(p.recallEnabled);
-        const captureEnabled = normalizePolicyFlag(p.captureEnabled);
-        if (recallEnabled !== null || captureEnabled !== null) {
-          sessionPolicies.set(p.sessionId, {
-            sessionId: p.sessionId,
-            recallEnabled,
-            captureEnabled,
-            updatedAt: Number(p.updatedAt) || 0,
-          });
-        }
+    const fullState = Array.isArray(params.sessions) && Array.isArray(params.pending) && Array.isArray(params.sessionPolicies);
+    if (!recallStateHydrated && Array.isArray(params.sessionPolicies)) {
+      if (fullState) sessionPolicies.clear();
+      for (const p of params.sessionPolicies) {
+        if (!p?.sessionId) continue;
+        storeSessionPolicy({
+          sessionId: p.sessionId,
+          recallEnabled: normalizePolicyFlag(p.recallEnabled),
+          captureEnabled: normalizePolicyFlag(p.captureEnabled),
+          updatedAt: Number(p.updatedAt) || 0,
+        });
+      }
+      // Explicit resets (null) and updates during restore take precedence over the SQLite snapshot.
+      for (const [sid, change] of policyChangesBeforeHydrate) {
+        storeSessionPolicy({ ...getSessionPolicy(sid), ...change });
       }
     }
     if (params.startup !== false && (params.configRevision === undefined || params.configRevision === configRevision)) {
@@ -1490,6 +1512,10 @@ async function handleRequest(request) {
           emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
         }
       });
+    }
+    if (fullState) {
+      recallStateHydrated = true;
+      policyChangesBeforeHydrate.clear();
     }
     return { ok: true, hydrated: true };
   }
@@ -1503,10 +1529,15 @@ async function handleRequest(request) {
   }
 
   if (method === 'ov/recall-user-message') {
+    if (!recallStateHydrated) return { action: 'allow', text: '', audit: null };
     return await runWithWorking(async () => {
       const enteredAt = Date.now();
       const cfg = currentConfig;
       const sessionId = String(params.sessionId || '').trim();
+      const engine = String(params.engine || '').trim();
+      if (!engine && parseListSetting(cfg.bypassEngines).length > 0) {
+        return { action: 'allow', text: '', audit: null };
+      }
       turnToolUsage.delete(sessionId);
       pendingAssistantFooterMsg.delete(sessionId);
       lastComputedFooterBySession.delete(sessionId);
@@ -1529,20 +1560,25 @@ async function handleRequest(request) {
         return { action: 'allow', text: '', audit: null };
       }
       const st = captureManager.getSessionState(cfg, sessionId);
-      const workdir = String(params.workdir || st?.workdir || '').trim();
-      const peer = resolveWorkspacePeer(workdir, Boolean(params.workdir) && params.workdirIsLocal === true);
+      const hostWorkdir = typeof params.workdir === 'string' ? params.workdir.trim() : undefined;
+      const workdir = hostWorkdir ?? String(st?.workdir || '').trim();
+      const workdirIsLocal = params.workdirIsLocal === true;
+      const peer = resolveWorkspacePeer(workdir, workdirIsLocal);
       const effectiveBudgetMs = resolveEffectiveBudgetMs(params, enteredAt, 1800);
       const result = await recallManager.recallForUserMessage({
         cfg,
         sessionId,
         ovSessionId: ovSessionIdFromCindy(sessionId),
         text: params.text || '',
+        previousBlock: params.previousBlock || '',
         peerId: peer.peerId,
-        engine: st?.engine || '',
+        engine,
         workdir,
+        workspace: hostWorkdir === undefined ? undefined : { workdir: hostWorkdir, workdirIsLocal: params.workdirIsLocal },
         budgetMs: effectiveBudgetMs,
         mode: params.mode || cfg.userMessageRecallMode,
         recordAudit: false,
+        hasUploadedSessionMessages: captureManager.hasUploadedSessionMessages(cfg, sessionId),
       });
       if (cfg !== currentConfig) return { action: 'allow', text: '', audit: null };
       let deferredStatus = null;
@@ -1580,7 +1616,7 @@ async function handleRequest(request) {
   }
 
   if (method === 'ov/recall-context') {
-    if (hasInlineRecall(params.text || '')) {
+    if (!recallStateHydrated || hasInlineRecall(params.text || '')) {
       return { action: 'allow', blocks: [], audit: null };
     }
     return await runWithWorking(async () => {
@@ -1697,6 +1733,7 @@ async function handleRequest(request) {
   }
 
   if (method === 'ov/search-memory') {
+    if (!recallStateHydrated) return { action: 'allow', entries: [] };
     return await runWithWorking(async () => {
       const enteredAt = Date.now();
       const cfg = currentConfig;
@@ -1849,6 +1886,10 @@ async function handleRequest(request) {
             revision: panelRevision(),
           });
         }
+      }
+      if (result && Object.prototype.hasOwnProperty.call(result, '_recalledUris')) {
+        const { _recalledUris: _ignored, ...cleanResult } = result;
+        return cleanResult;
       }
       return result;
     });

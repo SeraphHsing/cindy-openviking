@@ -67,6 +67,8 @@ var INLINE_RECALL_MIN_BUDGET_CHARS = 400;
 var RECALLED_POINTER_URI_PREFIX = 'viking://ov/recalled/';
 var INLINE_RECALL_HEADER = '---\n[OpenViking 参考资料]';
 var INLINE_RECALL_FOOTER = '[以上为 OpenViking 自动召回参考资料]';
+var PRE_RECALLED_RESULT_TITLE = '[OpenViking 预召回参考资料（共 ';
+var PRE_RECALLED_RESULT_INTRO = '以下为本轮发前预召回的记忆摘要；如需查看某条目的完整正文，请对具体 viking:// 路径再次调用 ov_read。';
 var INLINE_RECALL_BLOCK_RE = /\n*---\n\[OpenViking 参考资料\]\n[\s\S]*?\n\[以上为 OpenViking 自动召回参考资料\]/g;
 var POINTER_RECALL_LINE_RE = /\n*\[OpenViking · 已预召回 \d+ 条记忆，如需参考请用 ov_read 读取 viking:\/\/ov\/recalled\/[a-z0-9_-]+\]/gi;
 var RECALLED_POINTER_URI_RE = /^viking:\/\/ov\/recalled\/([a-z0-9_-]{4,64})$/i;
@@ -95,6 +97,17 @@ function stripInlineRecall(text) {
     .replace(POINTER_RECALL_LINE_RE, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+function removeAppendedRecall(text, previousBlock) {
+  const raw = String(text || '');
+  const suffix = previousBlock && `\n\n${previousBlock}`;
+  return suffix && raw.endsWith(suffix) ? raw.slice(0, -suffix.length) : raw;
+}
+
+function isPreRecalledResult(text) {
+  return typeof text === 'string' && text.trimStart().startsWith(PRE_RECALLED_RESULT_TITLE) &&
+    text.split(/\r?\n/, 2)[1] === PRE_RECALLED_RESULT_INTRO;
 }
 
 function sanitizeInlineBody(body) {
@@ -131,13 +144,14 @@ function appendInlineRecall(rawText, {
   body = '',
   count = 0,
   token = '',
+  previousBlock = '',
   maxBlockChars = INLINE_RECALL_DEFAULT_MAX_CHARS,
   maxTotalChars = USER_MESSAGE_REWRITE_MAX_CHARS,
 } = {}) {
   const normalizedMode = normalizeUserMessageRecallMode(mode);
   if (normalizedMode === 'off') return null;
-  const baseText = stripInlineRecall(rawText);
-  if (!baseText) return null;
+  const baseText = removeAppendedRecall(rawText, previousBlock);
+  if (!baseText.trim()) return null;
 
   if (normalizedMode === 'pointer') {
     const line = formatPointerRecallLine(count, token);
@@ -208,6 +222,8 @@ if (typeof module !== 'undefined' && module.exports) {
     RECALLED_POINTER_URI_PREFIX,
     INLINE_RECALL_HEADER,
     INLINE_RECALL_FOOTER,
+    PRE_RECALLED_RESULT_TITLE,
+    PRE_RECALLED_RESULT_INTRO,
     normalizeRecallFallbackMode,
     normalizeUserMessageRecallMode,
     formatMcpFallbackBlock,
@@ -216,6 +232,8 @@ if (typeof module !== 'undefined' && module.exports) {
     appendInlineRecall,
     hasInlineRecall,
     stripInlineRecall,
+    removeAppendedRecall,
+    isPreRecalledResult,
     parseRecalledPointerUri,
     estimateTokens,
   };

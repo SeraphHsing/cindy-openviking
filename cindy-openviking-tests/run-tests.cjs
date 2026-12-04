@@ -1404,6 +1404,7 @@ async function main() {
       const beforeWarmup = mock.requests.length;
       const initRes = await rpc('ov/init', { config: { endpoint: mock.baseUrl, recall_timeout_ms: 1500 } });
       assert.equal(initRes.ok, true);
+      await rpc('ov/hydrate', { startup: false, sessions: [], pending: [], sessionPolicies: [] });
 
       const warmDeadline = Date.now() + 1500;
       while (!mock.requests.slice(beforeWarmup).some((request) => request.body?.method === 'tools/list') && Date.now() < warmDeadline) {
@@ -1965,6 +1966,7 @@ async function main() {
 
       try {
         await rpc('ov/init', { config: { endpoint: mock.baseUrl, recall_timeout_ms: 1500, commit_token_threshold: 99999 } });
+        await rpc('ov/hydrate', { startup: false, sessions: [], pending: [], sessionPolicies: [] });
         await rpc('ov/probe-health', {});
 
         // Item 2a: rapid did-message-created events coalesce into 1 debounced ov/persist (~500ms)
@@ -2181,6 +2183,7 @@ async function main() {
           node: {
             request: async ({ method, params }) => {
               rpcCalls.push({ method, params });
+              if (method === 'ov/hydrate') return { ok: true, result: { hydrated: true } };
               if (method === 'ov/recall-context' || method === 'ov/search-memory') {
                 if (typeof harness.recallHandler === 'function') {
                   return await harness.recallHandler(method, params);
@@ -2559,6 +2562,9 @@ async function main() {
         data: { sessionId: 's-light-after', text: 'mid flight worker restart' },
       });
       assert.equal(sent.find((x) => x.hookId === 'h-ctx-worker-restart').action, 'allow', 'worker restart mid-recall must drop stale context via epoch mismatch');
+      h1.fetchDelayMs = 0;
+      await hostHandler({ type: 'event', name: 'node-status', state: 'running' });
+      await new Promise(setImmediate);
 
       // Mid-flight credential_revisions mutation in /kv still drops stale recall results
       h1.recallHandler = async () => {
@@ -3884,11 +3890,19 @@ async function main() {
       // Resending an already-annotated message strips previous block instead of nesting
       const resent = policy.appendInlineRecall(inlineAppended.text, {
         mode: 'inline',
+        previousBlock: inlineAppended.block,
         body: '- [viking://user/default/memories/new.md] 最新记忆',
       });
       assert.ok(resent);
       assert.equal((resent.text.match(/\[OpenViking 参考资料\]/g) || []).length, 1);
       assert.equal(policy.stripInlineRecall(resent.text), userOrig);
+
+      const formatted = `  indented\r\n\r\n\r\n${inlineAppended.block}\nquoted above  \n`;
+      for (const mode of ['inline', 'pointer']) {
+        const options = { mode, body: 'memory body', token: 'a1b2c3d4', previousBlock: inlineAppended.block };
+        assert.equal(policy.appendInlineRecall(formatted, options).baseText, formatted);
+        assert.equal(policy.appendInlineRecall(formatted + '\n\n' + inlineAppended.block, options).baseText, formatted);
+      }
 
       // Dynamic budget guard: refuses inline attach when < 400 chars remain under 15800 cap
       const nearCapUser = '问'.repeat(15500);
@@ -3935,6 +3949,26 @@ async function main() {
       assert.equal(pending2.contentClean, `${userOrig}\nok`);
       assert.equal(policy.hasInlineRecall(pending2.contentClean), false);
       assert.equal(pending2.parts.find((p) => p.type === 'text').text, userOrig);
+
+      const summary = `${policy.PRE_RECALLED_RESULT_TITLE}1 条）]\n${policy.PRE_RECALLED_RESULT_INTRO}\nsecret snapshot`;
+      assert.equal(cap.enqueueRawMessage(capCfg, capSession, {
+        role: 'tool_result', messageId: 'm-read', content: summary,
+      }), false);
+      for (const [text, captured] of [[summary, false], ['ordinary JSON result', true]]) {
+        assert.equal(cap.enqueueRawMessage(capCfg, capSession, {
+          role: 'tool_result', messageId: `m-json-${captured}`,
+          content: JSON.stringify({ content: [{ type: 'text', text }] }),
+        }), captured);
+      }
+      assert.equal(cap.enqueueRawMessage(capCfg, capSession, {
+        role: 'assistant', messageId: 'm-mixed', content: [
+          { type: 'text', text: 'keep this ordinary text' },
+          { type: 'tool_result', name: 'ov_read', output: { content: [{ type: 'text', text: summary }] } },
+          { type: 'tool_result', name: 'ov_read', output: 'ordinary full-text read' },
+        ],
+      }), true);
+      assert.doesNotMatch(JSON.stringify(cap.pending.find((p) => p.messageId === 'm-mixed')), /secret snapshot/);
+      assert.match(JSON.stringify(cap.pending.find((p) => p.messageId === 'm-mixed')), /ordinary full-text read/);
     });
 
     await test('recallForUserMessage & worker.cjs handle inline, pointer ov_read cache, dedup, and footer', async () => {
@@ -3955,11 +3989,21 @@ async function main() {
 
       // Inline mode rewrites with clean A+ block (no XML/prewarm)
       mock.setSearchMode('ok');
+      const filterStart = mock.requests.length;
+      const filteredParams = {
+        cfg: { ...baseCfg, recallQueryFilters: ['d/DO_NOT_SEND/'] },
+        text: `${'prefix '.repeat(180)}DO_NOT_SEND${' suffix'.repeat(180)}`,
+      };
+      await rm.recallForContext(filteredParams);
+      assert.equal((await rm.recallForUserMessage(filteredParams)).action, 'allow');
+      assert.equal(mock.requests.slice(filterStart).filter((r) => r.url.includes('/search/')).length, 0);
+      const originalText = '  请查一下我们的工作区部署约定\n\n\n  补充条件\n';
+      const firstSearchIndex = mock.requests.length;
       const inlineRes = await rm.recallForUserMessage({
         cfg: baseCfg,
         sessionId: 's-um-1',
         ovSessionId: 'cd-s-um-1',
-        text: '请查一下我们的工作区部署约定',
+        text: originalText,
       });
       assert.equal(inlineRes.action, 'rewrite');
       assert.equal(inlineRes.mode, 'inline');
@@ -3968,6 +4012,18 @@ async function main() {
       assert.equal(inlineRes.audit.trigger, 'will-user-message');
       assert.equal(inlineRes.audit.deliveryMode, 'inline');
       assert.equal(inlineRes.audit.memoryDelivered, true);
+      assert.equal(inlineRes.text, originalText + '\n\n' + inlineRes.block);
+      const firstSearch = mock.requests.slice(firstSearchIndex).find((req) => req.url.includes('/search/'));
+      assert.ok(firstSearch);
+      assert.equal(firstSearch.body.session_id, undefined);
+      assert.equal(firstSearch.body.dedup_turns, undefined);
+      const uploadedSearchIndex = mock.requests.length;
+      await rm.recallForUserMessage({
+        cfg: baseCfg, sessionId: 's-um-1', ovSessionId: 'cd-s-um-1',
+        text: '查找已上传轮次后的部署约定', hasUploadedSessionMessages: true,
+      });
+      const uploadedSearch = mock.requests.slice(uploadedSearchIndex).find((req) => req.url.includes('/search/'));
+      assert.equal(uploadedSearch?.body?.session_id, 'cd-s-um-1');
 
       // Even when recall_fallback_mode === 'cache', remote offline or no-relevant stays allow (never writes stale 6h cache into bubble)
       mock.setSearchMode('offline');
@@ -4007,6 +4063,7 @@ async function main() {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       const pendingRpc = new Map();
+      const workerNotifications = [];
       let nextRpcId = 1;
       let stdoutBuf = '';
       workerProc.stdout.on('data', (chunk) => {
@@ -4022,6 +4079,8 @@ async function main() {
               const { resolve } = pendingRpc.get(msg.id);
               pendingRpc.delete(msg.id);
               resolve(msg);
+            } else if (msg.id == null && msg.method) {
+              workerNotifications.push(msg);
             }
           } catch {}
         }
@@ -4053,10 +4112,89 @@ async function main() {
         });
         assert.equal(initRes.result.ok, true);
 
+        const reqsBeforeHydrate = mock.requests.length;
+        const recallParams = {
+          sessionId: 's-worker-ptr', text: '回忆一下 OpenViking 接入细节', mode: 'pointer', workdir: '/project/alpha',
+          query: '回忆一下 OpenViking 接入细节',
+        };
+        for (const method of ['ov/recall-user-message', 'ov/recall-context', 'ov/search-memory']) {
+          assert.equal((await callWorker(method, recallParams)).result.action, 'allow');
+        }
+        assert.equal(mock.requests.slice(reqsBeforeHydrate).filter((req) => req.url.includes('/search/')).length, 0);
+        const notifBeforeDirect = workerNotifications.filter((n) => n.method === 'ov/persist').length;
+        const directRes = await callWorker('ov/ui-action', { action: 'set_session_policy', sessionId: 'reset-before-hydrate', recallEnabled: null });
+        assert.equal('_persistPatch' in directRes.result.structuredContent, false);
+        assert.ok(workerNotifications.filter((n) => n.method === 'ov/persist').length > notifBeforeDirect);
+
+        const notifBeforeConfirm = workerNotifications.filter((n) => n.method === 'ov/persist').length;
+        const confirmedPreHydrate = await callWorker('ov/ui-action', {
+          action: 'set_session_policy', sessionId: 'partial-before-hydrate', captureEnabled: false, confirmPolicyPersist: true,
+        });
+        assert.deepEqual(confirmedPreHydrate.result.structuredContent._persistPatch.upsertSessionPolicies[0].captureEnabled, false);
+        assert.equal(confirmedPreHydrate.result.structuredContent._persistPatch.upsertSessionPolicies[0].recallEnabled, undefined);
+        assert.equal(workerNotifications.filter((n) => n.method === 'ov/persist').length, notifBeforeConfirm);
+        const snapshot = {
+          startup: false,
+          sessions: [{
+            sessionId: 's-worker-uploaded', ovSessionId: 'cd-s-worker-uploaded', estPendingTokens: 12,
+            scope: connectionScope(normalizeConfig({ enabled: true, endpoint: mock.baseUrl, connectionIdentity: 'test-ptr' })),
+          }],
+          pending: [],
+          sessionPolicies: [
+            { sessionId: 'reset-before-hydrate', recallEnabled: false },
+            { sessionId: 'partial-before-hydrate', recallEnabled: false },
+            { sessionId: 'untouched-policy', recallEnabled: false },
+          ],
+        };
+        assert.ok((await callWorker('ov/hydrate', { ...snapshot, audits: {} })).error);
+        const hydrated = await callWorker('ov/hydrate', snapshot);
+        assert.equal(hydrated.result.hydrated, true);
+        assert.equal((await callWorker('ov/hydrate', snapshot)).result.hydrated, true);
+
+        const notifBeforeHydratedConfirm = workerNotifications.filter((n) => n.method === 'ov/persist').length;
+        const hydratedSet = await callWorker('ov/ui-action', {
+          action: 'set_session_policy', sessionId: 'confirm-after-hydrate', recallEnabled: false, confirmPolicyPersist: true,
+        });
+        assert.equal(hydratedSet.result.structuredContent._persistPatch.upsertSessionPolicies[0].recallEnabled, false);
+        const hydratedReset = await callWorker('ov/ui-action', {
+          action: 'set_session_policy', sessionId: 'confirm-after-hydrate', recallEnabled: null, confirmPolicyPersist: true,
+        });
+        assert.deepEqual(hydratedReset.result.structuredContent._persistPatch, { deleteSessionPolicyIds: ['confirm-after-hydrate'] });
+        assert.equal(workerNotifications.filter((n) => n.method === 'ov/persist').length, notifBeforeHydratedConfirm);
+        for (const [sessionId, recallEnabled, captureEnabled] of [
+          ['reset-before-hydrate', null, null],
+          ['partial-before-hydrate', false, false],
+          ['untouched-policy', false, null],
+        ]) {
+          const { result } = await callWorker('ov/ui-state', { sessionId, fast: true });
+          assert.equal(result.structuredContent.sessionPolicy.recallEnabled, recallEnabled);
+          assert.equal(result.structuredContent.sessionPolicy.captureEnabled, captureEnabled);
+        }
+        const reqsBeforeDisabled = mock.requests.length;
+        for (const method of ['ov/recall-user-message', 'ov/recall-context', 'ov/search-memory']) {
+          assert.equal((await callWorker(method, { ...recallParams, sessionId: 'untouched-policy' })).result.action, 'allow');
+        }
+        assert.equal(mock.requests.slice(reqsBeforeDisabled).filter((req) => req.url.includes('/search/')).length, 0);
+        assert.equal((await callWorker('ov/recall-context', {
+          sessionId: 'reset-before-hydrate', text: '回忆部署流程和发布偏好',
+        })).result.action, 'context');
+        assert.equal((await callWorker('ov/search-memory', {
+          sessionId: 'reset-before-hydrate', query: '查询项目 OpenViking 发布偏好',
+        })).result.action, 'memories');
+        const reqsBeforeUploaded = mock.requests.length;
+        const uploaded = await callWorker('ov/recall-user-message', {
+          sessionId: 's-worker-uploaded', text: '回忆前一轮已上传的发布约定', mode: 'inline',
+        });
+        assert.equal(uploaded.result.action, 'rewrite');
+        const uploadedRequest = mock.requests.slice(reqsBeforeUploaded).find((req) => req.url.includes('/search/'));
+        assert.equal(uploadedRequest?.body?.session_id, 'cd-s-worker-uploaded');
+        assert.ok(uploadedRequest.body.dedup_turns > 0);
+
         const ptrRes = await callWorker('ov/recall-user-message', {
           sessionId: 's-worker-ptr',
           text: '回忆一下 OpenViking 接入细节',
           mode: 'pointer',
+          workdir: '/project/alpha',
           budgetMs: 1800,
         });
         assert.equal(ptrRes.result.action, 'rewrite');
@@ -4086,7 +4224,7 @@ async function main() {
         const readRes = await callWorker('ov/tool', {
           tool: 'ov_read',
           args: { uri: ptrRes.result.pointerUri },
-          sessionContext: { session_id: 's-worker-ptr' },
+          sessionContext: { session_id: 's-worker-ptr', workdir: '/project/alpha', workdir_is_local: true },
         });
         assert.equal(readRes.result.isError, false);
         assert.equal(
@@ -4095,6 +4233,18 @@ async function main() {
           'ov_read on recalled pointer must serve from local cache with zero remote read requests',
         );
         assert.match(readRes.result.content[0].text, /OpenViking 预召回参考资料/);
+
+        for (const sessionContext of [
+          undefined,
+          { session_id: 'another-session', workdir: '/project/alpha', workdir_is_local: true },
+          { session_id: 's-worker-ptr', workdir: '/project/beta', workdir_is_local: true },
+          { session_id: 's-worker-ptr' },
+        ]) {
+          const denied = await callWorker('ov/tool', {
+            tool: 'ov_read', args: { uri: ptrRes.result.pointerUri, sessionId: 's-worker-ptr' }, sessionContext,
+          });
+          assert.match(denied.result.content[0].text, /已过期或已清理/);
+        }
 
         // Existing reply footer logic remains unchanged and reports injection + read
         const footerRes = await callWorker('ov/format-assistant-footer', {
@@ -4111,25 +4261,41 @@ async function main() {
         });
         assert.equal(expiredRes.result.isError, false);
         assert.match(expiredRes.result.content[0].text, /已过期或已清理/);
+
+        await callWorker('ov/init', {
+          config: {
+            enabled: true, endpoint: mock.baseUrl, recall_enabled: true, capture_enabled: false,
+            user_message_recall_mode: 'inline', bypass_engines: 'cc', connectionIdentity: 'test-ptr',
+          },
+        });
+        const reqsBeforeBypass = mock.requests.length;
+        for (const engine of ['claude-code', undefined]) {
+          const bypassed = await callWorker('ov/recall-user-message', {
+            sessionId: 'no-capture-state', text: '查找项目发布流程', engine,
+          });
+          assert.equal(bypassed.result.action, 'allow');
+        }
+        assert.equal(mock.requests.slice(reqsBeforeBypass).filter((r) => r.url.includes('/search/')).length, 0);
       } finally {
         workerProc.kill();
       }
     });
 
-    await test('main.js will-user-message handoff, dedup, SQLite persistence, self-heal, settings UI, and docs', async () => {
+    await test('main.js pre-send deadline, task-plugin handoff persistence, host metadata, settings UI, and docs', async () => {
       const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
       const composeTable = new Map();
       const historicalAudits = [
         { sessionId: 'sess-legacy-compose', trigger: 'will-compose-context', ts: Date.now() - 60000, items: [] },
       ];
 
-      function bootMainWithDb({ userRecallMode = 'inline', initialComposeRows = [] } = {}) {
-        for (const row of initialComposeRows) {
-          composeTable.set(row.session_id, { session_id: row.session_id, seen: row.seen, updated_at: row.updated_at || Date.now() });
-        }
+      function bootMainWithDb({ userRecallMode = 'inline', policyRows = [], restore = {} } = {}) {
         let hostHandler = null;
         const sent = [];
         const rpcCalls = [];
+        const syncReplies = [];
+        const taskMetadata = new Map();
+        let workerPolicies = new Map();
+        let readKv = async () => ({ ...settings });
         const settings = {
           enabled: true,
           endpoint: 'http://127.0.0.1:1933',
@@ -4138,7 +4304,9 @@ async function main() {
         };
         const sandbox = {
           console,
-          Date,
+          Date: class extends Date {
+            static now() { return Date.now() + (restore.clockOffsetMs || 0); }
+          },
           Math,
           JSON,
           URL,
@@ -4157,16 +4325,40 @@ async function main() {
           setInterval: () => 0,
           clearInterval: () => {},
           fetch: async (url) => {
-            if (url === '/kv') return { ok: true, json: async () => ({ ...settings }) };
+            if (url === '/kv') return { ok: true, json: readKv };
             return { ok: true, json: async () => [] };
           },
           cindy: {
             onHostMessage: (fn) => { hostHandler = fn; },
-            send: async (msg) => { sent.push(msg); },
+            send: async (msg) => {
+              sent.push(msg);
+              await restore.send?.(msg);
+            },
             ping: async () => ({ ok: true }),
             updateContribution: async () => {},
+            deviceSync: restore.enableDeviceSync ? async (req) => {
+              if (req.op === 'reply') syncReplies.push(req);
+              if (req.op === 'status') return { supported: true, peers: [] };
+              return { ok: true };
+            } : undefined,
+            host: {
+              call: async (_server, tool, args) => {
+                if (tool === 'get_task_digest') {
+                  return { structuredContent: {
+                    session_id: args.session_id, current_route: { harness: taskMetadata.get(args.session_id)?.agentKind },
+                  } };
+                }
+                if (tool === 'list_sessions') {
+                  return { structuredContent: { sessions: Array.from(taskMetadata, ([id, meta]) => ({ id, ...meta })) } };
+                }
+                return { isError: true };
+              },
+            },
             library: async (req) => {
-              if (req.op === 'open' || req.op === 'db.open') return { ok: true };
+              if (req.op === 'open' || req.op === 'db.open') {
+                await restore.openGate;
+                return restore.onLibraryOpen ? restore.onLibraryOpen(req) : { ok: true };
+              }
               if (req.op === 'db.userVersion') return { ok: true, userVersion: 8 };
               if (req.op === 'db.migrate') {
                 assert.equal(req.targetVersion, 9, 'expected targetVersion 9');
@@ -4174,8 +4366,18 @@ async function main() {
                 return { ok: true };
               }
               if (req.op === 'db.exec') {
+                if (/FROM ov_session_policies/i.test(req.sql)) {
+                  if (restore.policyReadFails) return { ok: false };
+                  const [cursor, limit] = req.params;
+                  const rows = policyRows.filter((row) => row.session_id > cursor)
+                    .sort((a, b) => a.session_id < b.session_id ? -1 : 1).slice(0, limit);
+                  restore.afterPolicyPage?.(rows);
+                  return { ok: true, rows };
+                }
                 if (/FROM ov_compose_context_sessions/i.test(req.sql)) {
-                  return { ok: true, rows: Array.from(composeTable.values()) };
+                  const [limit, offset] = req.params;
+                  return { ok: true, rows: Array.from(composeTable.values())
+                    .sort((a, b) => b.updated_at - a.updated_at).slice(offset, offset + limit) };
                 }
                 if (/FROM ov_recall_audit/i.test(req.sql)) {
                   return { ok: true, rows: historicalAudits.map((a) => ({ payload_json: JSON.stringify(a) })) };
@@ -4183,10 +4385,38 @@ async function main() {
                 return { ok: true, rows: [] };
               }
               if (req.op === 'db.batch') {
+                const statements = req.statements || [];
+                if (statements.some((st) => /(?:INTO|FROM) ov_session_policies/.test(st.sql))) {
+                  const apply = (items = statements) => {
+                    for (const st of items) {
+                      const [id, recall, capture, updatedAt, setRecall, setCapture] = st.params;
+                      const index = policyRows.findIndex((row) => row.session_id === id);
+                      if (/INSERT/.test(st.sql)) {
+                        const previous = policyRows[index];
+                        const row = {
+                          session_id: id, updated_at: updatedAt,
+                          recall_enabled: setRecall ? recall : previous?.recall_enabled ?? null,
+                          capture_enabled: setCapture ? capture : previous?.capture_enabled ?? null,
+                        };
+                        if (previous) policyRows[index] = row;
+                        else policyRows.push(row);
+                      } else if (index >= 0 && (!st.sql.includes('IS NULL') ||
+                        (policyRows[index].recall_enabled === null && policyRows[index].capture_enabled === null))) {
+                        policyRows.splice(index, 1);
+                      }
+                    }
+                    return { ok: true };
+                  };
+                  return restore.onPolicyBatch ? restore.onPolicyBatch(statements, apply) : apply();
+                }
                 for (const st of req.statements || []) {
                   if (/INSERT OR REPLACE INTO ov_compose_context_sessions/i.test(st.sql)) {
                     const [sid, seen, updatedAt] = st.params || [];
                     composeTable.set(sid, { session_id: sid, seen, updated_at: updatedAt });
+                  }
+                  if (/DELETE FROM ov_compose_context_sessions/i.test(st.sql)) {
+                    const oldest = Array.from(composeTable.values()).sort((a, b) => b.updated_at - a.updated_at).slice(500);
+                    for (const row of oldest) composeTable.delete(row.session_id);
                   }
                 }
                 return { ok: true };
@@ -4196,12 +4426,22 @@ async function main() {
             node: {
               request: async (req) => {
                 rpcCalls.push(req);
+                if (restore.onNodeRequest) {
+                  const handled = await restore.onNodeRequest(req);
+                  if (handled !== undefined) return handled;
+                }
                 if (req.method === 'ov/init') return { ok: true, result: { ok: true, revision: 1 } };
-                if (req.method === 'ov/hydrate') return { ok: true, result: { ok: true } };
+                if (req.method === 'ov/hydrate') {
+                  if (restore.hydrationGate) await restore.hydrationGate;
+                  if (restore.rpcFails) return { ok: false };
+                  workerPolicies = new Map(req.params.sessionPolicies.map((row) => [row.sessionId, row.recallEnabled]));
+                  return { ok: true, result: { ok: true, hydrated: true } };
+                }
                 if (req.method === 'ov/probe-health') return { ok: true, result: { ok: true, status: 200 } };
                 if (req.method === 'ov/record-recall-audit') return { ok: true, result: { ok: true } };
                 if (req.method === 'ov/host-event') return { ok: true, result: { ok: true } };
                 if (req.method === 'ov/recall-user-message') {
+                  if (workerPolicies.get(req.params.sessionId) === false) return { ok: true, result: { action: 'allow' } };
                   const raw = String(req.params?.text || '');
                   const rewritten = `${raw}\n\n---\n[OpenViking 参考资料]\n- [viking://user/default/memories/demo.md] 命中测试记忆\n[以上为 OpenViking 自动召回参考资料]`;
                   return {
@@ -4215,6 +4455,7 @@ async function main() {
                   };
                 }
                 if (req.method === 'ov/recall-context') {
+                  if (workerPolicies.get(req.params.sessionId) === false) return { ok: true, result: { action: 'allow' } };
                   return {
                     ok: true,
                     result: {
@@ -4224,13 +4465,26 @@ async function main() {
                     },
                   };
                 }
+                if (req.method === 'ov/search-memory') {
+                  return { ok: true, result: workerPolicies.get(req.params.sessionId) === false
+                    ? { action: 'allow' }
+                    : { action: 'memories', entries: [{ uri: 'viking://user/default/memories/demo.md' }] } };
+                }
                 return { ok: true, result: {} };
               },
             },
           },
         };
         vm.runInNewContext(recallPolicyCode + '\n' + mainCode, sandbox, { filename: 'main.js' });
-        return { hostHandler, sent, rpcCalls, settings };
+        return {
+          hostHandler, sent, rpcCalls, syncReplies, settings, taskMetadata,
+          setKvRead: (fn) => { readKv = fn; },
+          restart: async () => {
+            await hostHandler({ type: 'event', name: 'node-status', state: 'crashed' });
+            workerPolicies.clear();
+            await hostHandler({ type: 'event', name: 'node-status', state: 'running' });
+          },
+        };
       }
 
       const inst1 = bootMainWithDb({ userRecallMode: 'inline' });
@@ -4292,27 +4546,432 @@ async function main() {
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(composeTable.get('sess-new')?.seen, 1, 'slash command must not clear composeContextSessions');
 
-      // 6. Turn 3: user unchecks Task Plugin -> will-user-message yields once, no will-compose-context arrives, did-turn-end self-heals (seen=0)
+      // Host does not compose again for an input sent during a running turn.
+      await inst1.hostHandler({
+        type: 'event', name: 'will-compose-context', hookId: 'cc-running',
+        data: { sessionId: 'sess-new', text: '正常的新一轮' },
+      });
       await inst1.hostHandler({
         type: 'event', name: 'will-user-message', hookId: 'um-new-3',
         deadline: Date.now() + 2800,
-        data: { sessionId: 'sess-new', text: '取消勾选后的第一条' },
+        data: { sessionId: 'sess-new', text: '正在运行时补充一条' },
       });
       assert.equal(inst1.sent.find((m) => m.hookId === 'um-new-3').action, 'allow');
       await inst1.hostHandler({ type: 'event', name: 'did-turn-end', data: { sessionId: 'sess-new' } });
       await new Promise((r) => setTimeout(r, 20));
-      assert.equal(composeTable.get('sess-new')?.seen, 0, 'did-turn-end without will-compose-context must self-heal seen=0');
+      assert.equal(composeTable.get('sess-new')?.seen, 1, 'a follow-up without another compose must not clear handoff');
 
-      // 7. Turn 4 after restart: explicit seen=0 in SQLite stays healed and resumes will-user-message immediately
-      historicalAudits.push({ sessionId: 'sess-new', trigger: 'will-compose-context', ts: Date.now() - 1000, items: [] });
+      // 7. Write the 501 records through the hooks and the actual main.js batch path.
+      composeTable.get('sess-new').updated_at = 1;
+      for (let i = 0; i < 500; i++) {
+        await inst1.hostHandler({
+          type: 'event', name: 'will-compose-context', hookId: 'record-compose-' + i,
+          data: { sessionId: 'paged-' + i, text: '查找部署文档' },
+        });
+      }
+      await new Promise(setImmediate);
+      assert.equal(composeTable.size, 501);
+      historicalAudits.length = 0;
       const inst2 = bootMainWithDb({ userRecallMode: 'inline' });
       await new Promise((r) => setTimeout(r, 40));
       await inst2.hostHandler({
         type: 'event', name: 'will-user-message', hookId: 'um-new-4',
         deadline: Date.now() + 2800,
-        data: { sessionId: 'sess-new', text: '重启后恢复新对话自动召回' },
+        data: { sessionId: 'sess-new', text: '恢复较早任务的让位记录' },
       });
-      assert.equal(inst2.sent.find((m) => m.hookId === 'um-new-4').action, 'rewrite');
+      assert.equal(inst2.sent.find((m) => m.hookId === 'um-new-4').action, 'allow');
+      assert.equal(inst2.rpcCalls.filter((c) => c.method === 'ov/recall-user-message').length, 0);
+
+      // 8. First-send pointer scope and engine come from the host independently of capture.
+      inst2.settings.user_message_recall_mode = 'pointer';
+      inst2.settings.bypass_engines = 'codex';
+      inst2.settings.capture_enabled = false;
+      inst2.taskMetadata.set('new-project', { agentKind: 'pi', workingDir: '/host/project' });
+      await inst2.hostHandler({
+        type: 'event', name: 'will-user-message', hookId: 'um-host-scope',
+        data: { sessionId: 'new-project', text: '查找项目的部署步骤' },
+      });
+      const preSendRpc = inst2.rpcCalls.find((c) => c.method === 'ov/recall-user-message');
+      assert.equal(preSendRpc.params.engine, 'pi');
+      assert.equal(preSendRpc.params.workdir, '/host/project');
+      assert.equal(preSendRpc.params.workdirIsLocal, undefined);
+
+      // A slow settings read must still allow promptly even when recall is disabled.
+      inst2.settings.user_message_recall_mode = 'off';
+      inst2.setKvRead(() => new Promise(() => {}));
+      const beforeSlowRead = Date.now();
+      await inst2.hostHandler({
+        type: 'event', name: 'will-user-message', hookId: 'um-slow-kv', deadline: Date.now() + 400,
+        data: { sessionId: 'slow-config', text: '配置读取超时时放行' },
+      });
+      assert.equal(inst2.sent.find((m) => m.hookId === 'um-slow-kv').action, 'allow');
+      assert.ok(Date.now() - beforeSlowRead < 350, 'configuration and recall must share the hook deadline');
+
+      const policyRows = Array.from({ length: 501 }, (_, i) => ({
+        session_id: i === 500 ? 'zz-disabled-old' : 'other-policy-' + String(i).padStart(3, '0'),
+        recall_enabled: 0, updated_at: 501 - i,
+      }));
+      const settleRestore = () => new Promise((resolve) => setImmediate(resolve));
+      const preSend = async (inst, sessionId, hookId, name = 'will-user-message') => {
+        await inst.hostHandler({
+          type: 'event', name, hookId,
+          data: { sessionId, text: '查找之前的部署约定', query: '查找之前的部署约定' },
+        });
+        return inst.sent.find((msg) => msg.hookId === hookId).action;
+      };
+      const recallRequests = (inst) => inst.rpcCalls.filter((req) => req.method === 'ov/recall-user-message');
+
+      for (const failure of ['policyReadFails', 'rpcFails']) {
+        const restore = { [failure]: true };
+        const inst = bootMainWithDb({ policyRows, restore });
+        await settleRestore();
+        assert.equal(await preSend(inst, 'allowed-session', failure), 'allow');
+        assert.equal(recallRequests(inst).length, 0);
+        await settleRestore();
+        restore[failure] = false;
+        assert.equal(await preSend(inst, 'allowed-session', failure + '-retry'), 'allow');
+        await settleRestore();
+        assert.equal(await preSend(inst, 'zz-disabled-old', failure + '-disabled-after-retry'), 'allow');
+        assert.equal(await preSend(inst, 'allowed-session', failure + '-after-retry'), 'rewrite');
+      }
+
+      let policyPages = 0;
+      const restore = {
+        afterPolicyPage: () => {
+          if (++policyPages === 5) policyRows.shift();
+        },
+      };
+      const inst3 = bootMainWithDb({ policyRows, restore });
+      await settleRestore();
+      const bootHydration = inst3.rpcCalls.find((req) => req.method === 'ov/hydrate');
+      assert.equal(bootHydration.params.sessionPolicies.at(-1).sessionId, 'zz-disabled-old');
+      assert.equal(await preSend(inst3, 'zz-disabled-old', 'rank-501'), 'allow');
+      assert.equal(await preSend(inst3, 'allowed-session', 'allowed-before-restart'), 'rewrite');
+      let finishHydration;
+      restore.hydrationGate = new Promise((resolve) => { finishHydration = resolve; });
+      await inst3.restart();
+      await settleRestore();
+      const autoCalls = () => inst3.rpcCalls.filter((req) => ['ov/recall-user-message', 'ov/recall-context', 'ov/search-memory'].includes(req.method));
+      const requestsBeforeRestore = autoCalls().length;
+      assert.equal(await preSend(inst3, 'zz-disabled-old', 'disabled-while-restarting'), 'allow');
+      assert.equal(await preSend(inst3, 'allowed-session', 'allowed-while-restarting'), 'allow');
+      assert.equal(await preSend(inst3, 'still-cold-compose', 'cold-compose', 'will-compose-context'), 'allow');
+      assert.equal(await preSend(inst3, 'still-cold-search', 'cold-search', 'will-search-memory'), 'allow');
+      assert.equal(autoCalls().length, requestsBeforeRestore);
+      finishHydration();
+      await settleRestore();
+      assert.equal(await preSend(inst3, 'zz-disabled-old', 'disabled-after-restart'), 'allow');
+      assert.equal(await preSend(inst3, 'allowed-session', 'allowed-after-restart'), 'rewrite');
+      assert.equal(await preSend(inst3, 'zz-disabled-old', 'disabled-compose', 'will-compose-context'), 'allow');
+      assert.equal(await preSend(inst3, 'zz-disabled-old', 'disabled-search', 'will-search-memory'), 'allow');
+      assert.equal(await preSend(inst3, 'still-cold-compose', 'restored-compose', 'will-compose-context'), 'context');
+      assert.equal(await preSend(inst3, 'still-cold-search', 'restored-search', 'will-search-memory'), 'memories');
+
+      const lateClock = {};
+      const inst4 = bootMainWithDb({ restore: lateClock });
+      await settleRestore();
+      let kvReads = 0;
+      inst4.setKvRead(async () => {
+        if (++kvReads === 2) lateClock.clockOffsetMs = 2300;
+        return { ...inst4.settings };
+      });
+      assert.equal(await preSend(inst4, 'late-auth-check', 'late-auth-check'), 'allow');
+      assert.equal(kvReads, 2, 'the post-worker config read should resolve after the absolute deadline');
+      assert.equal(recallRequests(inst4).length, 1);
+
+      let deliverSend;
+      let failSend;
+      const sendControl = {
+        send: (msg) => {
+          if (msg.action !== 'rewrite') return;
+          return new Promise((resolve, reject) => { deliverSend = resolve; failSend = reject; });
+        },
+      };
+      const inst5 = bootMainWithDb({ restore: sendControl });
+      await settleRestore();
+      const pendingRewrite = preSend(inst5, 'compose-during-send', 'rewrite-in-flight');
+      await settleRestore();
+      assert.equal(inst5.sent.find((msg) => msg.hookId === 'rewrite-in-flight').action, 'rewrite');
+      assert.equal(await preSend(inst5, 'compose-during-send', 'dedup-in-flight', 'will-compose-context'), 'allow');
+      assert.equal(inst5.rpcCalls.filter((req) => req.method === 'ov/recall-context').length, 0);
+      deliverSend();
+      await pendingRewrite;
+      const failedRewrite = preSend(inst5, 'compose-after-failed-send', 'rewrite-failure');
+      await settleRestore();
+      failSend(new Error('send failed'));
+      await failedRewrite;
+      assert.equal(inst5.sent.findLast((msg) => msg.hookId === 'rewrite-failure').action, 'allow');
+      assert.equal(await preSend(inst5, 'compose-after-failed-send', 'compose-after-rejection', 'will-compose-context'), 'context');
+
+      for (const failure of ['negative-receipt', 'exception']) {
+        let openLibrary;
+        const writeRecovery = {};
+        const cold = failure === 'negative-receipt';
+        if (cold) writeRecovery.openGate = new Promise((resolve) => { openLibrary = resolve; });
+        const savedPolicies = [{ session_id: 'write-disabled', recall_enabled: null, capture_enabled: 0, updated_at: 1 }];
+        const inst = bootMainWithDb({ policyRows: savedPolicies, restore: writeRecovery });
+        await settleRestore();
+        if (!cold) assert.equal(await preSend(inst, 'write-allowed', 'before-write-failure'), 'rewrite');
+
+        let confirmedSlices = 0;
+        let failedSlices = 0;
+        writeRecovery.onPolicyBatch = (statements, apply) => {
+          if (statements.some((st) => st.params[0] === 'write-disabled')) {
+            failedSlices++;
+            if (cold) return { ok: false };
+            apply(statements.slice(0, 1)); // Simulate a write that committed in part before its receipt was lost.
+            throw new Error('policy write exception');
+          }
+          confirmedSlices++;
+          return apply();
+        };
+        const persistPolicy = (params) => inst.hostHandler({ type: 'node-notification', method: 'ov/persist', params });
+        const writes = [
+          ...Array.from({ length: 51 }, (_, i) => ({ sessionId: 'write-filler-' + i, recallEnabled: false })),
+          { sessionId: 'write-disabled', recallEnabled: true },
+          { sessionId: 'write-allowed', recallEnabled: false },
+        ];
+        await Promise.all([
+          persistPolicy({ upsertSessionPolicies: writes }),
+          persistPolicy({ upsertSessionPolicies: [{ sessionId: 'write-disabled', recallEnabled: null }] }),
+          persistPolicy({
+            upsertSessionPolicies: [{ sessionId: 'write-disabled', recallEnabled: false }],
+            deleteSessionPolicyIds: ['write-allowed'],
+          }),
+        ]);
+        if (cold) openLibrary();
+        await settleRestore();
+        assert.equal(confirmedSlices, 1);
+        assert.ok(failedSlices > 0);
+        assert.equal(savedPolicies.find((row) => row.session_id === 'write-disabled').recall_enabled, null);
+
+        const callsBeforeFailure = recallRequests(inst).length;
+        assert.equal(await preSend(inst, 'write-disabled', failure + '-while-write-fails'), 'allow');
+        assert.equal(recallRequests(inst).length, callsBeforeFailure);
+        await settleRestore();
+        const hydratesBeforeRestart = inst.rpcCalls.filter((req) => req.method === 'ov/hydrate').length;
+        await inst.restart();
+        await settleRestore();
+        assert.equal(await preSend(inst, 'write-disabled', failure + '-after-worker-restart'), 'allow');
+        assert.equal(recallRequests(inst).length, callsBeforeFailure);
+        assert.equal(inst.rpcCalls.filter((req) => req.method === 'ov/hydrate').length, hydratesBeforeRestart);
+        await settleRestore();
+
+        delete writeRecovery.onPolicyBatch;
+        assert.equal(await preSend(inst, 'write-disabled', failure + '-retry'), 'allow');
+        await settleRestore();
+        assert.equal(savedPolicies.find((row) => row.session_id === 'write-disabled').recall_enabled, 0);
+        assert.equal(savedPolicies.find((row) => row.session_id === 'write-disabled').capture_enabled, 0);
+        assert.equal(savedPolicies.some((row) => row.session_id === 'write-allowed'), false);
+        assert.equal(await preSend(inst, 'write-disabled', failure + '-disabled-after-retry'), 'allow');
+        assert.equal(await preSend(inst, 'write-allowed', failure + '-allowed-after-retry'), 'rewrite');
+      }
+
+      // 7b. UI session policy persistence confirmation across host, waitAfter cache, remote sync, and panel.html
+      {
+        const persistedRows = [];
+        const liveWorkerPolicies = new Map();
+        let panelVer = 1;
+        let blockedWaitResolve = null;
+        let returnUnchangedOnNextWait = false;
+        const policyHarnessState = { enableDeviceSync: true };
+        const makeUiStatePayload = (sid) => {
+          const p = liveWorkerPolicies.get(sid) || { sessionId: sid, recallEnabled: null, captureEnabled: null, updatedAt: 0 };
+          return {
+            revision: `1:${panelVer}`,
+            config: { recallEnabled: true, captureEnabled: true },
+            sessionPolicy: { ...p },
+            sessionsOverview: [],
+            recentSessions: [],
+            pendingQueue: [],
+          };
+        };
+        policyHarnessState.onNodeRequest = async (req) => {
+          if (req.method === 'ov/ui-action' && req.params?.action === 'set_session_policy') {
+            assert.equal(req.params.confirmPolicyPersist, true, 'host must request confirmPolicyPersist');
+            const sid = req.params.sessionId;
+            const prev = liveWorkerPolicies.get(sid) || { sessionId: sid, recallEnabled: null, captureEnabled: null, updatedAt: 0 };
+            const recallEnabled = req.params.recallEnabled !== undefined ? req.params.recallEnabled : prev.recallEnabled;
+            const captureEnabled = req.params.captureEnabled !== undefined ? req.params.captureEnabled : prev.captureEnabled;
+            const next = { sessionId: sid, recallEnabled, captureEnabled, updatedAt: Date.now() };
+            if (recallEnabled === null && captureEnabled === null) liveWorkerPolicies.delete(sid);
+            else liveWorkerPolicies.set(sid, next);
+            panelVer++;
+            const _persistPatch = liveWorkerPolicies.has(sid)
+              ? { upsertSessionPolicies: [next] }
+              : { deleteSessionPolicyIds: [sid] };
+            return {
+              ok: true,
+              result: {
+                content: [{ type: 'text', text: '已更新当前会话的 OpenViking 策略。' }],
+                structuredContent: { ok: true, policy: next, _persistPatch },
+              },
+            };
+          }
+          if (req.method === 'ov/ui-state') {
+            if (req.params?.fast && req.params.waitAfter === `1:${panelVer}`) {
+              if (returnUnchangedOnNextWait) {
+                await new Promise((resolve) => { blockedWaitResolve = resolve; });
+                return { ok: true, result: { content: [{ type: 'text', text: '{}' }], structuredContent: { revision: `1:${panelVer}`, unchanged: true } } };
+              }
+              return { ok: true, result: { content: [{ type: 'text', text: '{}' }], structuredContent: { revision: `1:${panelVer}`, unchanged: true } } };
+            }
+            const payload = makeUiStatePayload(req.params.sessionId);
+            return { ok: true, result: { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload } };
+          }
+          return undefined;
+        };
+
+        const uiHost = bootMainWithDb({ policyRows: persistedRows, restore: policyHarnessState });
+        await settleRestore();
+        const callTool = async (callId, tool, args) => {
+          await uiHost.hostHandler({ type: 'tool-call', callId, tool, args });
+          return uiHost.sent.findLast((m) => m.callId === callId).result;
+        };
+
+        const okRes = await callTool('pol-ok-1', 'ui_memory_action', { action: 'set_session_policy', sessionId: 'pol-s1', recallEnabled: false });
+        assert.equal(okRes.structuredContent.persisted, true);
+        assert.equal(okRes.structuredContent.persistError, '');
+        assert.equal('_persistPatch' in okRes.structuredContent, false);
+        assert.equal(persistedRows.find((r) => r.session_id === 'pol-s1')?.recall_enabled, 0);
+
+        const stateOk = await callTool('pol-state-1', 'ui_get_state', { sessionId: 'pol-s1', fast: true });
+        assert.equal(stateOk.structuredContent.sessionPolicy.persisted, true);
+        assert.equal(stateOk.structuredContent.sessionPolicy.policyPersistError, '');
+        const revOk = stateOk.structuredContent.revision;
+
+        // db.batch returns { ok: false, error }
+        policyHarnessState.onPolicyBatch = () => ({ ok: false, error: 'disk full' });
+        const failRes = await callTool('pol-fail-1', 'ui_memory_action', { action: 'set_session_policy', sessionId: 'pol-s1', captureEnabled: false });
+        assert.equal(failRes.structuredContent.persisted, false);
+        assert.equal(failRes.structuredContent.persistError, 'disk full');
+        assert.equal('_persistPatch' in failRes.structuredContent, false);
+        assert.match(failRes.content[0].text, /未写入本机数据库.*disk full/);
+
+        // waitAfter from revOk must NOT hide host policy persistence failure via unchanged cache
+        const stateAfterFail = await callTool('pol-state-fail', 'ui_get_state', { sessionId: 'pol-s1', fast: true, waitAfter: revOk });
+        assert.notEqual(stateAfterFail.structuredContent.unchanged, true);
+        assert.equal(stateAfterFail.structuredContent.sessionPolicy.persisted, false);
+        assert.equal(stateAfterFail.structuredContent.sessionPolicy.policyPersistError, 'disk full');
+        const revFail = stateAfterFail.structuredContent.revision;
+
+        // db.batch throws error
+        policyHarnessState.onPolicyBatch = () => { throw new Error('sqlite locked'); };
+        const throwRes = await callTool('pol-throw-1', 'ui_memory_action', { action: 'set_session_policy', sessionId: 'pol-s1', recallEnabled: null });
+        assert.equal(throwRes.structuredContent.persisted, false);
+        assert.equal(throwRes.structuredContent.persistError, 'sqlite locked');
+        assert.match(throwRes.content[0].text, /sqlite locked/);
+
+        // Remote device-sync ui-action also strips _persistPatch and reports persisted: false
+        await uiHost.hostHandler({
+          type: 'device-sync-request',
+          requestId: 'sync-pol-fail',
+          peer: 'peer-1',
+          data: { op: 'ui-action', params: { action: 'set_session_policy', sessionId: 'pol-s1', recallEnabled: false } },
+        });
+        const syncFailReply = uiHost.syncReplies.findLast((r) => r.requestId === 'sync-pol-fail').data.result;
+        assert.equal(syncFailReply.structuredContent.persisted, false);
+        assert.equal(syncFailReply.structuredContent.persistError, 'sqlite locked');
+        assert.equal('_persistPatch' in syncFailReply.structuredContent, false);
+        assert.match(syncFailReply.content[0].text, /sqlite locked/);
+
+        // While waitAfter is blocked in Worker and Worker returns unchanged, concurrent flush recovery must re-fetch full state
+        const stateLatestFail = await callTool('pol-state-fail-2', 'ui_get_state', { sessionId: 'pol-s1', fast: true });
+        returnUnchangedOnNextWait = true;
+        const blockedStatePromise = callTool('pol-state-blocked', 'ui_get_state', {
+          sessionId: 'pol-s1', fast: true, waitAfter: stateLatestFail.structuredContent.revision,
+        });
+        for (let i = 0; i < 10 && !blockedWaitResolve; i++) await settleRestore();
+        assert.ok(blockedWaitResolve, 'expected ov/ui-state waitAfter to be in flight');
+        delete policyHarnessState.onPolicyBatch;
+        const retryRes = await callTool('pol-retry-1', 'ui_memory_action', { action: 'set_session_policy', sessionId: 'pol-s1', recallEnabled: false });
+        assert.equal(retryRes.structuredContent.persisted, true);
+        assert.equal(retryRes.structuredContent.persistError, '');
+        returnUnchangedOnNextWait = false;
+        blockedWaitResolve();
+        const recoveredBlockedState = await blockedStatePromise;
+        assert.notEqual(recoveredBlockedState.structuredContent.unchanged, true);
+        assert.equal(recoveredBlockedState.structuredContent.sessionPolicy.persisted, true);
+        assert.equal(recoveredBlockedState.structuredContent.sessionPolicy.policyPersistError, '');
+
+        // !dbReady case (db open returns ok: false)
+        const noDbState = {
+          onLibraryOpen: () => ({ ok: false, error: 'open failed' }),
+          onNodeRequest: policyHarnessState.onNodeRequest,
+        };
+        const noDbHost = bootMainWithDb({ policyRows: [], restore: noDbState });
+        await settleRestore();
+        await noDbHost.hostHandler({
+          type: 'tool-call', callId: 'nodb-1', tool: 'ui_memory_action',
+          args: { action: 'set_session_policy', sessionId: 'pol-nodb', recallEnabled: false },
+        });
+        const noDbRes = noDbHost.sent.findLast((m) => m.callId === 'nodb-1').result;
+        assert.equal(noDbRes.structuredContent.persisted, false);
+        assert.ok(noDbRes.structuredContent.persistError.length > 0);
+        assert.match(noDbRes.content[0].text, /未写入本机数据库/);
+
+        // panel.html real UI functions: persisted === false vs persisted === true
+        const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+        const extractFn = (sig) => {
+          const start = panelHtml.indexOf(sig);
+          assert.ok(start >= 0, `expected ${sig} in panel.html`);
+          const bodyOpen = panelHtml.indexOf(') {', start);
+          assert.ok(bodyOpen >= 0, `expected body for ${sig}`);
+          let depth = 0;
+          for (let i = bodyOpen + 2; i < panelHtml.length; i++) {
+            if (panelHtml[i] === '{') depth++;
+            else if (panelHtml[i] === '}' && --depth === 0) return panelHtml.slice(start, i + 1);
+          }
+          throw new Error(`unterminated ${sig}`);
+        };
+        const panelEls = new Map();
+        const mkPanelEl = () => ({ checked: true, disabled: false, textContent: '', classList: { add() {}, remove() {} } });
+        const getPanelEl = (sel) => { if (!panelEls.has(sel)) panelEls.set(sel, mkPanelEl()); return panelEls.get(sel); };
+        const panelToasts = [];
+        let panelServerResult = { structuredContent: { ok: true, persisted: false, persistError: 'disk full' } };
+        let panelStateResult = { config: { recallEnabled: true, captureEnabled: true }, sessionPolicy: { sessionId: 'ui-s1', recallEnabled: false, captureEnabled: true, persisted: false, policyPersistError: 'disk full' } };
+        const panelSandbox = {
+          console, Date, JSON, Promise, Map, Set, setTimeout, clearTimeout,
+          $: getPanelEl,
+          lifetime: { signal: new AbortController().signal },
+          toastTimer: null,
+          toastSticky: false,
+          state: null,
+          wakeHint: 'wake',
+          engineUnavailable: () => false,
+          app: { callServerTool: async () => panelServerResult },
+          getSessionId: () => 'ui-s1',
+          getWorkingDir: () => '/tmp/ws',
+          withTargetArgs: (a) => a,
+          refreshState: async () => {
+            panelSandbox.state = panelStateResult;
+            panelSandbox.renderSessionPolicyCard();
+          },
+        };
+        const panelSnippet = [
+          extractFn('function showToast('),
+          extractFn('async function callTool('),
+          extractFn('function renderSessionPolicyCard('),
+          extractFn('async function saveSessionPolicyPatch('),
+          'const origShowToast = showToast; showToast = (msg, opts) => { panelToasts.push({ msg, opts }); return origShowToast(msg, opts); };',
+        ].join('\n');
+        panelSandbox.panelToasts = panelToasts;
+        vm.runInNewContext(panelSnippet, panelSandbox, { filename: 'panel-policy-snippet.js' });
+
+        await panelSandbox.saveSessionPolicyPatch({ recallEnabled: false });
+        assert.equal(panelToasts.at(-1).opts?.sticky, true);
+        assert.match(panelToasts.at(-1).msg, /未写入本机数据库.*disk full/);
+        assert.doesNotMatch(panelToasts.at(-1).msg, /已更新当前会话/);
+        assert.match(getPanelEl('#policy-hint').textContent, /尚未写入本机数据库.*disk full/);
+        assert.doesNotMatch(getPanelEl('#policy-hint').textContent, /独立持久化到该设备/);
+
+        panelServerResult = { structuredContent: { ok: true, persisted: true, persistError: '' } };
+        panelStateResult = { config: { recallEnabled: true, captureEnabled: true }, sessionPolicy: { sessionId: 'ui-s1', recallEnabled: false, captureEnabled: true, persisted: true, policyPersistError: '' } };
+        await panelSandbox.saveSessionPolicyPatch({ recallEnabled: false });
+        assert.equal(panelToasts.at(-1).msg, '✓ 已更新当前会话的 OpenViking 开关。');
+        assert.equal(panelToasts.at(-1).opts?.sticky, undefined);
+        assert.match(getPanelEl('#policy-hint').textContent, /独立持久化到该设备/);
+      }
 
       // 8. settings.js loads, previews, and persists user_message_recall_mode
       const settingsJs = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.js'), 'utf8');

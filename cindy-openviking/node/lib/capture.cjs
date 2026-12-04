@@ -16,6 +16,7 @@ const {
   createMemoizedFilterCompiler,
 } = require('./input-policy.cjs');
 const { connectionScope } = require('./config.cjs');
+const { isPreRecalledResult } = require('../../recall-policy.js');
 
 const BATCH_LIMIT = 100;
 const MAX_SEEN_KEYS = 4000;
@@ -75,6 +76,22 @@ function normalizeToolInputValue(rawInput) {
   return typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
 }
 
+function toolResultOutput(block) {
+  const nonBool = (v) => (typeof v === 'boolean' ? undefined : v);
+  return nonBool(block.output) ?? nonBool(block.state?.output) ?? nonBool(block.result) ??
+    nonBool(block.error) ?? nonBool(block.state?.error) ?? nonBool(block.content) ?? nonBool(block.text);
+}
+
+function isPreRecalledToolResult(block, role) {
+  const toolRole = role === 'tool_result' || role === 'tool';
+  const type = normalizeBlockType(block?.type || block?.kind || '');
+  if (!TOOL_RESULT_TYPES.has(type) && !toolRole) return false;
+  const output = parseMaybeJsonObj(typeof block === 'string' ? block : block && toolResultOutput(block));
+  const body = output?.content ?? output;
+  return isPreRecalledResult(body) || isPreRecalledResult(body?.text) ||
+    (Array.isArray(body) && body.some((part) => isPreRecalledResult(part?.text ?? part)));
+}
+
 function buildStructuredToolPart(block, kind) {
   const id = oneLine(block.call_id || block.callId || block.tool_call_id || block.toolCallId || block.tool_use_id || block.toolUseId || block.id || '');
   const name = oneLine(block.name || block.tool_name || block.toolName || block.tool || block.function?.name || '');
@@ -94,9 +111,7 @@ function buildStructuredToolPart(block, kind) {
       const normalizedInput = normalizeToolInputValue(block.state.input);
       if (normalizedInput !== undefined) part.tool_input = normalizedInput;
     }
-    const nonBool = (v) => (typeof v === 'boolean' ? undefined : v);
-    const rawOut = nonBool(block.output) ?? nonBool(block.state?.output) ?? nonBool(block.result) ?? nonBool(block.error) ?? nonBool(block.state?.error) ?? nonBool(block.content) ?? nonBool(block.text) ?? '';
-    part.tool_output = stringifyToolOutput(rawOut);
+    part.tool_output = stringifyToolOutput(toolResultOutput(block));
   }
   return part;
 }
@@ -461,8 +476,15 @@ class CaptureManager {
     const role = normalizeRole(rawMsg.role);
     if (!role) return false;
 
-    let structuredParts = extractStructuredParts(rawMsg.content, rawMsg.role);
-    const rawText = extractTextFromCindyContent(rawMsg.content);
+    const rawRole = normalizeBlockType(rawMsg.role);
+    let content = rawMsg.content;
+    if (Array.isArray(content)) {
+      content = content.filter((block) => !isPreRecalledToolResult(block, rawRole));
+    } else if (isPreRecalledToolResult(content, rawRole)) {
+      return false;
+    }
+    let structuredParts = extractStructuredParts(content, rawMsg.role);
+    const rawText = extractTextFromCindyContent(content);
     let sanitized = sanitizeCapturedText(rawText);
     if (!sanitized && structuredParts) {
       sanitized = structuredParts

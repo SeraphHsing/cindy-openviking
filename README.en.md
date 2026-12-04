@@ -85,7 +85,7 @@ In Cindy, silent context injection (`will-compose-context`) only runs on tasks w
 2. **Automatic Deduplication & Handoff to Task Plugins**:
    - If you later enable OpenViking in **Task Plugins** for that session, `will-compose-context` detects that the current turn was already handled by `will-user-message` and skips duplicate injection, while persisting that `sessionId` in SQLite so **`will-user-message` automatically yields from the next turn onward**, returning to clean bubbles with silent `<openviking-context>` injection (including prewarmed profiles and fallback hints).
    - Existing historical sessions that previously ran `will-compose-context` are recognized automatically on startup from SQLite and historical recall audits, yielding immediately on the first turn.
-   - If you later **uncheck** OpenViking in Task Plugins, the plugin detects the missing `will-compose-context` at `did-turn-end` (or on the next turn) and self-heals automatically (at most 1 turn missed before `will-user-message` resumes).
+   - Current Cindy versions do not expose per-task plugin selection to plugins. Once a session has used silent context injection, OpenViking remembers the handoff even after you uncheck it. A follow-up during a running turn and the end of that turn leave the handoff in place.
 3. **Fail-Open Behavior**: This channel never injects prewarmed profiles, MCP fallback prompts, or 6-hour stale cache entries. On empty results, timeout, error, `recall_fallback_mode = mcp-only`, or insufficient character budget, the original user message is sent untouched.
 
 #### Modes & Bubble Examples
@@ -103,7 +103,7 @@ In Cindy, silent context injection (`will-compose-context`) only runs on tasks w
   ```
 
 - **Mode 2: `pointer` (One-Line Pre-Recalled Pointer Only · No Entries Shown in Bubble)**
-  Runs the same pre-send search, stores full matched summaries in plugin memory (5-minute TTL), and appends only a single short pointer line to the user bubble. The model can call `ov_read` on that virtual URI to retrieve the cached summaries in 0 ms without a second remote search (adds 1 tool-call round-trip and depends on the model choosing to read it):
+  Runs the same pre-send search, stores full matched summaries in plugin memory (5-minute TTL), and appends only a single short pointer line to the user bubble. The model can call `ov_read` on that virtual URI in the same connection, session, and workspace to retrieve the cached summaries without a second remote search (adds 1 tool-call round-trip and depends on the model choosing to read it):
 
   ```text
   What fallback policy did we choose for OpenViking recall?
@@ -114,7 +114,7 @@ In Cindy, silent context injection (`will-compose-context`) only runs on tasks w
 #### Impact & Trade-Offs
 
 - **Visible in Chat Bubbles & Saved in Chat History**: Because `will-user-message` uses `rewrite` to modify the outgoing message text, appended references or pointer lines appear inside the user bubble and are stored with the conversation history (desktop user bubbles render plain text and auto-collapse messages over 14 visual lines to 10 lines). If you require user bubbles to show only verbatim user input, keep this setting **`off`** and enable OpenViking in **Task Plugins**.
-- **No Self-Feedback Pollution in Auto-Capture**: Both conversation capture and resend queries automatically strip the anchored reference block and pointer line before storing or searching, preserving only your original message.
+- **No Self-Feedback Pollution in Auto-Capture**: Capture strips appended references and pointer lines and skips pre-recalled summaries returned by `ov_read`. Search normalizes a copy of the query. The outgoing message keeps the original indentation and blank lines.
 - **Consistent Audit & Reply Footer**: Rewritten turns are recorded in recall audits (`trigger: "will-user-message"`) and trigger the existing reply footer logic unchanged.
 - **Permission Upgrade Prompt**: Upgrading to a version with this feature asks you to approve the new `will-user-message` capability in Cindy. Even after approval, the feature remains **`off`** by default until you explicitly opt in.
 
