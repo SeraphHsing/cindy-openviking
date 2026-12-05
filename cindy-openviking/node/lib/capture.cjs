@@ -30,6 +30,10 @@ function normalizeBlockType(value) {
   return String(value || '').toLowerCase().replace(/[-\s]/g, '_');
 }
 
+function isClosedSessionState(state) {
+  return state === 'archived' || state === 'deleted';
+}
+
 function parseMaybeJsonObj(value) {
   if (typeof value !== 'string') return value;
   const trimmed = value.trim();
@@ -359,6 +363,8 @@ class CaptureManager {
     let st = this.sessions.get(key);
     const cleanTitle = typeof meta.title === 'string' ? meta.title.trim() : '';
     if (!st) {
+      const initActivity = Number(meta.lastActivityAt) > 0 ? Number(meta.lastActivityAt) : Date.now();
+      const initState = isClosedSessionState(meta.state) ? meta.state : 'active';
       st = {
         sessionId,
         scope,
@@ -372,9 +378,9 @@ class CaptureManager {
         estPendingTokens: 0,
         serverPendingTokens: 0,
         commitCount: 0,
-        lastActivityAt: Date.now(),
+        lastActivityAt: initActivity,
         lastCommitAt: 0,
-        state: 'active',
+        state: initState,
         lastError: '',
       };
       this.sessions.set(key, st);
@@ -410,6 +416,17 @@ class CaptureManager {
       const cleanEngine = typeof entry.engine === 'string' ? entry.engine.trim() : '';
       if (cleanEngine && !st.engine) {
         st.engine = cleanEngine;
+        changed = true;
+      }
+      const cleanState = typeof entry.state === 'string' ? entry.state.trim().toLowerCase() : '';
+      const closedState = isClosedSessionState(cleanState) ? cleanState : '';
+      if (closedState && st.state !== closedState) {
+        st.state = closedState;
+        changed = true;
+      }
+      const hostActivityAt = Number(entry.lastActivityAt) || 0;
+      if (hostActivityAt > 0 && ((closedState && st.lastActivityAt !== hostActivityAt) || !st.lastActivityAt)) {
+        st.lastActivityAt = hostActivityAt;
         changed = true;
       }
       if (changed) dirty.push(st);
@@ -662,9 +679,9 @@ class CaptureManager {
     if (name === 'did-task-state-changed') {
       const status = String(data.state?.status || '').toLowerCase();
       st.lastActivityAt = Date.now();
-      if (status === 'archived') {
+      if (status === 'archived' || status === 'deleted') {
         await this.backfillGap(cfg, st);
-        await this.flushAndForceCommit(cfg, sessionId, { reason: 'task-archived', markArchived: true });
+        await this.flushAndForceCommit(cfg, sessionId, { reason: `task-${status}`, markArchived: true, closedState: status });
       } else if (['completed', 'error', 'cancelled', 'interrupted'].includes(status) &&
         this.pending.some((item) => item.sessionId === sessionId && item.scope === scope && !(item.heldAt > 0))) {
         await this.flushAndMaybeCommit(cfg, sessionId);
@@ -855,9 +872,29 @@ class CaptureManager {
         return { ok: false, error: '当前连接不可用，或消息已经绑定连接。' };
       }
       target.scope = scope;
-      const state = this.ensureSessionState(target.sessionId, target.peerId ? { peerId: target.peerId } : {}, scope);
+      const meta = {
+        ...(target.peerId ? { peerId: target.peerId } : {}),
+        ...(Number(target.createdAt) > 0 ? { lastActivityAt: Number(target.createdAt) } : {}),
+      };
+      const state = this.ensureSessionState(target.sessionId, meta, scope);
       this.onPersist({ upsertSessions: [state], upsertPending: [target] });
-      return { ok: true };
+      return { ok: true, sessionId: target.sessionId };
+    });
+  }
+
+  async commitIfClosedSessionLocked(cfg, sessionId) {
+    const scope = connectionScope(cfg);
+    if (!scope || !this.isCurrent(cfg)) return null;
+    const st = this.getSessionState(cfg, sessionId);
+    const hasActivePending = this.pending.some((m) => m.sessionId === sessionId && m.scope === scope && !(m.heldAt > 0));
+    if (!st || !isClosedSessionState(st.state) || !(st.estPendingTokens > 0) || hasActivePending) {
+      return null;
+    }
+    return await this.commitLocked(cfg, sessionId, {
+      keepRecentCount: 0,
+      reason: `batch-assign-${st.state}`,
+      markArchived: true,
+      closedState: st.state,
     });
   }
 
@@ -889,13 +926,20 @@ class CaptureManager {
         if (matched.length === 0) return;
         const keys = new Set();
         let peerId = '';
+        let latestCreatedAt = 0;
         for (const item of matched) {
           item.scope = scope;
           item.nextRetryAt = 0;
           if (!peerId && item.peerId) peerId = item.peerId;
+          const ts = Number(item.createdAt) || 0;
+          if (ts > latestCreatedAt) latestCreatedAt = ts;
           keys.add(item.msgKey);
         }
-        const st = this.ensureSessionState(targetSid, peerId ? { peerId } : {}, scope);
+        const meta = {
+          ...(peerId ? { peerId } : {}),
+          ...(latestCreatedAt > 0 ? { lastActivityAt: latestCreatedAt } : {}),
+        };
+        const st = this.ensureSessionState(targetSid, meta, scope);
         this.onPersist({ upsertSessions: [st], upsertPending: matched });
         assigned += matched.length;
         assignedBySession.set(targetSid, keys);
@@ -962,14 +1006,15 @@ class CaptureManager {
     return { ok: true, deleted: deletedKeys.length };
   }
 
-  async commitLocked(cfg, sessionId, { keepRecentCount = 0, reason = 'manual', markArchived = false } = {}) {
+  async commitLocked(cfg, sessionId, { keepRecentCount = 0, reason = 'manual', markArchived = false, closedState = 'archived' } = {}) {
     const scope = connectionScope(cfg);
     if (!scope || !this.isCurrent(cfg)) return { ok: false, error: '连接配置已变更或无法确认，已暂停提交。' };
     const st = this.ensureSessionState(sessionId, {}, scope);
     if (!st) return { ok: false, error: 'Missing sessionId' };
+    const targetClosedState = closedState === 'deleted' ? 'deleted' : 'archived';
 
     if (markArchived) {
-      st.state = 'archived';
+      st.state = targetClosedState;
       this.onPersist({ upsertSessions: [st] });
     }
     const retryNow = reason === 'manual' || reason === 'manual-tool' || reason === 'manual-ui';
@@ -1012,14 +1057,14 @@ class CaptureManager {
         st.lastCommitAt = Date.now();
       }
       st.lastError = '';
-      if (markArchived) st.state = 'archived';
-      else if (reason === 'idle-ttl') st.state = 'idle_committed';
+      if (markArchived) st.state = st.state === 'deleted' ? 'deleted' : targetClosedState;
+      else if (reason === 'idle-ttl' && !isClosedSessionState(st.state)) st.state = 'idle_committed';
       this.onPersist({ upsertSessions: [st] });
       return { ok: true, skipped, held, result: res.result, session: st };
     }
 
     st.lastError = res.error?.message || `Commit HTTP ${res.status || 0}`;
-    if (markArchived) st.state = 'archived';
+    if (markArchived) st.state = st.state === 'deleted' ? 'deleted' : targetClosedState;
     this.onPersist({ upsertSessions: [st] });
     return { ok: false, status: res.status, error: st.lastError, held, session: st };
   }
@@ -1075,7 +1120,7 @@ class CaptureManager {
           .map((m) => m.sessionId),
         ...Array.from(this.sessions.values())
           .filter((s) => s.scope === scope && (s.estPendingTokens || 0) > 0 &&
-            (s.state === 'archived' || (startup && s.state === 'active' && now - (s.lastActivityAt || 0) >= idleMs)))
+            (isClosedSessionState(s.state) || (startup && s.state === 'active' && now - (s.lastActivityAt || 0) >= idleMs)))
           .map((s) => s.sessionId),
       ]);
 
@@ -1086,10 +1131,15 @@ class CaptureManager {
           swept++;
           const { deliveryError } = await this.flushSessionLocked(cfg, sid);
           const remainingForSid = this.pending.some((m) => m.sessionId === sid && m.scope === scope && !(m.heldAt > 0));
-          const archived = st.state === 'archived';
+          const closed = isClosedSessionState(st.state);
           const startupIdle = startup && st.state === 'active' && now - (st.lastActivityAt || 0) >= idleMs;
-          if (!deliveryError && !remainingForSid && (st.estPendingTokens || 0) > 0 && (archived || startupIdle)) {
-            const res = await this.commitLocked(cfg, sid, { keepRecentCount: 0, reason: 'idle-ttl', markArchived: archived });
+          if (!deliveryError && !remainingForSid && (st.estPendingTokens || 0) > 0 && (closed || startupIdle)) {
+            const res = await this.commitLocked(cfg, sid, {
+              keepRecentCount: 0,
+              reason: 'idle-ttl',
+              markArchived: closed,
+              closedState: st.state === 'deleted' ? 'deleted' : 'archived',
+            });
             if (res.ok && !res.skipped) committed++;
           }
         });

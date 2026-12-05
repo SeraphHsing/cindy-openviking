@@ -71,6 +71,7 @@ let lastPublishedPagePhase = '';
 let cachedTasksCaps = null;
 let cachedTargets = { at: 0, items: [] };
 let cachedHistorySessions = { at: 0, byId: new Map(), checkedIds: new Set() };
+const syncedClosedSessionMeta = new Map();
 let deviceSyncActiveCount = 0;
 const deviceSyncWaitQueue = [];
 const remoteSubscribers = new Map();
@@ -1217,6 +1218,7 @@ function createConfigGate() {
     kvFetchedAt = 0;
     lastSyncedSnapshot = null;
     lastSyncedConfigJson = '';
+    syncedClosedSessionMeta.clear();
   }
 
   function resetWorker() {
@@ -1227,6 +1229,7 @@ function createConfigGate() {
     lastSyncedSnapshot = null;
     lastSyncedConfigJson = '';
     lastSyncedSeq = -1;
+    syncedClosedSessionMeta.clear();
   }
 
   function syncFull(prefetchedConfig = null) {
@@ -3026,6 +3029,8 @@ async function runLocalUiGetState(params, snapshot) {
         title: prev?.title || hist.title || '',
         workdir: prev?.workdir || hist.workdir || '',
         engine: prev?.engine || hist.engine || '',
+        status: hist.status || '',
+        lastActivityAt: Number(hist.lastActivityAt) || 0,
       });
     }
 
@@ -3046,15 +3051,21 @@ async function runLocalUiGetState(params, snapshot) {
     for (const s of sc.sessionsOverview || []) {
       const meta = metaById.get(s?.sessionId);
       if (!meta) continue;
+      const normalizedStatus = String(meta.status || '').trim().toLowerCase();
+      const closedHostState = (normalizedStatus === 'archived' || normalizedStatus === 'deleted') ? normalizedStatus : '';
       const needsTitle = Boolean(meta.title && meta.title !== s.title);
       const needsWorkdir = Boolean(meta.workdir && !s.workdir);
       const needsEngine = Boolean(meta.engine && !s.engine);
-      if (needsTitle || needsWorkdir || needsEngine) {
+      const needsState = Boolean(closedHostState && s.state !== closedHostState);
+      const needsActivity = Boolean(needsState || (closedHostState && !s.lastActivityAt && meta.lastActivityAt > 0));
+      if (needsTitle || needsWorkdir || needsEngine || needsState || needsActivity) {
         metadataUpdates.push({
           sessionId: s.sessionId,
           title: meta.title || '',
           workdir: meta.workdir || '',
           engine: meta.engine || '',
+          ...(closedHostState ? { state: closedHostState } : {}),
+          ...(meta.lastActivityAt > 0 ? { lastActivityAt: meta.lastActivityAt } : {}),
         });
       }
     }
@@ -3103,9 +3114,54 @@ async function runLocalUiGetState(params, snapshot) {
   return result;
 }
 
+async function syncClosedHostStatesFromHistory(snapshot, { force = false, neededSessionIds = [] } = {}) {
+  if (!snapshot) return 0;
+  const epochAtStart = snapshot.epoch !== undefined ? snapshot.epoch : configGate.workerEpoch();
+  const seqAtStart = snapshot.seq !== undefined ? snapshot.seq : configGate.currentSeq();
+  await ensureWorkerHydration().promise.catch(() => {});
+  if (configGate.workerEpoch() !== epochAtStart || configGate.currentSeq() !== seqAtStart) return 0;
+  const historyById = await listLocalHistorySessions(neededSessionIds, force);
+  if (configGate.workerEpoch() !== epochAtStart || configGate.currentSeq() !== seqAtStart) return 0;
+  if (!(historyById instanceof Map) || historyById.size === 0) return 0;
+  const entries = [];
+  const pendingKeys = [];
+  for (const [sid, hist] of historyById.entries()) {
+    const status = String(hist?.status || '').trim().toLowerCase();
+    if (status !== 'archived' && status !== 'deleted') continue;
+    const lastActivityAt = Number(hist.lastActivityAt) || 0;
+    const key = JSON.stringify([status, lastActivityAt, hist.title || '', hist.workdir || '', hist.engine || '']);
+    if (!force && syncedClosedSessionMeta.get(sid) === key) continue;
+    entries.push({
+      sessionId: sid,
+      title: hist.title || '',
+      workdir: hist.workdir || '',
+      engine: hist.engine || '',
+      state: status,
+      ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
+    });
+    pendingKeys.push([sid, key]);
+  }
+  if (entries.length === 0) return 0;
+  const res = await cindy.node.request({
+    method: 'ov/sync-session-metadata',
+    params: { entries, configRevision: snapshot.revision },
+    timeoutMs: 3000,
+  }).catch(() => null);
+  if (!res || !res.ok || configGate.workerEpoch() !== epochAtStart || configGate.currentSeq() !== seqAtStart) return 0;
+  const matched = Array.isArray(res.result?.matchedSessionIds) ? new Set(res.result.matchedSessionIds) : null;
+  for (const [sid, key] of pendingKeys) {
+    if (matched ? matched.has(sid) : Number(res.result?.updated) > 0) {
+      syncedClosedSessionMeta.set(sid, key);
+    }
+  }
+  return Number(res.result?.updated) || 0;
+}
+
 async function invokeUiAction(params, configRevision) {
   const action = String(params.action || '').toLowerCase();
   const isPolicyUpdate = action === 'set_session_policy';
+  const epochAtStart = configGate.workerEpoch();
+  const seqAtStart = configGate.currentSeq();
   const res = await cindy.node.request({
     method: 'ov/ui-action',
     params: {
@@ -3115,6 +3171,27 @@ async function invokeUiAction(params, configRevision) {
     },
     timeoutMs: 35000,
   });
+  const shouldSyncClosed = res?.ok && !res.result?.isError && (
+    (action === 'assign_pending_unknown' && Number(res.result?.structuredContent?.assigned) > 0) ||
+    action === 'assign_pending'
+  );
+  if (shouldSyncClosed) {
+    void (async () => {
+      const extraIds = Array.isArray(res.result?.structuredContent?.sessionIds) ? res.result.structuredContent.sessionIds : [];
+      const needed = params.sessionId ? [params.sessionId] : extraIds;
+      const updated = await syncClosedHostStatesFromHistory(
+        { revision: configRevision, epoch: epochAtStart, seq: seqAtStart },
+        { force: true, neededSessionIds: needed },
+      );
+      if (updated > 0 && configGate.workerEpoch() === epochAtStart && configGate.currentSeq() === seqAtStart) {
+        await cindy.node.request({
+          method: 'ov/sweep-capture',
+          params: { configRevision },
+          timeoutMs: 25000,
+        });
+      }
+    })().catch(() => {});
+  }
   if (!res || !res.ok || !isPolicyUpdate || !res.result?.structuredContent) return res;
   const { _persistPatch: persistPatch, ...publicSc } = res.result.structuredContent;
   if (persistPatch) queuePolicyWrites(persistPatch);
@@ -3714,6 +3791,7 @@ cindy.onHostMessage(async (msg) => {
       const runSweep = async () => {
         const snapshot = await syncConfigToWorker();
         if (snapshot) {
+          await syncClosedHostStatesFromHistory(snapshot).catch(() => 0);
           void cindy.node.request({
             method: 'ov/sweep-capture',
             params: { configRevision: snapshot.revision },

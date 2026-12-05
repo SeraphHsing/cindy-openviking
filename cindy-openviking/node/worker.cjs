@@ -451,6 +451,7 @@ function shouldFlushHostEventImmediately(eventName, data = {}) {
       data.archived === true ||
       stateObj?.archived === true ||
       status === 'archived' ||
+      status === 'deleted' ||
       status === 'completed' ||
       status === 'done' ||
       status === 'failed' ||
@@ -1392,6 +1393,9 @@ async function handleUiMemoryAction(params, cfg) {
         return { isError: true, content: [{ type: 'text', text: res.error }] };
       }
       const retryRes = await captureManager.retryPendingItem(cfg, params.msgKey);
+      if (retryRes?.ok && res.sessionId) {
+        await captureManager.withSessionLock(res.sessionId, () => captureManager.commitIfClosedSessionLocked(cfg, res.sessionId));
+      }
       flushPersistNotification();
       emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
       const uploaded = Boolean(retryRes?.ok);
@@ -1400,7 +1404,12 @@ async function handleUiMemoryAction(params, cfg) {
         : `✓ 已绑定到当前连接，等待重新上传${retryRes?.error ? `（${retryRes.error}）` : '。'}`;
       return {
         content: [{ type: 'text', text }],
-        structuredContent: { ok: true, uploaded, retryError: retryRes?.error || '' },
+        structuredContent: {
+          ok: true,
+          uploaded,
+          retryError: retryRes?.error || '',
+          ...(res.sessionId ? { sessionIds: [res.sessionId] } : {}),
+        },
       };
     }
 
@@ -1430,6 +1439,7 @@ async function handleUiMemoryAction(params, cfg) {
           await captureManager.withSessionLock(targetSid, async () => {
             if (cfg !== currentConfig) return;
             await captureManager.flushSessionLocked(cfg, targetSid, { retryNow: true, targetMsgKeys });
+            await captureManager.commitIfClosedSessionLocked(cfg, targetSid);
           });
           flushPersistNotification();
           emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
@@ -1443,6 +1453,7 @@ async function handleUiMemoryAction(params, cfg) {
           ok: true,
           assigned: res.assigned,
           sessionCount: sessionIds.length,
+          sessionIds,
           backgroundFlushStarted: true,
         },
       };
@@ -1955,7 +1966,7 @@ async function handleRequest(request) {
               'completed', 'done', 'finished', 'idle',
               'error', 'errored', 'failed', 'usage-limit',
               'cancelled', 'canceled', 'aborted', 'interrupted',
-              'stopped', 'terminated', 'archived',
+              'stopped', 'terminated', 'archived', 'deleted',
               'waiting-permission', 'waiting-answer', 'waiting_permission', 'waiting_answer',
             ].includes(stName)
           ) {
@@ -2062,9 +2073,24 @@ async function handleRequest(request) {
   }
 
   if (method === 'ov/sync-session-metadata') {
-    const updated = captureManager.setSessionMetadata(currentConfig, params.entries || []);
-    if (updated > 0) flushPersistNotification();
-    return { ok: true, updated };
+    await waitForPendingHydration();
+    const entries = Array.isArray(params.entries) ? params.entries : [];
+    const updated = captureManager.setSessionMetadata(currentConfig, entries);
+    const scope = connectionScope(currentConfig);
+    const matchedSessionIds = [];
+    if (scope) {
+      for (const e of entries) {
+        const sid = String(e?.sessionId || '').trim();
+        if (sid && captureManager.getSessionState(currentConfig, sid)) {
+          matchedSessionIds.push(sid);
+        }
+      }
+    }
+    if (updated > 0) {
+      flushPersistNotification();
+      emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
+    }
+    return { ok: true, updated, matchedSessionIds };
   }
 
   if (method === 'ov/format-assistant-footer') {

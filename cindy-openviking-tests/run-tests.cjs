@@ -6104,6 +6104,279 @@ async function main() {
       }
     });
 
+    await test('closed (archived/deleted) sessions sync state, preserve createdAt on assign, and auto-commit on sweep & assign', async () => {
+      const workerPath = path.join(PLUGIN_DIR, 'node', 'worker.cjs');
+      const preload = `
+        globalThis.cindy = {
+          fetch: async ({ url, method = 'GET', headers = {}, body }) => {
+            const target = new URL(url, ${JSON.stringify(mock.baseUrl)}).toString();
+            const res = await fetch(target, { method, headers, body });
+            const resHeaders = {};
+            res.headers.forEach((v, k) => { resHeaders[k] = v; });
+            return { ok: true, status: res.status, headers: resHeaders, body: await res.text() };
+          },
+        };
+        require(${JSON.stringify(workerPath)});
+      `;
+      const child = spawn(process.execPath, ['-e', preload], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const pendingRpc = new Map();
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.id != null && pendingRpc.has(msg.id)) {
+            const { resolve, reject } = pendingRpc.get(msg.id);
+            pendingRpc.delete(msg.id);
+            if (msg.error) reject(new Error(msg.error.message));
+            else resolve(msg.result);
+          }
+        }
+      });
+      let rpcId = 1;
+      const rpc = (method, params) => new Promise((resolve, reject) => {
+        const id = rpcId++;
+        pendingRpc.set(id, { resolve, reject });
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+      try {
+        const cfg = { endpoint: mock.baseUrl, recall_timeout_ms: 1500 };
+        const scope = connectionScope(normalizeConfig(cfg));
+        await rpc('ov/init', { config: cfg });
+        const histTs1 = 1700000001000;
+        const histTs2 = 1700000002000;
+        await rpc('ov/hydrate', {
+          startup: false,
+          sessions: [{
+            sessionId: 'pre-closed-del', scope, ovSessionId: 'cd-pre-closed-del',
+            title: 'Pre-closed deleted', engine: 'pi', workdir: '/tmp/w', peerId: '',
+            historyCursor: '', lastMessageId: '', estPendingTokens: 0, serverPendingTokens: 0,
+            commitCount: 0, lastActivityAt: histTs1, lastCommitAt: 0, state: 'deleted', lastError: '',
+          }],
+          pending: [
+            {
+              msgKey: 'hist-arch-1', scope: '', sessionId: 'hist-arch', messageId: 'ha-1',
+              role: 'user', contentClean: 'Historical archived message', contentHash: 'hha1', createdAt: histTs1,
+            },
+            {
+              msgKey: 'hist-del-1', scope: '', sessionId: 'hist-del', messageId: 'hd-1',
+              role: 'user', contentClean: 'Historical deleted message', contentHash: 'hhd1', createdAt: histTs2,
+            },
+            {
+              msgKey: 'pre-closed-msg', scope: '', sessionId: 'pre-closed-del', messageId: 'pcd-1',
+              role: 'user', contentClean: 'Already marked deleted before assign', contentHash: 'hpcd1', createdAt: histTs1,
+            },
+          ],
+          sessionPolicies: [],
+        });
+
+        const commitsBefore = mock.commits.length;
+        // 1) assign_pending_unknown creates new session states with historical createdAt (not Date.now()) and auto-commits pre-closed deleted session after flush
+        await rpc('ov/ui-action', { action: 'assign_pending_unknown' });
+        const deadlineFlush = Date.now() + 2000;
+        while (Date.now() < deadlineFlush) {
+          const st = (await rpc('ov/ui-state', { fast: true })).structuredContent;
+          if (st.pendingQueue.length === 0 && mock.commits.length >= commitsBefore + 1) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+
+        const stateAfterAssign = (await rpc('ov/ui-state', { fast: true })).structuredContent;
+        const archSess = stateAfterAssign.sessionsOverview.find((s) => s.sessionId === 'hist-arch');
+        const delSess = stateAfterAssign.sessionsOverview.find((s) => s.sessionId === 'hist-del');
+        const preClosed = stateAfterAssign.sessionsOverview.find((s) => s.sessionId === 'pre-closed-del');
+        assert.equal(archSess.lastActivityAt, histTs1, 'newly bound session must use message createdAt instead of Date.now()');
+        assert.equal(delSess.lastActivityAt, histTs2);
+        assert.equal(preClosed.state, 'deleted');
+        assert.equal(preClosed.commitCount, 1, 'already-deleted session must auto-commit immediately after assign flush');
+        assert.equal(preClosed.estPendingTokens, 0);
+
+        // 2) ov/sync-session-metadata syncs archived/deleted state + host lastActivityAt, and regular ov/sweep-capture commits both
+        const syncRes = await rpc('ov/sync-session-metadata', {
+          entries: [
+            { sessionId: 'hist-arch', title: 'Arch Host Title', state: 'archived', lastActivityAt: histTs1 },
+            { sessionId: 'hist-del', title: 'Del Host Title', state: 'deleted', lastActivityAt: histTs2 },
+          ],
+        });
+        assert.equal(syncRes.updated, 2);
+
+        const sweepRes = await rpc('ov/sweep-capture', {});
+        assert.equal(sweepRes.committed, 2, 'regular ov/sweep-capture must commit both archived and deleted sessions');
+
+        const stateAfterSweep = (await rpc('ov/ui-state', { fast: true })).structuredContent;
+        const archAfter = stateAfterSweep.sessionsOverview.find((s) => s.sessionId === 'hist-arch');
+        const delAfter = stateAfterSweep.sessionsOverview.find((s) => s.sessionId === 'hist-del');
+        assert.equal(archAfter.state, 'archived');
+        assert.equal(archAfter.commitCount, 1);
+        assert.equal(archAfter.estPendingTokens, 0);
+        assert.equal(delAfter.state, 'deleted');
+        assert.equal(delAfter.commitCount, 1);
+        assert.equal(delAfter.estPendingTokens, 0);
+
+        // 3) did-task-state-changed with deleted status also commits, preserves deleted state, and clears running hint
+        await rpc('ov/host-event', {
+          name: 'did-task-state-changed',
+          data: { sessionId: 'live-del', state: { status: 'running' } },
+        });
+        assert.equal((await rpc('ov/active-hint', {})).activeHint.running, true);
+        await rpc('ov/host-event', {
+          name: 'did-message-created',
+          data: { sessionId: 'live-del', messageId: 'ld-1', role: 'user', content: 'Live turn before task deleted' },
+        });
+        await rpc('ov/host-event', {
+          name: 'did-task-state-changed',
+          data: { sessionId: 'live-del', state: { status: 'deleted' } },
+        });
+        const liveDel = (await rpc('ov/ui-state', { sessionId: 'live-del', fast: true })).structuredContent.capture.currentSession;
+        assert.equal(liveDel.state, 'deleted');
+        assert.equal(liveDel.commitCount, 1);
+        assert.equal(liveDel.estPendingTokens, 0);
+        assert.equal((await rpc('ov/active-hint', {})).activeHint.running, false);
+
+        // 4) P2-2: concurrent idle-ttl commitLocked must not overwrite archived/deleted state set during HTTP commit
+        const cmRace = new CaptureManager({
+          onPersist: () => {},
+          isCurrent: () => true,
+        });
+        const raceSt = cmRace.ensureSessionState('race-idle', { lastActivityAt: 1000 }, scope);
+        raceSt.estPendingTokens = 100;
+        const realFetch = globalThis.cindy.fetch;
+        let releaseCommit;
+        globalThis.cindy.fetch = async (req) => {
+          if (String(req.url).includes('/commit')) {
+            await new Promise((r) => { releaseCommit = r; });
+          }
+          return await realFetch(req);
+        };
+        try {
+          const pCommit = cmRace.commitLocked(normalizeConfig(cfg), 'race-idle', { keepRecentCount: 0, reason: 'idle-ttl', markArchived: false });
+          for (let i = 0; i < 20 && !releaseCommit; i++) await new Promise((r) => setTimeout(r, 10));
+          assert.ok(releaseCommit, 'expected commitSession HTTP call in flight');
+          cmRace.setSessionMetadata(normalizeConfig(cfg), [{ sessionId: 'race-idle', state: 'archived', lastActivityAt: 1000 }]);
+          releaseCommit();
+          await pCommit;
+          assert.equal(cmRace.getSessionState(normalizeConfig(cfg), 'race-idle').state, 'archived', 'idle-ttl commit must not overwrite concurrent closed state');
+        } finally {
+          globalThis.cindy.fetch = realFetch;
+        }
+      } finally {
+        child.kill();
+      }
+    });
+
+    await test('main.js syncs host archived/deleted state & lastActivityAt on ui-state, sweep-due, and assign_pending_unknown', async () => {
+      const archIso = '2026-12-02T15:12:44.673Z';
+      const delIso = '2026-12-02T15:12:54.903Z';
+      const harness = createMainHarness({ withBroadcastChannel: true });
+      const origNodeReq = harness.context.cindy.node.request;
+      harness.context.cindy.host = {
+        call: async (server, tool) => {
+          if (server === 'cindy_helper' && tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: 's-arch', title: 'Archived Title', workingDir: '/tmp/a', agentKind: 'acp', status: 'archived', lastActivityAt: archIso },
+                  { id: 's-del', title: '', workingDir: '/tmp/d', agentKind: 'pi', status: 'deleted', lastActivityAt: delIso },
+                  { id: 's-act', title: 'Active', workingDir: '/tmp/x', agentKind: 'codex', status: 'active', lastActivityAt: new Date().toISOString() },
+                ],
+                hasMore: false,
+                nextCursor: null,
+              },
+            };
+          }
+          return {};
+        },
+      };
+      harness.context.cindy.node.request = async (req) => {
+        if (req.method === 'ov/ui-state') {
+          harness.rpcCalls.push({ method: req.method, params: req.params });
+          const sc = {
+            sessionsOverview: [
+              { sessionId: 's-arch', title: 'Archived Title', workdir: '/tmp/a', engine: 'acp', state: 'active', lastActivityAt: Date.now() },
+            ],
+            recentSessions: [],
+            pendingQueue: [],
+            findings: [],
+          };
+          return { ok: true, result: { content: [{ type: 'text', text: JSON.stringify(sc) }], structuredContent: sc } };
+        }
+        if (req.method === 'ov/ui-action' && req.params?.action === 'assign_pending_unknown') {
+          harness.rpcCalls.push({ method: req.method, params: req.params });
+          return { ok: true, result: { content: [{ type: 'text', text: 'ok' }], structuredContent: { ok: true, assigned: 3, backgroundFlushStarted: true } } };
+        }
+        if (req.method === 'ov/sync-session-metadata') {
+          harness.rpcCalls.push({ method: req.method, params: req.params });
+          const matchedSessionIds = (req.params?.entries || [])
+            .map((e) => e.sessionId)
+            .filter((sid) => sid === 's-arch' || (sid === 's-del' && harness.includeDelShell));
+          return { ok: true, result: { ok: true, updated: matchedSessionIds.length, matchedSessionIds } };
+        }
+        return await origNodeReq(req);
+      };
+      harness.includeDelShell = true;
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 1) ov/sweep-due syncs archived/deleted host sessions BEFORE ov/sweep-capture, and skips redundant resync on 2nd tick
+      const beforeSweepIdx = harness.rpcCalls.length;
+      await harness.hostHandler({ type: 'node-notification', method: 'ov/sweep-due', params: {} });
+      await new Promise((r) => setTimeout(r, 40));
+      const sweepCalls = harness.rpcCalls.slice(beforeSweepIdx);
+      const metaIdx = sweepCalls.findIndex((c) => c.method === 'ov/sync-session-metadata');
+      const capIdx = sweepCalls.findIndex((c) => c.method === 'ov/sweep-capture');
+      assert.ok(metaIdx >= 0 && capIdx > metaIdx, 'ov/sync-session-metadata must run before ov/sweep-capture on sweep-due');
+      const syncedEntries = sweepCalls[metaIdx].params.entries;
+      assert.equal(syncedEntries.some((e) => e.sessionId === 's-arch' && e.state === 'archived' && e.lastActivityAt === Date.parse(archIso)), true);
+      assert.equal(syncedEntries.some((e) => e.sessionId === 's-del' && e.state === 'deleted' && e.lastActivityAt === Date.parse(delIso)), true);
+      assert.equal(syncedEntries.some((e) => e.sessionId === 's-act'), false);
+
+      const beforeSecondSweep = harness.rpcCalls.length;
+      await harness.hostHandler({ type: 'node-notification', method: 'ov/sweep-due', params: {} });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(harness.rpcCalls.slice(beforeSecondSweep).some((c) => c.method === 'ov/sync-session-metadata'), false, 'unchanged closed sessions should not resend metadata every 60s');
+
+      // 1b) Unmatched session (not yet tracked in worker) must NOT be falsely cached; settings-changed invalidates cache; assign_pending triggers closed-state sync
+      harness.includeDelShell = false;
+      harness.postBroadcast({ type: 'settings-changed' });
+      await new Promise((r) => setTimeout(r, 30));
+      await harness.hostHandler({ type: 'node-notification', method: 'ov/sweep-due', params: {} });
+      await new Promise((r) => setTimeout(r, 30));
+      harness.includeDelShell = true;
+      const beforeRetryDel = harness.rpcCalls.length;
+      await harness.hostHandler({ type: 'node-notification', method: 'ov/sweep-due', params: {} });
+      await new Promise((r) => setTimeout(r, 30));
+      const retryMeta = harness.rpcCalls.slice(beforeRetryDel).find((c) => c.method === 'ov/sync-session-metadata');
+      assert.ok(retryMeta && retryMeta.params.entries.some((e) => e.sessionId === 's-del'), 'unmatched s-del must not be falsely cached');
+
+      // 2) assign_pending_unknown & assign_pending both trigger closed-state sync + ov/sweep-capture
+      const beforeAssignIdx = harness.rpcCalls.length;
+      await harness.hostHandler({ type: 'tool-call', callId: 'main-assign-closed', tool: 'ui_memory_action', args: { action: 'assign_pending_unknown' } });
+      await new Promise((r) => setTimeout(r, 40));
+      const assignSlice = harness.rpcCalls.slice(beforeAssignIdx);
+      assert.ok(assignSlice.some((c) => c.method === 'ov/sync-session-metadata'), 'assign_pending_unknown should trigger host closed-state sync');
+      assert.ok(assignSlice.some((c) => c.method === 'ov/sweep-capture'), 'assign_pending_unknown should trigger ov/sweep-capture after syncing closed states');
+
+      harness.confirmReply = { ok: true, confirmed: true };
+      const beforeSingleAssignIdx = harness.rpcCalls.length;
+      await harness.hostHandler({ type: 'tool-call', callId: 'main-single-assign', tool: 'ui_memory_action', args: { action: 'assign_pending', msgKey: 'mk-1', sessionId: 's-del' } });
+      await new Promise((r) => setTimeout(r, 40));
+      const singleAssignSlice = harness.rpcCalls.slice(beforeSingleAssignIdx);
+      assert.ok(singleAssignSlice.some((c) => c.method === 'ov/sync-session-metadata'), 'assign_pending should also trigger host closed-state sync');
+      assert.ok(singleAssignSlice.some((c) => c.method === 'ov/sweep-capture'), 'assign_pending should trigger ov/sweep-capture');
+
+      // 3) ui_get_state also includes state + lastActivityAt when worker sessionsOverview is stale active
+      const beforeStateIdx = harness.rpcCalls.length;
+      await harness.hostHandler({ type: 'tool-call', callId: 'main-state-closed', tool: 'ui_get_state', args: {} });
+      await new Promise((r) => setTimeout(r, 30));
+      const stateMeta = harness.rpcCalls.slice(beforeStateIdx).find((c) => c.method === 'ov/sync-session-metadata');
+      assert.ok(stateMeta);
+      assert.equal(stateMeta.params.entries[0].state, 'archived');
+      assert.equal(stateMeta.params.entries[0].lastActivityAt, Date.parse(archIso));
+    });
+
     console.log(`\nALL ${passed} TEST SUITES PASSED`);
   } finally {
     await mock.close();
