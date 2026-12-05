@@ -2338,6 +2338,8 @@ async function main() {
         ['tc-confirm-add-skill', 'call_tool', { name: 'add_skill', args: { data: 'zipdata' } }, false],
         ['tc-confirm-ui-forget', 'ui_memory_action', { action: 'forget', uri: virtualPath }, true],
         ['tc-confirm-ui-discard', 'ui_memory_action', { action: 'discard_pending', msgKey: 's1::m1' }, true],
+        ['tc-confirm-ui-discard-unknown-sess', 'ui_memory_action', { action: 'discard_pending_unknown', sessionId: 's1', count: 179 }, true],
+        ['tc-confirm-ui-discard-unknown-global', 'ui_memory_action', { action: 'discard_pending_unknown', count: 423 }, true],
         ['tc-confirm-ui-write', 'ui_memory_action', { action: 'write', uri: virtualPath, content: 'x' }, true],
         ['tc-confirm-ui-remember', 'ui_memory_action', { action: 'remember', content: 'pref' }, false],
         ['tc-confirm-ui-tags', 'ui_memory_action', { action: 'set_tags', uri: virtualPath, mode: 'rewrite', content: 'tag' }, false],
@@ -2349,6 +2351,11 @@ async function main() {
         await hostHandler({ type: 'tool-call', callId: tcId, tool, args });
         assert.equal(confirmPrompts.length, prevPrompts + 1, `${tcId} did not prompt cindy.confirm`);
         assert.equal(confirmPrompts.at(-1).danger, expectDanger, `${tcId} danger flag mismatch`);
+        if (tcId === 'tc-confirm-ui-discard-unknown-sess') {
+          assert.match(confirmPrompts.at(-1).body, /当前会话.*179 条/);
+        } else if (tcId === 'tc-confirm-ui-discard-unknown-global') {
+          assert.match(confirmPrompts.at(-1).body, /全部会话.*423 条/);
+        }
         assert.equal(toolRpcs().length, rpcCountBeforeConfirm, `${tcId} leaked RPC on cancel`);
         assert.equal(sent.findLast((x) => x.callId === tcId).result.isError, true);
       }
@@ -2360,11 +2367,12 @@ async function main() {
         ['tc-skill-list-only', 'call_tool', { name: 'add_skill', args: { data: 'zip', list_only: true } }],
         ['tc-ui-list', 'ui_memory_action', { action: 'list', category: 'memories' }],
         ['tc-ui-commit', 'ui_memory_action', { action: 'commit', sessionId: 's1' }],
+        ['tc-ui-assign-unknown', 'ui_memory_action', { action: 'assign_pending_unknown', sessionId: 's1' }],
       ]) {
         await hostHandler({ type: 'tool-call', callId: tcId, tool, args });
       }
       assert.equal(confirmPrompts.length, promptsBeforeReads);
-      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 4);
+      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 5);
 
       h1.confirmReply = { ok: false, errorCode: 'UNAVAILABLE' };
       await hostHandler({
@@ -2373,7 +2381,7 @@ async function main() {
         tool: 'call_tool',
         args: { name: 'privacy_resolve', args: { reference: '{{ov_privacy:api:key}}' } },
       });
-      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 4);
+      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 5);
       assert.equal(sent.findLast((x) => x.callId === 'tc-confirm-unavail').result.isError, true);
 
       h1.confirmReply = { ok: true, confirmed: true };
@@ -2389,7 +2397,7 @@ async function main() {
         tool: 'ui_memory_action',
         args: { action: 'forget', uri: virtualPath },
       });
-      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 6);
+      assert.equal(toolRpcs().length, rpcCountBeforeConfirm + 7);
       assert.equal(toolRpcs().at(-2).params.args.name, 'set_acl');
       assert.equal(rpcCalls.at(-1).method, 'ov/ui-action');
       assert.equal(rpcCalls.at(-1).params.action, 'forget');
@@ -2932,7 +2940,7 @@ async function main() {
       assert.doesNotMatch(settingsCode, /ovcli|import-ovcli|copy-ovcli|parsed\.api_key|parsed\.apiKey|file\.text\(/i);
 
       const ghost = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
-      assert.equal(ghost.version, '1.3.0');
+      assert.equal(ghost.version, '1.3.1');
       assert.equal(ghost.name, 'OpenViking（第三方适配）');
       assert.equal(typeof ghost.releaseNotes, 'string');
       assert.ok(ghost.releaseNotes.trim().length > 0 && ghost.releaseNotes.includes('1.0.2'));
@@ -3199,6 +3207,27 @@ async function main() {
       assert.match(localNode.confirms[0].body, /Remote-Workstation/);
       assert.equal(remoteNode.confirms.length, 0);
       assert.equal(localNode.sent.find((m) => m.callId === 'remote-forget-1').result.structuredContent.ok, true);
+
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-discard-unknown-1',
+        tool: 'ui_memory_action',
+        args: { peerId: 'dev-remote', action: 'discard_pending_unknown', sessionId: 'sess-r1', count: 179 },
+      });
+      assert.equal(localNode.confirms.length, 2);
+      assert.equal(localNode.confirms[1].danger, true);
+      assert.match(localNode.confirms[1].body, /Remote-Workstation.*当前会话.*179 条/);
+      assert.equal(remoteNode.confirms.length, 0);
+      assert.equal(localNode.sent.find((m) => m.callId === 'remote-discard-unknown-1').result.structuredContent.ok, true);
+
+      await localNode.state.hostHandler({
+        type: 'tool-call',
+        callId: 'remote-assign-unknown-1',
+        tool: 'ui_memory_action',
+        args: { peerId: 'dev-remote', action: 'assign_pending_unknown', sessionId: 'sess-r1' },
+      });
+      assert.equal(localNode.confirms.length, 2, 'remote assign_pending_unknown skips confirm');
+      assert.equal(localNode.sent.find((m) => m.callId === 'remote-assign-unknown-1').result.structuredContent.ok, true);
 
       // 3. Remote >48 KiB read payload is safely truncated
       await localNode.state.hostHandler({
@@ -4281,6 +4310,243 @@ async function main() {
       }
     });
 
+    await test('Seam 2: worker.cjs incremental ov/hydrate handles core slices, chunked pending, dedup, and deferred sweep', async () => {
+      const workerPath = path.join(PLUGIN_DIR, 'node', 'worker.cjs');
+      const workerPreload = `
+        globalThis.cindy = {
+          fetch: async ({ url, method = 'GET', headers = {}, body }) => {
+            const resp = await fetch(url, { method, headers, body });
+            const text = await resp.text();
+            const hdrObj = {};
+            resp.headers.forEach((v, k) => { hdrObj[k] = v; });
+            return { ok: true, status: resp.status, headers: hdrObj, body: text };
+          }
+        };
+        require(${JSON.stringify(workerPath)});
+      `;
+      const workerProc = spawn(process.execPath, ['-e', workerPreload], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const pendingRpc = new Map();
+      const notifications = [];
+      let nextRpcId = 1;
+      let stdoutBuf = '';
+      workerProc.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        let nl;
+        while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id && pendingRpc.has(msg.id)) {
+              const { resolve } = pendingRpc.get(msg.id);
+              pendingRpc.delete(msg.id);
+              resolve(msg);
+            } else if (msg.id == null && msg.method) {
+              notifications.push(msg);
+            }
+          } catch {}
+        }
+      });
+      const callWorker = (method, params = {}) => new Promise((resolve, reject) => {
+        const id = nextRpcId++;
+        const timer = setTimeout(() => {
+          pendingRpc.delete(id);
+          reject(new Error(`worker rpc timeout: ${method}`));
+        }, 5000);
+        pendingRpc.set(id, { resolve: (msg) => { clearTimeout(timer); resolve(msg); } });
+        workerProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+      try {
+        const cfg = { enabled: true, endpoint: mock.baseUrl, recall_enabled: true, capture_enabled: true, connectionIdentity: 'seam2-id' };
+        const scope = connectionScope(normalizeConfig(cfg));
+        const initRes = await callWorker('ov/init', { config: cfg });
+        const rev = initRes.result.revision;
+
+        // Core slice 1 (recallReady: false) must NOT unlock recall yet
+        const core1 = await callWorker('ov/hydrate', {
+          sessions: [{ sessionId: 'seam2-s1', ovSessionId: 'cd-seam2-s1', scope, state: 'active' }],
+          audits: [],
+          prewarms: [],
+          sessionPolicies: [{ sessionId: 'seam2-disabled', recallEnabled: false }],
+          pending: [],
+          resetPolicies: true,
+          recallReady: false,
+          startup: false,
+          configRevision: rev,
+        });
+        assert.equal(core1.result.hydrated, true);
+        assert.equal(core1.result.recallReady, false);
+        assert.equal((await callWorker('ov/recall-context', { sessionId: 'seam2-enabled', text: '查询接入细节', configRevision: rev })).result.action, 'allow');
+
+        // Core slice 2 (recallReady: true, hasMorePending: true) merges remaining policies and unlocks recall immediately
+        const core2 = await callWorker('ov/hydrate', {
+          sessions: [],
+          audits: [],
+          prewarms: [],
+          sessionPolicies: [{ sessionId: 'seam2-disabled-2', recallEnabled: false }],
+          pending: [],
+          resetPolicies: false,
+          recallReady: true,
+          hasMorePending: true,
+          startup: false,
+          configRevision: rev,
+        });
+        assert.equal(core2.result.recallReady, true);
+        assert.equal((await callWorker('ov/recall-context', { sessionId: 'seam2-disabled', text: '查询接入细节', configRevision: rev })).result.action, 'allow');
+        assert.equal((await callWorker('ov/recall-context', { sessionId: 'seam2-disabled-2', text: '查询接入细节', configRevision: rev })).result.action, 'allow');
+        assert.equal((await callWorker('ov/recall-context', { sessionId: 'seam2-enabled', text: '查询 OpenViking 接入细节', configRevision: rev })).result.action, 'context');
+
+        // Pending chunk 1 (startup: false) must NOT trigger sweepIdleAndRetry yet
+        const batchReqsBefore = mock.requests.filter((r) => r.url.includes('/messages/batch')).length;
+        const legacyItem = {
+          msgKey: 'seam2-legacy-1', scope: '', sessionId: 'seam2-legacy', messageId: 'm-leg',
+          role: 'user', contentClean: '旧作用域消息', contentHash: 'h-leg', createdAt: 1000,
+        };
+        const activeItem1 = {
+          msgKey: 'seam2-active-1', scope, sessionId: 'seam2-s1', messageId: 'm-act-1',
+          role: 'user', contentClean: '待补传激活消息一', contentHash: 'h-act-1', createdAt: 1001,
+        };
+        const activeItem2 = {
+          msgKey: 'seam2-active-2', scope, sessionId: 'seam2-s1', messageId: 'm-act-2',
+          role: 'assistant', contentClean: '待补传激活消息二', contentHash: 'h-act-2', createdAt: 1003,
+        };
+        await callWorker('ov/hydrate', { pending: [legacyItem, activeItem1], startup: false, configRevision: rev });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(mock.requests.filter((r) => r.url.includes('/messages/batch')).length, batchReqsBefore);
+
+        // Concurrent live turn during pendingHydrating must NOT flush ahead of pending batch 2
+        await callWorker('ov/host-event', {
+          name: 'did-message-created',
+          data: { sessionId: 'seam2-s1', messageId: 'm-live-3', role: 'user', content: '并发新对话消息三', createdAt: 1005 },
+          configRevision: rev,
+        });
+        const liveTurnEndPromise = callWorker('ov/host-event', {
+          name: 'did-turn-end',
+          data: { sessionId: 'seam2-s1' },
+          configRevision: rev,
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(mock.requests.filter((r) => r.url.includes('/messages/batch')).length, batchReqsBefore, 'concurrent did-turn-end must wait until pendingDone');
+
+        // Oversized pendingChunk (split into 68 slices > 64 limit) + duplicate msgKey + batch 2 + final pendingDone: true
+        const hugeToolOut = '超长日志_' + 'y'.repeat(180000);
+        const oversizedItem = {
+          msgKey: 'seam2-huge-1', scope: '', sessionId: 'seam2-legacy', messageId: 'm-huge',
+          role: 'assistant', contentClean: '超长工具记录',
+          parts: [{ type: 'tool', tool_name: 'read', tool_status: 'completed', tool_output: hugeToolOut }],
+          contentHash: 'h-huge', createdAt: 1002,
+        };
+        const jsonStr = JSON.stringify(oversizedItem);
+        const sliceCount = 68;
+        const step = Math.ceil(jsonStr.length / sliceCount);
+        const panelNotifsBefore = notifications.filter((n) => n.method === 'ov/panel-changed').length;
+        for (let idx = 0; idx < sliceCount - 1; idx++) {
+          await callWorker('ov/hydrate', {
+            pendingChunk: { id: 'p-huge', index: idx, total: sliceCount, slice: jsonStr.slice(idx * step, (idx + 1) * step) },
+            startup: false,
+            configRevision: rev,
+          });
+        }
+        // Invalid chunk (> 512) must error explicitly instead of silently succeeding
+        const invalidChunkRes = await callWorker('ov/hydrate', {
+          pendingChunk: { id: 'p-bad', index: 0, total: 999, slice: 'x' },
+          startup: false,
+          configRevision: rev,
+        });
+        assert.ok(invalidChunkRes.error, 'invalid pendingChunk total should return RPC error');
+
+        await callWorker('ov/hydrate', {
+          pending: [{ ...legacyItem }, activeItem2], // duplicate msgKey should dedup; activeItem2 (1003) follows activeItem1 (1001)
+          pendingChunk: { id: 'p-huge', index: sliceCount - 1, total: sliceCount, slice: jsonStr.slice((sliceCount - 1) * step) },
+          startup: true,
+          pendingDone: true,
+          configRevision: rev,
+        });
+        await liveTurnEndPromise;
+        await new Promise((r) => setTimeout(r, 80));
+        const uiLegacy = await callWorker('ov/ui-state', { sessionId: 'seam2-legacy', fast: true });
+        assert.equal(uiLegacy.result.structuredContent.pendingQueue.length, 2, 'deduped legacy + oversized item visible');
+        assert.deepEqual(
+          uiLegacy.result.structuredContent.pendingQueue.map((item) => item.msgKey),
+          ['seam2-legacy-1', 'seam2-huge-1'],
+        );
+        assert.ok(uiLegacy.result.structuredContent.pendingQueue.every((item) => item.pauseReason === 'unknown'));
+        assert.ok(notifications.filter((n) => n.method === 'ov/panel-changed').length > panelNotifsBefore);
+        const seam2Batches = mock.requests.slice(batchReqsBefore).filter((r) => r.url.includes('cd-seam2-s1/messages/batch'));
+        const seam2UploadedTexts = seam2Batches.flatMap((b) => b.body.messages.map((m) => m.parts[0].text));
+        assert.deepEqual(seam2UploadedTexts, ['待补传激活消息一', '待补传激活消息二', '并发新对话消息三'], 'hydrated batches & concurrent live message must upload in chronological order');
+
+        // P2-3 regression: policy changes made before hydrate must stay enforced across multi-batch core resetPolicies window before recallReady=true
+        const reqsBeforeWindow = mock.requests.length;
+        const winProc = spawn(process.execPath, ['-e', workerPreload], { stdio: ['pipe', 'pipe', 'pipe'] });
+        let winBuf = '';
+        let winId = 1;
+        const winPending = new Map();
+        winProc.stdout.on('data', (chunk) => {
+          winBuf += chunk.toString('utf8');
+          while (true) {
+            const idx = winBuf.indexOf('\n');
+            if (idx < 0) break;
+            const line = winBuf.slice(0, idx).trim();
+            winBuf = winBuf.slice(idx + 1);
+            if (!line) continue;
+            const msg = JSON.parse(line);
+            if (msg.id && winPending.has(msg.id)) {
+              winPending.get(msg.id)(msg);
+              winPending.delete(msg.id);
+            }
+          }
+        });
+        const callWin = (method, params) => new Promise((resolve, reject) => {
+          const id = winId++;
+          const timer = setTimeout(() => { winPending.delete(id); reject(new Error(`winWorker timeout: ${method}`)); }, 5000);
+          winPending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+          winProc.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+        });
+        try {
+          const wInit = await callWin('ov/init', {
+            endpoint: mock.baseUrl, apiKey: 'test-key', space: 'default', enabled: true, captureEnabled: true, flushIntervalMs: 1000,
+          });
+          const wRev = wInit.result.revision;
+          await callWin('ov/ui-action', { action: 'set_session_policy', sessionId: 'win-dis-cap', captureEnabled: false });
+          // Core batch 0 carries resetPolicies: true, recallReady: false
+          await callWin('ov/hydrate', {
+            sessions: [], audits: [], prewarms: [],
+            sessionPolicies: [{ sessionId: 'other-s', recallEnabled: null, captureEnabled: null, updatedAt: 1 }],
+            pending: [],
+            resetPolicies: true,
+            recallReady: false,
+            startup: false,
+            configRevision: wRev,
+          });
+          // Message arrives in the middle of multi-batch core hydration
+          await callWin('ov/host-event', {
+            name: 'did-message-created',
+            data: { sessionId: 'win-dis-cap', role: 'user', messageId: 'm-win-1', text: '不应该在多批核心水合中间窗口被采集的消息', createdAt: 2000 },
+          });
+          const midState = await callWin('ov/ui-state', { sessionId: 'win-dis-cap', fast: true });
+          assert.equal(midState.result.structuredContent.sessionPolicy.captureEnabled, false, 'pre-hydrate policy must survive core batch 0 resetPolicies before recallReady=true');
+          assert.equal(midState.result.structuredContent.pendingQueue.length, 0, 'captureEnabled=false must not enqueue during multi-batch core window');
+          await callWin('ov/hydrate', {
+            sessions: [], audits: [], prewarms: [],
+            sessionPolicies: [],
+            pending: [],
+            resetPolicies: false,
+            recallReady: true,
+            startup: true,
+            configRevision: wRev,
+          });
+          assert.equal(mock.requests.slice(reqsBeforeWindow).filter((r) => r.url.includes('/messages/')).length, 0);
+        } finally {
+          winProc.kill();
+        }
+      } finally {
+        workerProc.kill();
+      }
+    });
+
     await test('main.js pre-send deadline, task-plugin handoff persistence, host metadata, settings UI, and docs', async () => {
       const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
       const composeTable = new Map();
@@ -4295,6 +4561,7 @@ async function main() {
         const syncReplies = [];
         const taskMetadata = new Map();
         let workerPolicies = new Map();
+        let workerRev = 0;
         let readKv = async () => ({ ...settings });
         const settings = {
           enabled: true,
@@ -4359,13 +4626,22 @@ async function main() {
                 await restore.openGate;
                 return restore.onLibraryOpen ? restore.onLibraryOpen(req) : { ok: true };
               }
-              if (req.op === 'db.userVersion') return { ok: true, userVersion: 8 };
+              if (req.op === 'db.userVersion') return restore.userVersionRes ?? { ok: true, userVersion: 8 };
               if (req.op === 'db.migrate') {
+                restore.onMigrate?.(req);
                 assert.equal(req.targetVersion, 9, 'expected targetVersion 9');
                 assert.ok((req.steps || []).some((m) => m.toVersion === 9), 'expected v9 migration step for ov_compose_context_sessions');
                 return { ok: true };
               }
               if (req.op === 'db.exec') {
+                if (/FROM ov_sessions_scoped/i.test(req.sql)) {
+                  const [limit, offset] = req.params;
+                  return { ok: true, rows: (restore.sessionRows || []).slice(offset, offset + limit) };
+                }
+                if (/FROM ov_pending/i.test(req.sql)) {
+                  const [limit, offset] = req.params;
+                  return { ok: true, rows: (restore.pendingRows || []).slice(offset, offset + limit) };
+                }
                 if (/FROM ov_session_policies/i.test(req.sql)) {
                   if (restore.policyReadFails) return { ok: false };
                   const [cursor, limit] = req.params;
@@ -4380,7 +4656,7 @@ async function main() {
                     .sort((a, b) => b.updated_at - a.updated_at).slice(offset, offset + limit) };
                 }
                 if (/FROM ov_recall_audit/i.test(req.sql)) {
-                  return { ok: true, rows: historicalAudits.map((a) => ({ payload_json: JSON.stringify(a) })) };
+                  return { ok: true, rows: (restore.auditRows || historicalAudits).map((a) => ({ payload_json: JSON.stringify(a) })) };
                 }
                 return { ok: true, rows: [] };
               }
@@ -4426,15 +4702,35 @@ async function main() {
             node: {
               request: async (req) => {
                 rpcCalls.push(req);
+                if (restore.enforceIpcLimit && Buffer.byteLength(JSON.stringify(req.params ?? null), 'utf8') > 256 * 1024) {
+                  return { ok: false, errorCode: 'INVALID_REQUEST', message: 'params 不能超过 262144 字节' };
+                }
                 if (restore.onNodeRequest) {
                   const handled = await restore.onNodeRequest(req);
                   if (handled !== undefined) return handled;
                 }
-                if (req.method === 'ov/init') return { ok: true, result: { ok: true, revision: 1 } };
+                if (req.method === 'ov/init') {
+                  workerRev++;
+                  return { ok: true, result: { ok: true, revision: restore.trackRevision ? workerRev : 1 } };
+                }
                 if (req.method === 'ov/hydrate') {
-                  if (restore.hydrationGate) await restore.hydrationGate;
-                  if (restore.rpcFails) return { ok: false };
-                  workerPolicies = new Map(req.params.sessionPolicies.map((row) => [row.sessionId, row.recallEnabled]));
+                  if (restore.trackRevision && req.params?.configRevision !== undefined && req.params.configRevision !== workerRev) {
+                    return { ok: false, message: 'OpenViking 配置已变更，请重试。' };
+                  }
+                  const isCore = Array.isArray(req.params?.sessionPolicies) || req.params?.recallReady !== undefined;
+                  if (isCore) {
+                    if (restore.hydrationGate) await restore.hydrationGate;
+                    if (restore.rpcFails) return { ok: false };
+                    if (req.params?.resetPolicies !== false) workerPolicies.clear();
+                    for (const row of req.params?.sessionPolicies || []) {
+                      workerPolicies.set(row.sessionId, row.recallEnabled);
+                    }
+                  } else if (restore.pendingHydrateGate) {
+                    await (typeof restore.pendingHydrateGate === 'function'
+                      ? restore.pendingHydrateGate(req.params)
+                      : restore.pendingHydrateGate);
+                  }
+                  if (restore.onHydrateChunk) await restore.onHydrateChunk(req.params);
                   return { ok: true, result: { ok: true, hydrated: true } };
                 }
                 if (req.method === 'ov/probe-health') return { ok: true, result: { ok: true, status: 200 } };
@@ -5035,6 +5331,777 @@ async function main() {
       }
       const manualText = fs.readFileSync(path.join(PLUGIN_DIR, 'manual', 'openviking-guide', 'MANUAL.md'), 'utf8');
       assert.match(manualText, /viking:\/\/ov\/recalled\//);
+
+      // 10. Seam 1: db.userVersion {version: 9}, core-first hydration, chunked >480KB & single >256KB ov_pending under 256 KiB IPC cap
+      {
+        const hugePartsText = '巨型工具输出_' + 'x'.repeat(275000);
+        const hugeRows = Array.from({ length: 440 }, (_, i) => ({
+          msg_key: `mk-${i}`,
+          scope: '',
+          session_id: `legacy-s-${i % 10}`,
+          message_id: `m-${i}`,
+          role: 'user',
+          content_clean: `历史消息 ${i}：` + '内容'.repeat(300),
+          parts_json: '',
+          content_hash: `h-${i}`,
+          peer_id: '',
+          created_at: 1000 + i,
+          attempts: 0,
+          next_retry_at: 0,
+          last_status: 0,
+          last_error: '',
+          held_at: 0,
+          hold_reason: '',
+        }));
+        hugeRows.push({
+          msg_key: 'mk-oversized',
+          scope: 's1',
+          session_id: 'oversized-sess',
+          message_id: 'm-oversized',
+          role: 'assistant',
+          content_clean: '超长工具调用摘要',
+          parts_json: JSON.stringify([{ type: 'tool', tool_name: 'read', tool_status: 'completed', tool_output: hugePartsText }]),
+          content_hash: 'h-oversized',
+          peer_id: '',
+          created_at: 9999,
+          attempts: 0,
+          next_retry_at: 0,
+          last_status: 0,
+          last_error: '',
+          held_at: 0,
+          hold_reason: '',
+        });
+
+        let migrateCalls = 0;
+        let releasePending;
+        const pendingHold = new Promise((resolve) => { releasePending = resolve; });
+        const restoredPending = [];
+        const pieceBufs = new Map();
+        const instChunk = bootMainWithDb({
+          userRecallMode: 'inline',
+          policyRows: [{ session_id: 'zz-disabled', recall_enabled: 0, capture_enabled: 1, updated_at: 1 }],
+          restore: {
+            userVersionRes: { ok: true, version: 9 },
+            onMigrate: () => { migrateCalls++; },
+            pendingRows: hugeRows,
+            enforceIpcLimit: true,
+            pendingHydrateGate: pendingHold,
+            onHydrateChunk: (p) => {
+              if (Array.isArray(p?.pending)) restoredPending.push(...p.pending);
+              if (p?.pendingChunk) {
+                const c = p.pendingChunk;
+                let entry = pieceBufs.get(c.id);
+                if (!entry) {
+                  entry = new Array(c.total).fill(null);
+                  pieceBufs.set(c.id, entry);
+                }
+                entry[c.index] = c.slice;
+                if (entry.every((part) => typeof part === 'string')) {
+                  pieceBufs.delete(c.id);
+                  restoredPending.push(JSON.parse(entry.join('')));
+                }
+              }
+            },
+          },
+        });
+        await new Promise((r) => setTimeout(r, 60));
+
+        assert.equal(migrateCalls, 0, 'db.userVersion {version: 9} should not trigger db.migrate');
+        // Core state is ready immediately even while pending chunks are still gated
+        await instChunk.hostHandler({
+          type: 'event', name: 'will-compose-context', hookId: 'seam1-cc-allowed',
+          deadline: Date.now() + 1800,
+          data: { sessionId: 'seam1-allowed', text: '排查自动召回问题' },
+        });
+        await instChunk.hostHandler({
+          type: 'event', name: 'will-compose-context', hookId: 'seam1-cc-disabled',
+          deadline: Date.now() + 1800,
+          data: { sessionId: 'zz-disabled', text: '排查自动召回问题' },
+        });
+        await instChunk.hostHandler({
+          type: 'event', name: 'will-user-message', hookId: 'seam1-um-allowed',
+          deadline: Date.now() + 2800,
+          data: { sessionId: 'seam1-um-sess', text: '排查新对话召回' },
+        });
+        assert.equal(instChunk.sent.find((m) => m.hookId === 'seam1-cc-allowed').action, 'context');
+        assert.equal(instChunk.sent.find((m) => m.hookId === 'seam1-cc-disabled').action, 'allow');
+        assert.equal(instChunk.sent.find((m) => m.hookId === 'seam1-um-allowed').action, 'rewrite');
+
+        releasePending();
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(restoredPending.length, hugeRows.length, 'all 441 pending rows should hydrate losslessly');
+        const oversizedRestored = restoredPending.find((item) => item.msgKey === 'mk-oversized');
+        assert.equal(oversizedRestored?.parts?.[0]?.tool_output, hugePartsText);
+
+        // 11. Finding #1: config revision change mid-background-pending resumes cleanly & rewinds interrupted pendingChunk
+        {
+          let pausedMidChunk = false;
+          let releaseMidChunk;
+          const midChunkGate = new Promise((resolve) => { releaseMidChunk = resolve; });
+          const revPending = new Map();
+          const revPieces = new Map();
+          const revRows = hugeRows.slice(0, 120).concat([hugeRows.at(-1)]);
+          const instRev = bootMainWithDb({
+            userRecallMode: 'inline',
+            restore: {
+              userVersionRes: { ok: true, version: 9 },
+              pendingRows: revRows,
+              enforceIpcLimit: true,
+              trackRevision: true,
+              pendingHydrateGate: async (p) => {
+                if (!pausedMidChunk && p?.pendingChunk?.index === 1) {
+                  pausedMidChunk = true;
+                  await midChunkGate;
+                }
+              },
+              onHydrateChunk: (p) => {
+                if (Array.isArray(p?.pending)) {
+                  for (const item of p.pending) revPending.set(item.msgKey, item);
+                }
+                if (p?.pendingChunk) {
+                  const c = p.pendingChunk;
+                  let entry = revPieces.get(c.id);
+                  if (!entry) {
+                    entry = new Array(c.total).fill(null);
+                    revPieces.set(c.id, entry);
+                  }
+                  entry[c.index] = c.slice;
+                  if (entry.every((part) => typeof part === 'string')) {
+                    revPieces.delete(c.id);
+                    const parsed = JSON.parse(entry.join(''));
+                    revPending.set(parsed.msgKey, parsed);
+                  }
+                }
+              },
+            },
+          });
+          await new Promise((r) => setTimeout(r, 60));
+          assert.equal(pausedMidChunk, true, 'should pause on pendingChunk slice 1');
+          instRev.setKvRead(async () => ({ ...instRev.settings, recall_timeout_ms: 1500 }));
+          await instRev.hostHandler({
+            type: 'event', name: 'will-compose-context', hookId: 'rev-bump',
+            deadline: Date.now() + 1800,
+            data: { sessionId: 'rev-sess', text: '测试设置变更后继续灌队列' },
+          });
+          // Simulate scope reset clearing partial chunk buffer on ov/init
+          revPieces.clear();
+          releaseMidChunk();
+          await new Promise((r) => setTimeout(r, 120));
+          assert.equal(revPending.size, revRows.length, 'remaining pending & interrupted chunk should resume on new configRevision');
+          assert.equal(revPending.get('mk-oversized')?.parts?.[0]?.tool_output, hugePartsText);
+        }
+
+        // 12. Finding #2: core state > 128 KiB splits cleanly into multiple core batches without breaking policy boundaries
+        {
+          const bigSessions = Array.from({ length: 180 }, (_, i) => ({
+            session_id: `big-sess-${i}`,
+            scope: 's1',
+            ov_session_id: `cd-big-sess-${i}`,
+            title: `会话标题 ${i} ` + '说明'.repeat(240),
+            engine: 'acp',
+            workdir: '/tmp/workspace-' + i,
+            peer_id: 'peer-x',
+            history_cursor: 'cur-' + i,
+            last_message_id: 'msg-' + i,
+            est_pending_tokens: 100,
+            server_pending_tokens: 0,
+            commit_count: 1,
+            last_activity_at: 1000 + i,
+            last_commit_at: 1000,
+            state: 'active',
+            last_error: '',
+          }));
+          const manyPolicies = Array.from({ length: 400 }, (_, i) => ({
+            session_id: `policy-${String(i).padStart(3, '0')}`,
+            recall_enabled: i === 0 || i === 399 ? 0 : null,
+            capture_enabled: null,
+            updated_at: 100 + i,
+          }));
+          const coreBatchesSeen = [];
+          const instMultiCore = bootMainWithDb({
+            userRecallMode: 'inline',
+            policyRows: manyPolicies,
+            restore: {
+              userVersionRes: { ok: true, version: 9 },
+              sessionRows: bigSessions,
+              enforceIpcLimit: true,
+              onHydrateChunk: (p) => {
+                if (p?.recallReady !== undefined) coreBatchesSeen.push(p);
+              },
+            },
+          });
+          await new Promise((r) => setTimeout(r, 80));
+          assert.ok(coreBatchesSeen.length >= 2, 'core > 128 KiB should split across multiple ov/hydrate calls');
+          assert.equal(coreBatchesSeen.slice(0, -1).every((b) => b.recallReady === false), true);
+          assert.equal(coreBatchesSeen.at(-1).recallReady, true);
+          assert.equal(coreBatchesSeen.filter((b) => b.resetPolicies === true).length, 1);
+          await instMultiCore.hostHandler({
+            type: 'event', name: 'will-compose-context', hookId: 'mc-dis-first',
+            deadline: Date.now() + 1800, data: { sessionId: 'policy-000', text: '测试首条禁用策略' },
+          });
+          await instMultiCore.hostHandler({
+            type: 'event', name: 'will-compose-context', hookId: 'mc-dis-last',
+            deadline: Date.now() + 1800, data: { sessionId: 'policy-399', text: '测试末条禁用策略' },
+          });
+          await instMultiCore.hostHandler({
+            type: 'event', name: 'will-compose-context', hookId: 'mc-allowed',
+            deadline: Date.now() + 1800, data: { sessionId: 'policy-ok', text: '测试多核心包放行召回' },
+          });
+          assert.equal(instMultiCore.sent.find((m) => m.hookId === 'mc-dis-first').action, 'allow');
+          assert.equal(instMultiCore.sent.find((m) => m.hookId === 'mc-dis-last').action, 'allow');
+          assert.equal(instMultiCore.sent.find((m) => m.hookId === 'mc-allowed').action, 'context');
+        }
+
+        // 13. P2-1: transient background pending hydrate failure (same configRevision) retries and completes pendingDone
+        {
+          let transientFailedOnce = false;
+          let sawPendingDone = false;
+          const tranPending = [];
+          const tranRows = hugeRows.slice(0, 140);
+          bootMainWithDb({
+            userRecallMode: 'inline',
+            restore: {
+              userVersionRes: { ok: true, version: 9 },
+              pendingRows: tranRows,
+              enforceIpcLimit: true,
+              trackRevision: true,
+              pendingHydrateGate: async () => {
+                if (!transientFailedOnce) {
+                  transientFailedOnce = true;
+                  throw new Error('transient timeout');
+                }
+              },
+              onHydrateChunk: (p) => {
+                if (Array.isArray(p?.pending)) tranPending.push(...p.pending);
+                if (p?.pendingDone === true) sawPendingDone = true;
+              },
+            },
+          });
+          await new Promise((r) => setTimeout(r, 450));
+          assert.equal(transientFailedOnce, true);
+          assert.equal(tranPending.length, tranRows.length, 'transient error on pending chunk should retry and recover all rows');
+          assert.equal(sawPendingDone, true);
+        }
+
+        // 14. P2-2 & P2-3: multi-batch core failure followed by cleared policies resets stale policies & oversized single core item clamps safely
+        {
+          const bigSessions = Array.from({ length: 180 }, (_, i) => ({
+            session_id: `clear-sess-${i}`,
+            scope: 's1',
+            ov_session_id: `cd-clear-sess-${i}`,
+            title: i === 0 ? '超大标题_' + 'z'.repeat(280000) : `会话标题 ${i} ` + '说明'.repeat(240),
+            engine: 'acp',
+            workdir: '/tmp/workspace-' + i,
+            peer_id: 'peer-x',
+            history_cursor: 'cur-' + i,
+            last_message_id: 'msg-' + i,
+            est_pending_tokens: 0,
+            server_pending_tokens: 0,
+            commit_count: 0,
+            last_activity_at: 1000 + i,
+            last_commit_at: 0,
+            state: 'active',
+            last_error: i === 0 ? '错误_' + 'e'.repeat(280000) : '',
+          }));
+          const dynamicPolicies = [{ session_id: 'stale-policy', recall_enabled: 0, capture_enabled: null, updated_at: 1 }];
+          let failCoreBatch2 = true;
+          let coreBatchIdx = 0;
+          const instClear = bootMainWithDb({
+            userRecallMode: 'inline',
+            policyRows: dynamicPolicies,
+            restore: {
+              userVersionRes: { ok: true, version: 9 },
+              sessionRows: bigSessions,
+              enforceIpcLimit: true,
+              onNodeRequest: async (req) => {
+                if (req.method === 'ov/hydrate' && req.params?.recallReady !== undefined && failCoreBatch2) {
+                  if (++coreBatchIdx === 2) return { ok: false };
+                }
+                return undefined;
+              },
+            },
+          });
+          await new Promise((r) => setTimeout(r, 60));
+          failCoreBatch2 = false;
+          dynamicPolicies.length = 0; // user cleared all policies before retry
+          await instClear.hostHandler({
+            type: 'event', name: 'will-compose-context', hookId: 'clear-retry-trigger',
+            deadline: Date.now() + 1800, data: { sessionId: 'stale-policy', text: '触发重新水合' },
+          });
+          await new Promise((r) => setTimeout(r, 80));
+          await instClear.hostHandler({
+            type: 'event', name: 'will-compose-context', hookId: 'clear-after-reset',
+            deadline: Date.now() + 1800, data: { sessionId: 'stale-policy', text: '清空策略后应恢复召回' },
+          });
+          assert.equal(instClear.sent.find((m) => m.hookId === 'clear-after-reset').action, 'context', 'stale policy should be cleared on multi-batch retry even when policyRows is empty');
+        }
+
+        // 15. P1 & P2-2: multi-slice pendingChunk failing on slice >= 1 exits cleanly (no infinite loop) and delivers pendingDone=true even if done fails first with stale rev
+        {
+          const oversizedBad = [{
+            msg_key: 'mk-bad-slice1',
+            session_id: 's-bad-slice',
+            scope: 's1',
+            role: 'assistant',
+            content_clean: '切片1持续失败测试',
+            parts_json: JSON.stringify([{ tool_output: 'X'.repeat(200 * 1024) }]),
+            content_hash: 'h-bad-s1',
+            attempts: 0,
+            last_status: 0,
+            last_error: '',
+            created_at: 2000,
+          }];
+          let chunk0Calls = 0;
+          let chunk1Calls = 0;
+          let finalDoneAttempts = 0;
+          let doneRevMatched = false;
+          let triggerCleanupDrift = false;
+          const instChunkLoop = bootMainWithDb({
+            userRecallMode: 'inline',
+            restore: {
+              userVersionRes: { ok: true, version: 9 },
+              pendingRows: oversizedBad,
+              enforceIpcLimit: true,
+              trackRevision: true,
+              onNodeRequest: async (req) => {
+                if (req.method !== 'ov/hydrate') return undefined;
+                if (req.params?.pendingChunk) {
+                  if (req.params.pendingChunk.index === 0) {
+                    chunk0Calls++;
+                    return { ok: true, result: { hydrated: true } };
+                  }
+                  chunk1Calls++;
+                  return { ok: false, message: 'slice >= 1 failed' };
+                }
+                if (req.params?.pendingDone === true) {
+                  finalDoneAttempts++;
+                  if (finalDoneAttempts === 1) {
+                    // Simulate revision drift before cleanup call
+                    triggerCleanupDrift = true;
+                    return { ok: false, message: 'OpenViking 配置已变更，请重试。' };
+                  }
+                  doneRevMatched = true;
+                  return { ok: true, result: { hydrated: true } };
+                }
+                return undefined;
+              },
+            },
+          });
+          instChunkLoop.setKvRead(async () => (triggerCleanupDrift ? { ...instChunkLoop.settings, recall_timeout_ms: 1700 } : instChunkLoop.settings));
+          await new Promise((r) => setTimeout(r, 700));
+          assert.equal(chunk0Calls, 3, `multi-slice failure must not loop indefinitely (1 initial + 2 retries, got ${chunk0Calls})`);
+          assert.equal(chunk1Calls, 3, `multi-slice failure must terminate after 2 retries (got ${chunk1Calls})`);
+          assert.equal(finalDoneAttempts, 2, 'cleanup pendingDone fallback should retry once after syncing drifted revision');
+          assert.equal(doneRevMatched, true, 'cleanup pendingDone fallback should recover with synced revision');
+        }
+      }
+    });
+
+    await test('batch unknown queue actions: stats, assign, discard, scope isolation, and !scope guidance', async () => {
+      const workerPath = path.join(PLUGIN_DIR, 'node', 'worker.cjs');
+      const spawnWorker = () => {
+        const preload = `
+          globalThis.cindy = {
+            fetch: async ({ url, method = 'GET', headers = {}, body }) => {
+              if (String(url).includes('/messages/batch')) {
+                await new Promise((r) => setTimeout(r, 150));
+              }
+              const target = new URL(url, ${JSON.stringify(mock.baseUrl)}).toString();
+              const res = await fetch(target, { method, headers, body });
+              const resHeaders = {};
+              res.headers.forEach((v, k) => { resHeaders[k] = v; });
+              return { ok: true, status: res.status, headers: resHeaders, body: await res.text() };
+            },
+          };
+          require(${JSON.stringify(workerPath)});
+        `;
+        const child = spawn(process.execPath, ['-e', preload], { stdio: ['pipe', 'pipe', 'pipe'] });
+        const pendingRpc = new Map();
+        const notifications = [];
+        let buf = '';
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          let idx;
+          while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line) continue;
+            const msg = JSON.parse(line);
+            if (msg.id != null && pendingRpc.has(msg.id)) {
+              const { resolve, reject } = pendingRpc.get(msg.id);
+              pendingRpc.delete(msg.id);
+              if (msg.error) reject(new Error(msg.error.message));
+              else resolve(msg.result);
+            } else if (msg.id == null && msg.method) {
+              notifications.push(msg);
+            }
+          }
+        });
+        let rpcId = 1;
+        const rpc = (method, params) => new Promise((resolve, reject) => {
+          const id = rpcId++;
+          pendingRpc.set(id, { resolve, reject });
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+        });
+        return { child, rpc, notifications };
+      };
+
+      const { child, rpc, notifications } = spawnWorker();
+      try {
+        const cfg = { endpoint: mock.baseUrl, recall_timeout_ms: 1500 };
+        const activeScope = connectionScope(normalizeConfig(cfg));
+        const initRes = await rpc('ov/init', { config: cfg });
+        assert.equal(initRes.ok, true);
+
+        const unknownSessA = Array.from({ length: 65 }, (_, i) => ({
+          msgKey: `unk-a-${i}`, scope: '', sessionId: 'sess-a', messageId: `ma-${i}`,
+          role: 'user', contentClean: `SessA unknown ${i}`, contentHash: `ha-${i}`, createdAt: 1000 + i,
+        }));
+        const unknownSessB = Array.from({ length: 12 }, (_, i) => ({
+          msgKey: `unk-b-${i}`, scope: '', sessionId: 'sess-b', messageId: `mb-${i}`,
+          role: 'assistant', contentClean: `SessB unknown ${i}`, contentHash: `hb-${i}`, createdAt: 2000 + i,
+        }));
+        const otherConnItems = [
+          { msgKey: 'conn-a-1', scope: 'other-connection-scope', sessionId: 'sess-a', messageId: 'mca-1', role: 'user', contentClean: 'Other conn A', contentHash: 'hca-1', createdAt: 3001 },
+          { msgKey: 'conn-b-1', scope: 'other-connection-scope', sessionId: 'sess-b', messageId: 'mcb-1', role: 'user', contentClean: 'Other conn B', contentHash: 'hcb-1', createdAt: 3002 },
+        ];
+        const heldItem = {
+          msgKey: 'held-a-1', scope: activeScope, sessionId: 'sess-a', messageId: 'mha-1',
+          role: 'user', contentClean: 'Held A', contentHash: 'hha-1', createdAt: 3003,
+          attempts: 1, heldAt: 3004, holdReason: 'HTTP 400', lastStatus: 400, lastError: 'HTTP 400',
+        };
+        const activeItem = {
+          msgKey: 'active-a-1', scope: activeScope, sessionId: 'sess-a', messageId: 'maa-1',
+          role: 'user', contentClean: 'Active A', contentHash: 'haa-1', createdAt: 3005,
+          attempts: 1, nextRetryAt: Date.now() + 60000,
+        };
+
+        await rpc('ov/hydrate', {
+          startup: false,
+          sessions: [{
+            sessionId: 'sess-a', scope: activeScope, ovSessionId: 'cd-sess-a',
+            title: 'Sess A', engine: 'acp', workdir: '/tmp/ws-a', peerId: 'existing-peer',
+            historyCursor: '', lastMessageId: '', estPendingTokens: 0, serverPendingTokens: 0,
+            commitCount: 0, lastActivityAt: 1000, lastCommitAt: 0, state: 'active', lastError: '',
+          }],
+          pending: [...unknownSessA, ...unknownSessB, ...otherConnItems, heldItem, activeItem],
+          sessionPolicies: [],
+        });
+
+        // Slice 1: ov/ui-state returns exact unknown counts (>50) & connectionReady
+        const globalStats = (await rpc('ov/ui-state', { fast: true })).structuredContent.capture;
+        assert.equal(globalStats.connectionReady, true);
+        assert.equal(globalStats.totalUnknownPausedMessages, 77);
+        assert.equal(globalStats.totalPausedMessages, 79);
+
+        const sessAStats = (await rpc('ov/ui-state', { sessionId: 'sess-a', fast: true })).structuredContent.capture;
+        assert.equal(sessAStats.connectionReady, true);
+        assert.equal(sessAStats.sessionUnknownPausedMessages, 65);
+        assert.equal(sessAStats.sessionPausedMessages, 66);
+        assert.equal(sessAStats.sessionHeldMessages, 1);
+        assert.equal(sessAStats.sessionActivePendingMessages, 1);
+
+        // When connectionIdentity is null (!scope), connectionReady must be false while unknown counts remain accurate
+        await rpc('ov/set-config', { config: { ...cfg, connectionIdentity: null } });
+        const unreadyStats = (await rpc('ov/ui-state', { sessionId: 'sess-a', fast: true })).structuredContent.capture;
+        assert.equal(unreadyStats.connectionReady, false);
+        assert.equal(unreadyStats.sessionUnknownPausedMessages, 65);
+        assert.equal(unreadyStats.totalUnknownPausedMessages, 77);
+
+        // Slice 2: assign_pending_unknown fails cleanly when !scope
+        const unreadyAssign = await rpc('ov/ui-action', { action: 'assign_pending_unknown', sessionId: 'sess-a' });
+        assert.equal(unreadyAssign.isError, true);
+        assert.equal(unreadyAssign.structuredContent?.errorCode, 'CONNECTION_NOT_READY');
+        assert.match(unreadyAssign.content[0].text, /配置|刷新/);
+
+        // Restore valid connection; assign_pending_unknown on sess-a returns immediately after sync bind+persist,
+        // uploads sess-a's 65 unknown items in background, and leaves sess-b, otherConn, held, and active items untouched
+        await rpc('ov/set-config', { config: cfg });
+        notifications.length = 0;
+        const batchReqsBefore = mock.requests.filter((r) => r.url.includes('/messages/batch')).length;
+        const t0 = Date.now();
+        const assignRes = await rpc('ov/ui-action', { action: 'assign_pending_unknown', sessionId: 'sess-a' });
+        const elapsedMs = Date.now() - t0;
+        assert.notEqual(assignRes.isError, true);
+        assert.equal(assignRes.structuredContent.ok, true);
+        assert.equal(assignRes.structuredContent.assigned, 65);
+        assert.equal(assignRes.structuredContent.backgroundFlushStarted, true);
+        assert.ok(elapsedMs < 130, `assign_pending_unknown should return immediately before 150ms HTTP batch finishes (took ${elapsedMs}ms)`);
+
+        const persistNotif = notifications.find((n) => n.method === 'ov/persist' && Array.isArray(n.params?.upsertPending));
+        assert.ok(persistNotif && persistNotif.params.upsertPending.length >= 65, 'must persist newly assigned scope immediately');
+        const persistedSessA = persistNotif.params.upsertSessions?.find((s) => s.sessionId === 'sess-a');
+        assert.equal(persistedSessA?.peerId, 'existing-peer', 'assignUnknownPending must not clear existing session peerId when item.peerId is empty');
+
+        const rightAfterA = await rpc('ov/ui-state', { sessionId: 'sess-a', fast: true });
+        assert.equal(rightAfterA.structuredContent.capture.sessionUnknownPausedMessages, 0);
+        assert.equal(rightAfterA.structuredContent.capture.sessionPausedMessages, 1); // otherConn A still paused
+        const rightAfterB = await rpc('ov/ui-state', { sessionId: 'sess-b', fast: true });
+        assert.equal(rightAfterB.structuredContent.capture.sessionUnknownPausedMessages, 12);
+
+        // Wait for background batch upload to complete
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          const stA = (await rpc('ov/ui-state', { sessionId: 'sess-a', fast: true })).structuredContent;
+          if (stA.pendingQueue.length === 3) break; // conn-a-1, held-a-1, active-a-1
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        const afterUploadA = (await rpc('ov/ui-state', { sessionId: 'sess-a', fast: true })).structuredContent;
+        assert.deepEqual(
+          afterUploadA.pendingQueue.map((m) => m.msgKey),
+          ['conn-a-1', 'held-a-1', 'active-a-1'],
+        );
+        const batchUploads = mock.requests.slice(batchReqsBefore).filter((r) => r.url.includes('cd-sess-a/messages/batch'));
+        assert.equal(batchUploads.reduce((sum, r) => sum + (r.body?.messages?.length || 0), 0), 65);
+
+        // Slice 3: discard_pending_unknown works even when !scope, respects sessionId vs global, and preserves connection/held/active items
+        await rpc('ov/set-config', { config: { ...cfg, connectionIdentity: null } });
+        notifications.length = 0;
+        const dropSessB = await rpc('ov/ui-action', { action: 'discard_pending_unknown', sessionId: 'sess-b' });
+        assert.notEqual(dropSessB.isError, true);
+        assert.equal(dropSessB.structuredContent.ok, true);
+        assert.equal(dropSessB.structuredContent.deleted, 12);
+        const persistDropB = notifications.find((n) => n.method === 'ov/persist' && Array.isArray(n.params?.deletePendingKeys));
+        assert.equal(persistDropB?.params?.deletePendingKeys?.length, 12);
+        const stateBAfterDrop = (await rpc('ov/ui-state', { sessionId: 'sess-b', fast: true })).structuredContent;
+        assert.equal(stateBAfterDrop.capture.sessionUnknownPausedMessages, 0);
+        assert.deepEqual(stateBAfterDrop.pendingQueue.map((m) => m.msgKey), ['conn-b-1']);
+
+        // Global discard (>50 items across multiple sessions) while still !scope
+        const globalUnk = [
+          ...Array.from({ length: 35 }, (_, i) => ({
+            msgKey: `unk-c-${i}`, scope: '', sessionId: 'sess-c', messageId: `mc-${i}`,
+            role: 'user', contentClean: `SessC unknown ${i}`, contentHash: `hc-${i}`, createdAt: 4000 + i,
+          })),
+          ...Array.from({ length: 30 }, (_, i) => ({
+            msgKey: `unk-d-${i}`, scope: '', sessionId: 'sess-d', messageId: `md-${i}`,
+            role: 'user', contentClean: `SessD unknown ${i}`, contentHash: `hd-${i}`, createdAt: 5000 + i,
+          })),
+          { msgKey: 'conn-c-1', scope: 'other-connection-scope', sessionId: 'sess-c', messageId: 'mcc-1', role: 'user', contentClean: 'Other conn C', contentHash: 'hcc-1', createdAt: 6001 },
+        ];
+        await rpc('ov/hydrate', { startup: false, sessions: [], pending: globalUnk, sessionPolicies: [] });
+        const dropGlobal = await rpc('ov/ui-action', { action: 'discard_pending_unknown' });
+        assert.notEqual(dropGlobal.isError, true);
+        assert.equal(dropGlobal.structuredContent.deleted, 65);
+        await rpc('ov/set-config', { config: cfg });
+        const finalGlobal = (await rpc('ov/ui-state', { fast: true })).structuredContent;
+        assert.equal(finalGlobal.capture.totalUnknownPausedMessages, 0);
+        assert.deepEqual(
+          finalGlobal.pendingQueue.map((m) => m.msgKey),
+          ['conn-a-1', 'conn-b-1', 'held-a-1', 'active-a-1', 'conn-c-1'],
+        );
+
+        // Slice 5 (Seam 2): panel.html real UI batch queue controls, scope switch, Toast, and !connectionReady guidance
+        const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+        assert.match(panelHtml, /id="assign-unknown-btn"/);
+        assert.match(panelHtml, /id="discard-unknown-btn"/);
+        assert.match(panelHtml, /id="queue-unknown-hint"/);
+
+        const extractPanelFn = (sig) => {
+          const start = panelHtml.indexOf(sig);
+          assert.ok(start >= 0, `expected ${sig} in panel.html`);
+          const bodyOpen = panelHtml.indexOf(') {', start);
+          assert.ok(bodyOpen >= 0, `expected body for ${sig}`);
+          let depth = 0;
+          for (let i = bodyOpen + 2; i < panelHtml.length; i++) {
+            if (panelHtml[i] === '{') depth++;
+            else if (panelHtml[i] === '}' && --depth === 0) return panelHtml.slice(start, i + 1);
+          }
+          throw new Error(`unterminated ${sig}`);
+        };
+
+        const uiEls = new Map();
+        const mkUiEl = (tag = 'div') => {
+          const el = {
+            tagName: tag.toUpperCase(),
+            id: '',
+            type: '',
+            textContent: '',
+            title: '',
+            hidden: false,
+            disabled: false,
+            style: {},
+            children: [],
+            onclick: null,
+            classList: {
+              _set: new Set(),
+              add(c) { this._set.add(c); },
+              remove(c) { this._set.delete(c); },
+              contains(c) { return this._set.has(c); },
+            },
+            set innerHTML(v) { if (v === '') this.children = []; },
+            get innerHTML() { return ''; },
+            append(...nodes) {
+              for (const n of nodes) {
+                this.children.push(n);
+                if (n && n.id) uiEls.set('#' + n.id, n);
+              }
+            },
+          };
+          return el;
+        };
+        const getUiEl = (sel) => { if (!uiEls.has(sel)) uiEls.set(sel, mkUiEl()); return uiEls.get(sel); };
+        const toolCalls = [];
+        const refreshCalls = [];
+        const uiToasts = [];
+        let nextToolImpl = async () => ({ structuredContent: { ok: true } });
+        let curSid = 'sess-a';
+        const uiSandbox = {
+          console, Date, JSON, Promise, Map, Set, Number, Boolean, String, Array, setTimeout, clearTimeout,
+          $: getUiEl,
+          document: { createElement: (tag) => mkUiEl(tag) },
+          lifetime: { signal: new AbortController().signal },
+          toastTimer: null,
+          toastSticky: false,
+          state: null,
+          wakeHint: 'wake',
+          engineUnavailable: () => false,
+          app: {
+            callServerTool: async ({ name, arguments: args }) => {
+              toolCalls.push({ name, args });
+              return await nextToolImpl(name, args);
+            },
+          },
+          getSessionId: () => curSid,
+          getWorkingDir: () => '/tmp/ws',
+          withTargetArgs: (a) => ({ ...a, peerId: 'peer-nas' }),
+          refreshState: async (refreshHealth) => {
+            refreshCalls.push(refreshHealth);
+          },
+        };
+        const uiSnippet = [
+          extractPanelFn('function showToast('),
+          extractPanelFn('function formatActionError('),
+          extractPanelFn('async function callTool('),
+          'let batchQueueActionInFlight = false;',
+          extractPanelFn('function getUnknownQueueCount('),
+          extractPanelFn('function isQueueConnectionReady('),
+          extractPanelFn('function renderQueueBatchControls('),
+          extractPanelFn('async function runBatchAssignUnknown('),
+          extractPanelFn('async function runBatchDiscardUnknown('),
+          'const origToast = showToast; showToast = (msg, opts) => { uiToasts.push({ msg, opts }); return origToast(msg, opts); };',
+        ].join('\n');
+        uiSandbox.uiToasts = uiToasts;
+        vm.runInNewContext(uiSnippet, uiSandbox, { filename: 'panel-batch-queue.js' });
+
+        // 1) Zero unknown items -> buttons & hint hidden
+        uiSandbox.state = {
+          capture: { connectionReady: true, totalUnknownPausedMessages: 0, sessionUnknownPausedMessages: 0 },
+          pendingQueue: [],
+        };
+        uiSandbox.renderQueueBatchControls();
+        assert.equal(getUiEl('#assign-unknown-btn').hidden, true);
+        assert.equal(getUiEl('#discard-unknown-btn').hidden, true);
+        assert.equal(getUiEl('#queue-unknown-hint').classList.contains('hidden'), true);
+
+        // 2) !connectionReady + unknown > 0 -> discard enabled, assign disabled, hint reminds config & provides refresh button
+        uiSandbox.state = {
+          capture: { connectionReady: false, totalUnknownPausedMessages: 423, sessionUnknownPausedMessages: 179 },
+          pendingQueue: [],
+        };
+        uiSandbox.renderQueueBatchControls();
+        assert.equal(getUiEl('#assign-unknown-btn').hidden, false);
+        assert.equal(getUiEl('#assign-unknown-btn').disabled, true);
+        assert.equal(getUiEl('#discard-unknown-btn').hidden, false);
+        assert.equal(getUiEl('#discard-unknown-btn').disabled, false);
+        assert.match(getUiEl('#discard-unknown-btn').textContent, /179/);
+        assert.equal(getUiEl('#queue-unknown-hint').classList.contains('hidden'), false);
+        const hintText = getUiEl('#queue-unknown-hint').children.map((c) => c.textContent).join(' ');
+        assert.match(hintText, /179.*配置.*刷新/);
+        assert.ok(uiEls.has('#queue-refresh-conn-btn'), 'expected inline refresh connection button');
+        uiEls.get('#queue-refresh-conn-btn').onclick();
+        assert.deepEqual(refreshCalls, [true]);
+
+        // 3) connectionReady + session view (179) vs global view (423) -> buttons active, actions forward exact args & Toast
+        uiSandbox.state = {
+          capture: { connectionReady: true, totalUnknownPausedMessages: 423, sessionUnknownPausedMessages: 179 },
+          pendingQueue: [],
+        };
+        uiSandbox.renderQueueBatchControls();
+        assert.equal(getUiEl('#assign-unknown-btn').disabled, false);
+        assert.match(getUiEl('#assign-unknown-btn').textContent, /179/);
+        assert.equal(getUiEl('#queue-unknown-hint').classList.contains('hidden'), true);
+
+        nextToolImpl = async () => ({ structuredContent: { ok: true, assigned: 179, backgroundFlushStarted: true } });
+        await uiSandbox.runBatchAssignUnknown();
+        assert.deepEqual(toolCalls.at(-1).args, {
+          action: 'assign_pending_unknown', sessionId: 'sess-a', workingDir: '/tmp/ws', peerId: 'peer-nas',
+        });
+        assert.match(uiToasts.at(-1).msg, /179.*后台自动补传/);
+
+        // Switch to global view (no sessionId) -> shows 423 and sends count: 423 on discard; background render during flight keeps buttons disabled
+        curSid = '';
+        uiSandbox.renderQueueBatchControls();
+        assert.match(getUiEl('#discard-unknown-btn').textContent, /423/);
+        let releaseDiscard;
+        nextToolImpl = () => new Promise((resolve) => {
+          releaseDiscard = () => resolve({ structuredContent: { ok: true, deleted: 423 } });
+        });
+        const pendingDiscard = uiSandbox.runBatchDiscardUnknown();
+        uiSandbox.renderQueueBatchControls();
+        assert.equal(getUiEl('#assign-unknown-btn').disabled, true, 'background refresh during flight must keep assign disabled');
+        assert.equal(getUiEl('#discard-unknown-btn').disabled, true, 'background refresh during flight must keep discard disabled');
+        releaseDiscard();
+        await pendingDiscard;
+        assert.equal(getUiEl('#assign-unknown-btn').disabled, false);
+        assert.equal(getUiEl('#discard-unknown-btn').disabled, false);
+        assert.deepEqual(toolCalls.at(-1).args, {
+          action: 'discard_pending_unknown', count: 423, sessionId: '', workingDir: '/tmp/ws', peerId: 'peer-nas',
+        });
+        assert.match(uiToasts.at(-1).msg, /423/);
+
+        // Regression for Round 3 P2-1 & P2-2: multi-batch->single-batch shrinkage resets staged policies, and surrogate pairs stay intact
+        const workerShrink = spawnWorker();
+        try {
+          const rInit = await workerShrink.rpc('ov/init', { config: cfg });
+          assert.equal(rInit.ok, true);
+          await workerShrink.rpc('ov/hydrate', {
+            sessions: [], audits: [], prewarms: [],
+            sessionPolicies: [{ sessionId: 'stale-shrink', recallEnabled: false, captureEnabled: null, updatedAt: 1 }],
+            pending: [], resetPolicies: true, recallReady: false, startup: false,
+          });
+          await workerShrink.rpc('ov/hydrate', {
+            sessions: [], audits: [], prewarms: [], sessionPolicies: [], pending: [],
+            resetPolicies: true, recallReady: true, startup: false,
+          });
+          const shrinkRecall = await workerShrink.rpc('ov/recall-context', { sessionId: 'stale-shrink', text: 'OpenViking 测试' });
+          assert.equal(shrinkRecall.action, 'context', 'stale staged policy must not resurrect after shrinking to single batch');
+        } finally {
+          workerShrink.child.kill();
+        }
+        // Surrogate-pair safe slicing check via main.js buildCoreHydrateBatches & sliceUtf8StringsByBytes
+        const mainCode = fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8');
+        const mainHelpers = { TextEncoder };
+        const extractMainFn = (sig) => {
+          const start = mainCode.indexOf(sig);
+          const bodyOpen = mainCode.indexOf(') {', start);
+          let depth = 0;
+          for (let i = bodyOpen + 2; i < mainCode.length; i++) {
+            if (mainCode[i] === '{') depth++;
+            else if (mainCode[i] === '}' && --depth === 0) return mainCode.slice(start, i + 1);
+          }
+          throw new Error(`unterminated ${sig}`);
+        };
+        vm.runInNewContext([
+          'const utf8Encoder = new TextEncoder();',
+          extractMainFn('function utf8ByteLength('),
+          extractMainFn('function sliceSafeUtf16('),
+          extractMainFn('function sliceUtf8StringsByBytes('),
+          extractMainFn('function clampCoreItemToBudget('),
+          extractMainFn('function buildCoreHydrateBatches('),
+          'const HYDRATE_CHUNK_MAX_BYTES = 128 * 1024;',
+          'this.sliceUtf8StringsByBytes = sliceUtf8StringsByBytes;',
+          'this.buildCoreHydrateBatches = buildCoreHydrateBatches;',
+        ].join('\n'), mainHelpers);
+        const emojiChunks = mainHelpers.sliceUtf8StringsByBytes('😀'.repeat(60000), 96 * 1024);
+        assert.ok(emojiChunks.length >= 2);
+        assert.equal(emojiChunks.every((c) => !/[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/.test(c)), true, 'surrogate pair must never split across slices');
+        const singleBatchAfterShrink = mainHelpers.buildCoreHydrateBatches({ sessions: [], audits: [], prewarms: [], sessionPolicies: [] }, 1);
+        assert.equal(singleBatchAfterShrink.length, 1);
+        assert.equal(singleBatchAfterShrink[0].resetPolicies, true);
+      } finally {
+        child.kill();
+      }
     });
 
     console.log(`\nALL ${passed} TEST SUITES PASSED`);

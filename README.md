@@ -39,7 +39,7 @@
 
 ### 方式 2：导入 `.cindy` 插件包手动安装
 
-1. 从本仓库 Release 或 `cindy-openviking/openviking-memory-1.3.0.cindy` 获取 `.cindy` 安装包。
+1. 从本仓库 Release 或 `cindy-openviking/openviking-memory-1.3.1.cindy` 获取 `.cindy` 安装包。
 2. 在 Cindy 插件管理页选择「从本地文件安装插件」，选中该 `.cindy` 文件即可完成安装。
 
 ### 方式 3：源码克隆（开发与测试）

@@ -39,7 +39,7 @@ Before using this plugin, you need an accessible OpenViking server. Three connec
 
 ### Option 2: Manual `.cindy` Package Import
 
-1. Download the `.cindy` package from Releases or use `cindy-openviking/openviking-memory-1.3.0.cindy`.
+1. Download the `.cindy` package from Releases or use `cindy-openviking/openviking-memory-1.3.1.cindy`.
 2. In Cindy's plugin manager, choose **Install from local file** and select the `.cindy` archive.
 
 ### Option 3: Clone from Source (Development & Testing)

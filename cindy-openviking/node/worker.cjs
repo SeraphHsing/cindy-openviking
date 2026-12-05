@@ -48,7 +48,71 @@ let recallManager = new RecallManager(prewarmManager);
 const turnToolUsage = new Map();
 const sessionPolicies = new Map();
 const policyChangesBeforeHydrate = new Map();
+let stagedHydratePolicies = null;
 const pendingHistoryPointerBySession = new Map();
+const hydrateChunkBuffers = new Map();
+
+function reassembleHydratePendingChunk(chunk) {
+  if (!chunk || typeof chunk !== 'object') return { status: 'error', error: 'Invalid pending chunk payload' };
+  const id = String(chunk.id || '').trim();
+  const total = Number(chunk.total);
+  const index = Number(chunk.index);
+  if (!id || !Number.isInteger(total) || total <= 0 || total > 512 ||
+    !Number.isInteger(index) || index < 0 || index >= total || typeof chunk.slice !== 'string') {
+    return { status: 'error', error: 'Malformed pending chunk metadata' };
+  }
+  let entry = hydrateChunkBuffers.get(id);
+  if (!entry || entry.length !== total) {
+    entry = new Array(total).fill(null);
+    hydrateChunkBuffers.set(id, entry);
+    while (hydrateChunkBuffers.size > 16) {
+      hydrateChunkBuffers.delete(hydrateChunkBuffers.keys().next().value);
+    }
+  }
+  entry[index] = chunk.slice;
+  if (!entry.every((part) => typeof part === 'string')) return { status: 'incomplete' };
+  hydrateChunkBuffers.delete(id);
+  try {
+    const parsed = JSON.parse(entry.join(''));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? { status: 'complete', item: parsed }
+      : { status: 'error', error: 'Parsed pending chunk is not an object' };
+  } catch {
+    return { status: 'error', error: 'Failed to parse reassembled pending chunk' };
+  }
+}
+
+let pendingHydrateGate = null;
+
+function armPendingHydrateFailsafe(gate) {
+  if (!gate || gate !== pendingHydrateGate) return;
+  if (gate.timer) clearTimeout(gate.timer);
+  gate.timer = setTimeout(() => {
+    if (pendingHydrateGate === gate) closePendingHydrateGate();
+  }, 10000);
+  if (typeof gate.timer.unref === 'function') gate.timer.unref();
+}
+
+function openPendingHydrateGate() {
+  if (!pendingHydrateGate) {
+    let resolve;
+    const promise = new Promise((res) => { resolve = res; });
+    pendingHydrateGate = { promise, resolve, timer: null };
+  }
+  armPendingHydrateFailsafe(pendingHydrateGate);
+}
+
+function closePendingHydrateGate() {
+  if (!pendingHydrateGate) return;
+  clearTimeout(pendingHydrateGate.timer);
+  pendingHydrateGate.resolve();
+  pendingHydrateGate = null;
+}
+
+async function waitForPendingHydration() {
+  if (!pendingHydrateGate) return;
+  await pendingHydrateGate.promise;
+}
 
 function formatSessionHistoryPointer(ovSessionId) {
   const id = String(ovSessionId || '').trim();
@@ -882,6 +946,7 @@ async function executeStartupRead(args, actorPeerId, cfg, sessionContext) {
 
 async function executeLocalTool(name, args, actorPeer, cindySessionId, cfg) {
   if (name === 'ov_commit') {
+    await waitForPendingHydration();
     const rawSid = String(args?.session_id || cindySessionId || '').trim();
     if (!rawSid) {
       return { isError: true, content: [{ type: 'text', text: '当前没有可用的 session_id，无法执行 commit。' }] };
@@ -1279,6 +1344,7 @@ async function handleUiMemoryAction(params, cfg) {
     }
 
     if (action === 'commit') {
+      await waitForPendingHydration();
       if (!sessionId) {
         return { isError: true, content: [{ type: 'text', text: '当前视图未绑定具体会话（请从对话右侧打开面板后执行 Commit）。' }] };
       }
@@ -1307,6 +1373,7 @@ async function handleUiMemoryAction(params, cfg) {
     }
 
     if (action === 'retry_pending') {
+      await waitForPendingHydration();
       const res = await captureManager.retryPendingItem(cfg, params.msgKey);
       flushPersistNotification();
       emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
@@ -1317,6 +1384,7 @@ async function handleUiMemoryAction(params, cfg) {
     }
 
     if (action === 'assign_pending') {
+      await waitForPendingHydration();
       const res = await captureManager.assignPendingItem(cfg, params.msgKey);
       if (!res.ok) {
         flushPersistNotification();
@@ -1333,6 +1401,50 @@ async function handleUiMemoryAction(params, cfg) {
       return {
         content: [{ type: 'text', text }],
         structuredContent: { ok: true, uploaded, retryError: retryRes?.error || '' },
+      };
+    }
+
+    if (action === 'assign_pending_unknown') {
+      await waitForPendingHydration();
+      const res = await captureManager.assignUnknownPending(cfg, sessionId);
+      flushPersistNotification();
+      emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: res.error }],
+          structuredContent: { ok: false, errorCode: res.errorCode || 'ASSIGN_FAILED', error: res.error },
+        };
+      }
+      if (res.assigned === 0) {
+        return {
+          content: [{ type: 'text', text: '当前视角下没有需要绑定的归属未知消息。' }],
+          structuredContent: { ok: true, assigned: 0, sessionCount: 0, backgroundFlushStarted: false },
+        };
+      }
+      const sessionIds = Array.from(res.assignedBySession.keys());
+      void runWithWorking(async () => {
+        for (const targetSid of sessionIds) {
+          if (cfg !== currentConfig || stdinClosed) break;
+          const targetMsgKeys = res.assignedBySession.get(targetSid);
+          await captureManager.withSessionLock(targetSid, async () => {
+            if (cfg !== currentConfig) return;
+            await captureManager.flushSessionLocked(cfg, targetSid, { retryNow: true, targetMsgKeys });
+          });
+          flushPersistNotification();
+          emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
+        }
+      }).catch(() => {});
+      const scopeDesc = sessionId ? '当前会话' : '当前视图';
+      const text = `✓ 已将${scopeDesc} ${res.assigned} 条归属未知消息绑定到当前连接，正在后台自动补传…`;
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: {
+          ok: true,
+          assigned: res.assigned,
+          sessionCount: sessionIds.length,
+          backgroundFlushStarted: true,
+        },
       };
     }
 
@@ -1354,6 +1466,7 @@ async function handleUiMemoryAction(params, cfg) {
     }
 
     if (action === 'discard_pending') {
+      await waitForPendingHydration();
       const res = await captureManager.discardPendingItem(params.msgKey);
       flushPersistNotification();
       emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
@@ -1361,6 +1474,17 @@ async function handleUiMemoryAction(params, cfg) {
         return { isError: true, content: [{ type: 'text', text: `删除失败：${res.error}` }], structuredContent: res };
       }
       return { content: [{ type: 'text', text: '✓ 已从待投递队列移除该消息。' }], structuredContent: res };
+    }
+
+    if (action === 'discard_pending_unknown') {
+      await waitForPendingHydration();
+      const res = await captureManager.discardUnknownPending(sessionId);
+      flushPersistNotification();
+      emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
+      const text = res.deleted > 0
+        ? `✓ 已永久清理${sessionId ? '当前会话' : '当前视图'} ${res.deleted} 条归属未知的暂停消息。`
+        : '当前视角下没有需要清理的归属未知消息。';
+      return { content: [{ type: 'text', text }], structuredContent: res };
     }
 
     if (action === 'list' || action === 'browse' || action === 'search') {
@@ -1457,6 +1581,7 @@ async function handleRequest(request) {
       lastSessionMetaByOvSid.clear();
       turnToolUsage.clear();
       pendingHistoryPointerBySession.clear();
+      hydrateChunkBuffers.clear();
       prewarmManager = new PrewarmManager({ onPersist: (patch) => { if (!stdinClosed) schedulePersist(patch); } });
       recallManager = new RecallManager(prewarmManager);
     }
@@ -1479,45 +1604,83 @@ async function handleRequest(request) {
     if (params.configRevision !== undefined && params.configRevision !== configRevision) {
       throw new Error('OpenViking 配置已变更，请重试。');
     }
+    const pendingItems = Array.isArray(params.pending) ? [...params.pending] : [];
+    if (params.pendingChunk) {
+      const reassembly = reassembleHydratePendingChunk(params.pendingChunk);
+      if (reassembly.status === 'error') {
+        throw new Error(reassembly.error || 'OpenViking 待传分片重组失败。');
+      }
+      if (reassembly.status === 'complete' && reassembly.item) {
+        pendingItems.push(reassembly.item);
+      }
+    }
     captureManager.hydrate({
       sessions: params.sessions || [],
-      pending: params.pending || [],
+      pending: pendingItems,
     });
     const activeScope = connectionScope(currentConfig);
     recallManager.hydrate({
       audits: (params.audits || []).filter((audit) => audit.scope && audit.scope === activeScope),
       prewarms: (params.prewarms || []).filter((pw) => pw && pw.cacheKey && (pw.cacheKey === activeScope || pw.cacheKey.startsWith(activeScope + ':'))),
     });
-    const fullState = Array.isArray(params.sessions) && Array.isArray(params.pending) && Array.isArray(params.sessionPolicies);
-    if (!recallStateHydrated && Array.isArray(params.sessionPolicies)) {
-      if (fullState) sessionPolicies.clear();
-      for (const p of params.sessionPolicies) {
-        if (!p?.sessionId) continue;
-        storeSessionPolicy({
-          sessionId: p.sessionId,
-          recallEnabled: normalizePolicyFlag(p.recallEnabled),
-          captureEnabled: normalizePolicyFlag(p.captureEnabled),
-          updatedAt: Number(p.updatedAt) || 0,
-        });
+    const isRecallReady = params.recallReady !== undefined
+      ? Boolean(params.recallReady)
+      : (Array.isArray(params.sessions) && Array.isArray(params.pending) && Array.isArray(params.sessionPolicies));
+    if (!recallStateHydrated) {
+      if (params.resetPolicies === true || (isRecallReady && params.resetPolicies !== false)) {
+        stagedHydratePolicies = { shouldReset: true, items: [] };
       }
-      // Explicit resets (null) and updates during restore take precedence over the SQLite snapshot.
-      for (const [sid, change] of policyChangesBeforeHydrate) {
-        storeSessionPolicy({ ...getSessionPolicy(sid), ...change });
+      if (!isRecallReady && Array.isArray(params.sessionPolicies) && params.sessionPolicies.length > 0) {
+        if (!stagedHydratePolicies) stagedHydratePolicies = { shouldReset: false, items: [] };
+        stagedHydratePolicies.items.push(...params.sessionPolicies);
       }
+      if (isRecallReady) {
+        const shouldReset = Boolean(stagedHydratePolicies?.shouldReset) || params.resetPolicies === true || params.resetPolicies !== false;
+        if (shouldReset) {
+          sessionPolicies.clear();
+        }
+        const combinedPolicies = [
+          ...(stagedHydratePolicies?.items || []),
+          ...(Array.isArray(params.sessionPolicies) ? params.sessionPolicies : []),
+        ];
+        for (const p of combinedPolicies) {
+          if (!p?.sessionId) continue;
+          storeSessionPolicy({
+            sessionId: p.sessionId,
+            recallEnabled: normalizePolicyFlag(p.recallEnabled),
+            captureEnabled: normalizePolicyFlag(p.captureEnabled),
+            updatedAt: Number(p.updatedAt) || 0,
+          });
+        }
+        // Explicit resets (null) and updates during restore take precedence over the SQLite snapshot.
+        for (const [sid, change] of policyChangesBeforeHydrate) {
+          storeSessionPolicy({ ...getSessionPolicy(sid), ...change });
+        }
+        stagedHydratePolicies = null;
+        recallStateHydrated = true;
+        policyChangesBeforeHydrate.clear();
+      }
+    }
+    if (params.hasMorePending === true) {
+      openPendingHydrateGate();
+    } else if (pendingHydrateGate && params.pendingDone !== true && (Array.isArray(params.pending) || params.pendingChunk)) {
+      // Renew failsafe while background pending batches continue making forward progress.
+      armPendingHydrateFailsafe(pendingHydrateGate);
+    }
+    if (params.pendingDone === true || (params.startup !== false && !params.hasMorePending)) {
+      closePendingHydrateGate();
     }
     if (params.startup !== false && (params.configRevision === undefined || params.configRevision === configRevision)) {
       void captureManager.sweepIdleAndRetry(currentConfig, { startup: true }).then((res) => {
-        if (res.swept) {
-          flushPersistNotification();
+        if (res.swept) flushPersistNotification();
+        if (res.swept || params.pendingDone === true) {
           emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
         }
       });
+    } else if (params.pendingDone === true) {
+      emitStatusSummary(lastHealthSnapshot, { panelChanged: true });
     }
-    if (fullState) {
-      recallStateHydrated = true;
-      policyChangesBeforeHydrate.clear();
-    }
-    return { ok: true, hydrated: true };
+    return { ok: true, hydrated: true, recallReady: recallStateHydrated };
   }
 
   if (params.configRevision !== undefined && params.configRevision !== configRevision) {
@@ -1840,6 +2003,9 @@ async function handleRequest(request) {
           allowColdPeerDuringLateHttp: true,
         });
       }
+      if (['did-turn-end', 'did-session-archived', 'did-native-recovery', 'did-task-state-changed'].includes(params.name)) {
+        await waitForPendingHydration();
+      }
       await captureManager.handleHostEvent(
         currentConfig,
         params,
@@ -1928,6 +2094,7 @@ async function handleRequest(request) {
   }
 
   if (method === 'ov/sweep-capture') {
+    await waitForPendingHydration();
     const result = await captureManager.sweepIdleAndRetry(currentConfig);
     if (result.swept || result.committed) {
       flushPersistNotification();

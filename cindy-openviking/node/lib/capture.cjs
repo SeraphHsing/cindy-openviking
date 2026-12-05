@@ -321,7 +321,9 @@ class CaptureManager {
         this.trackSeen(m.msgKey);
       }
     }
-    this.pending = restored.concat(this.pending);
+    const merged = this.pending.length === 0 ? restored : [...restored, ...this.pending];
+    merged.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
+    this.pending = merged;
   }
 
   trackSeen(key) {
@@ -425,17 +427,21 @@ class CaptureManager {
     const eligible = (item) => scope && item.scope === scope;
     const held = (item) => eligible(item) && item.heldAt > 0;
     const active = (item) => eligible(item) && !(item.heldAt > 0);
+    const unknown = (item) => !item.scope;
     const sessionItems = sid ? this.pending.filter((m) => m.sessionId === sid) : this.pending;
     return {
+      connectionReady: Boolean(scope),
       totalSessions: Array.from(this.sessions.values()).filter(eligible).length,
       totalPendingMessages: this.pending.length,
       totalActivePendingMessages: this.pending.filter(active).length,
       totalHeldMessages: this.pending.filter(held).length,
       totalPausedMessages: this.pending.filter((item) => !eligible(item)).length,
+      totalUnknownPausedMessages: this.pending.filter(unknown).length,
       sessionPendingMessages: sessionItems.length,
       sessionActivePendingMessages: sessionItems.filter(active).length,
       sessionHeldMessages: sessionItems.filter(held).length,
       sessionPausedMessages: sessionItems.filter((item) => !eligible(item)).length,
+      sessionUnknownPausedMessages: sessionItems.filter(unknown).length,
       currentSession: st || null,
     };
   }
@@ -679,7 +685,7 @@ class CaptureManager {
     return body;
   }
 
-  async flushSessionLocked(cfg, sessionId, { retryNow = false, targetMsgKey = '' } = {}) {
+  async flushSessionLocked(cfg, sessionId, { retryNow = false, targetMsgKey = '', targetMsgKeys = null } = {}) {
     const scope = connectionScope(cfg);
     if (!scope || !this.isCurrent(cfg)) return { deliveryError: '连接配置已变更或无法确认，已暂停上传。' };
     const st = this.getSessionState(cfg, sessionId);
@@ -691,6 +697,10 @@ class CaptureManager {
       if (item.sessionId !== sessionId || item.scope !== scope) continue;
       if (targetMsgKey) {
         if (item.msgKey === targetMsgKey) ready.push(item);
+        continue;
+      }
+      if (targetMsgKeys) {
+        if (targetMsgKeys.has(item.msgKey) && !(item.heldAt > 0)) ready.push(item);
         continue;
       }
       if (item.heldAt > 0) continue;
@@ -845,10 +855,60 @@ class CaptureManager {
         return { ok: false, error: '当前连接不可用，或消息已经绑定连接。' };
       }
       target.scope = scope;
-      const state = this.ensureSessionState(target.sessionId, { peerId: target.peerId }, scope);
+      const state = this.ensureSessionState(target.sessionId, target.peerId ? { peerId: target.peerId } : {}, scope);
       this.onPersist({ upsertSessions: [state], upsertPending: [target] });
       return { ok: true };
     });
+  }
+
+  async assignUnknownPending(cfg, sessionId = '') {
+    const scope = connectionScope(cfg);
+    if (!scope || !this.isCurrent(cfg)) {
+      return {
+        ok: false,
+        errorCode: 'CONNECTION_NOT_READY',
+        error: '当前连接尚未就绪，请先在插件设置中配置有效连接凭证，或点击“刷新”重新同步连接状态。',
+      };
+    }
+    const sid = String(sessionId || '').trim();
+    const candidateSids = [];
+    const seenSids = new Set();
+    for (const item of this.pending) {
+      if (item.scope || (sid && item.sessionId !== sid)) continue;
+      if (!seenSids.has(item.sessionId)) {
+        seenSids.add(item.sessionId);
+        candidateSids.push(item.sessionId);
+      }
+    }
+    let assigned = 0;
+    const assignedBySession = new Map();
+    for (const targetSid of candidateSids) {
+      await this.withSessionLock(targetSid, async () => {
+        if (connectionScope(cfg) !== scope || !this.isCurrent(cfg)) return;
+        const matched = this.pending.filter((item) => !item.scope && item.sessionId === targetSid);
+        if (matched.length === 0) return;
+        const keys = new Set();
+        let peerId = '';
+        for (const item of matched) {
+          item.scope = scope;
+          item.nextRetryAt = 0;
+          if (!peerId && item.peerId) peerId = item.peerId;
+          keys.add(item.msgKey);
+        }
+        const st = this.ensureSessionState(targetSid, peerId ? { peerId } : {}, scope);
+        this.onPersist({ upsertSessions: [st], upsertPending: matched });
+        assigned += matched.length;
+        assignedBySession.set(targetSid, keys);
+      });
+    }
+    if (assigned === 0 && (connectionScope(cfg) !== scope || !this.isCurrent(cfg))) {
+      return {
+        ok: false,
+        errorCode: 'CONNECTION_NOT_READY',
+        error: '连接配置已变更，请刷新连接状态后重试。',
+      };
+    }
+    return { ok: true, assigned, assignedBySession };
   }
 
   async discardPendingItem(msgKey) {
@@ -869,6 +929,37 @@ class CaptureManager {
       });
       return { ok: true, deleted: true, sessionId: removed.sessionId };
     });
+  }
+
+  async discardUnknownPending(sessionId = '') {
+    const sid = String(sessionId || '').trim();
+    const candidateSids = [];
+    const seenSids = new Set();
+    for (const item of this.pending) {
+      if (item.scope || (sid && item.sessionId !== sid)) continue;
+      if (!seenSids.has(item.sessionId)) {
+        seenSids.add(item.sessionId);
+        candidateSids.push(item.sessionId);
+      }
+    }
+    const deletedKeys = [];
+    for (const targetSid of candidateSids) {
+      await this.withSessionLock(targetSid, async () => {
+        const removedKeys = [];
+        this.pending = this.pending.filter((item) => {
+          if (!item.scope && item.sessionId === targetSid) {
+            removedKeys.push(item.msgKey);
+            return false;
+          }
+          return true;
+        });
+        if (removedKeys.length > 0) {
+          deletedKeys.push(...removedKeys);
+          this.onPersist({ deletePendingKeys: removedKeys });
+        }
+      });
+    }
+    return { ok: true, deleted: deletedKeys.length };
   }
 
   async commitLocked(cfg, sessionId, { keepRecentCount = 0, reason = 'manual', markArchived = false } = {}) {

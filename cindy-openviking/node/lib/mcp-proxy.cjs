@@ -538,7 +538,7 @@ class McpProxyClient {
         params: {
           protocolVersion: '2025-06-18',
           capabilities: {},
-          clientInfo: { name: 'openviking-memory', version: '1.3.0' },
+          clientInfo: { name: 'openviking-memory', version: '1.3.1' },
         },
       },
       { actorPeerId, timeoutMs },

@@ -14,8 +14,8 @@
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
   },
-  "version": "1.3.0",
-  "releaseNotes": "相较 1.1.0：新增新对话自动召回。改进发送前的召回隔离和冷启动时的策略加载，修复设置页记忆工作台高度和界面设置的保存确认。\n\n相较已上架的 1.0.2：\n1. 优化自动召回热路径与预算分配：默认召回网络预算提升至 1900ms，将预热刷新移出热路径并在搜索及轮次上传提交完成后调度，重启恢复预热索引封顶 5 分钟新鲜窗口，召回热路径期间延后非关键后台探活、队列清扫与历史拉取。\n2. 提升弱网与网关波动稳定性：修复用户空间列举 400 请求与未上传首轮误带去重会话问题；仅按本地计时器判定超时，支持快速 502/503/504（含 Gateway Timeout）及传输错误在剩余预算不少于 800ms 时单次重试与降级。\n3. 修复存储库浏览器空目录及无匹配结果误报格式错误的问题，并将浏览器结果解析拆分为独立模块。",
+  "version": "1.3.1",
+  "releaseNotes": "相较 1.3.0：\n1. 分片渐进式水合与并发门控加固：大库冷恢复按 128 KiB 拆分并支持超长记录分片传输与 UTF-16 代理对安全切分，修复 db.userVersion 版本字段兼容与多批失败重试兜底。\n2. 新增「采集与提交」待投递队列一键批量操作：支持按当前会话/全局视角一键绑定归属未知消息并在后台异步逐批补传，以及带精确计数二次确认的一键清理暂停项；无有效连接时禁用绑定并引导配置或刷新连接状态。\n\n相较 1.1.0：新增新对话自动召回。改进发送前的召回隔离和冷启动时的策略加载，修复设置页记忆工作台高度和界面设置的保存确认。\n\n相较已上架的 1.0.2：\n1. 优化自动召回热路径与预算分配：默认召回网络预算提升至 1900ms，将预热刷新移出热路径并在搜索及轮次上传提交完成后调度，重启恢复预热索引封顶 5 分钟新鲜窗口，召回热路径期间延后非关键后台探活、队列清扫与历史拉取。\n2. 提升弱网与网关波动稳定性：修复用户空间列举 400 请求与未上传首轮误带去重会话问题；仅按本地计时器判定超时，支持快速 502/503/504（含 Gateway Timeout）及传输错误在剩余预算不少于 800ms 时单次重试与降级。\n3. 修复存储库浏览器空目录及无匹配结果误报格式错误的问题，并将浏览器结果解析拆分为独立模块。",
   "entry": "boot.js",
   "launch": "resident",
   "command": "openviking",
@@ -221,7 +221,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "assign_pending", "discard_pending", "set_session_policy", "create_status_page", "remote_subscribe", "discover_active", "multi_device_summary"]
+            "enum": ["list", "browse", "search", "remember", "forget", "commit", "prewarm", "read", "abstract", "overview", "edit_read", "write", "get_tags", "set_tags", "reindex", "add_resource", "add_skill", "task_status", "retry_pending", "assign_pending", "assign_pending_unknown", "discard_pending", "discard_pending_unknown", "set_session_policy", "create_status_page", "remote_subscribe", "discover_active", "multi_device_summary"]
           },
           "sessionId": { "type": "string" },
           "workingDir": { "type": "string" },
@@ -240,6 +240,7 @@
           "recallEnabled": { "type": ["boolean", "null"] },
           "captureEnabled": { "type": ["boolean", "null"] },
           "subscribe": { "type": "boolean" },
+          "count": { "type": "integer", "minimum": 1 },
           "taskId": { "type": "string", "maxLength": 128 },
           "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
         },

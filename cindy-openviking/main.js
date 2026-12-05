@@ -268,10 +268,16 @@ function applyStatusSummary(patch = {}) {
   void syncStatusPageTask(statusSummary, false);
 }
 
+const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+
 function utf8ByteLength(str) {
   const text = String(str || '');
-  if (typeof TextEncoder === 'function') return new TextEncoder().encode(text).length;
-  return unescape(encodeURIComponent(text)).length;
+  if (utf8Encoder) return utf8Encoder.encode(text).length;
+  try {
+    return unescape(encodeURIComponent(text)).length;
+  } catch {
+    return text.length * 3;
+  }
 }
 
 function truncateUtf8(str, maxBytes, suffix = '') {
@@ -1422,6 +1428,218 @@ async function readSessionPolicyRows() {
   }
 }
 
+const HYDRATE_CHUNK_MAX_BYTES = 128 * 1024;
+const HYDRATE_OVERSIZED_PIECE_BYTES = 96 * 1024;
+
+function sliceSafeUtf16(str, maxLen) {
+  if (str.length <= maxLen) return str;
+  let end = maxLen;
+  if (end > 0) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end--;
+  }
+  return str.slice(0, end);
+}
+
+function sliceUtf8StringsByBytes(text, maxBytes) {
+  const slices = [];
+  let start = 0;
+  while (start < text.length) {
+    let lo = start + 1;
+    let hi = Math.min(text.length, start + maxBytes);
+    let best = lo;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (utf8ByteLength(JSON.stringify(text.slice(start, mid))) <= maxBytes) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best < text.length && best - 1 > start) {
+      const prev = text.charCodeAt(best - 1);
+      const next = text.charCodeAt(best);
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        best--;
+      }
+    }
+    slices.push(text.slice(start, best));
+    start = best;
+  }
+  return slices;
+}
+
+function clampCoreItemToBudget(key, item, maxBytes) {
+  if (!item || typeof item !== 'object') return item;
+  if (utf8ByteLength(JSON.stringify(item)) + 1 <= maxBytes) return item;
+  const copy = { ...item };
+  if (key === 'sessions') {
+    if (typeof copy.title === 'string') copy.title = sliceSafeUtf16(copy.title, 512);
+    if (typeof copy.lastError === 'string') copy.lastError = sliceSafeUtf16(copy.lastError, 512);
+    if (typeof copy.workdir === 'string') copy.workdir = sliceSafeUtf16(copy.workdir, 512);
+    if (utf8ByteLength(JSON.stringify(copy)) + 1 > maxBytes) {
+      if (typeof copy.title === 'string') copy.title = sliceSafeUtf16(copy.title, 120);
+      if (typeof copy.lastError === 'string') copy.lastError = sliceSafeUtf16(copy.lastError, 120);
+      if (typeof copy.workdir === 'string') copy.workdir = sliceSafeUtf16(copy.workdir, 120);
+    }
+  } else if (key === 'audits') {
+    if (typeof copy.triggerReason === 'string') copy.triggerReason = sliceSafeUtf16(copy.triggerReason, 512);
+    if (typeof copy.queryPreview === 'string') copy.queryPreview = sliceSafeUtf16(copy.queryPreview, 256);
+    if (Array.isArray(copy.items)) {
+      copy.items = copy.items.slice(0, 10).map((it) => ({ ...it, preview: sliceSafeUtf16(String(it?.preview || ''), 120) }));
+      if (utf8ByteLength(JSON.stringify(copy)) + 1 > maxBytes) copy.items = [];
+    }
+  } else if (key === 'prewarms') {
+    if (typeof copy.blockText === 'string') copy.blockText = sliceSafeUtf16(copy.blockText, 4800);
+    if (typeof copy.lastError === 'string') copy.lastError = sliceSafeUtf16(copy.lastError, 512);
+    if (utf8ByteLength(JSON.stringify(copy)) + 1 > maxBytes && typeof copy.lastError === 'string') copy.lastError = '';
+  }
+  return copy;
+}
+
+function buildCoreHydrateBatches({ sessions, audits, prewarms, sessionPolicies }, revision) {
+  const emptyShell = () => ({ sessions: [], audits: [], prewarms: [], sessionPolicies: [], pending: [] });
+  const whole = { sessions, audits, prewarms, sessionPolicies, pending: [], resetPolicies: true, recallReady: true, configRevision: revision };
+  if (utf8ByteLength(JSON.stringify(whole)) + 64 <= HYDRATE_CHUNK_MAX_BYTES) {
+    return [whole];
+  }
+  const shellBytes = utf8ByteLength(JSON.stringify({
+    ...emptyShell(), resetPolicies: true, recallReady: false, startup: false, hasMorePending: true, configRevision: revision,
+  })) + 32;
+  const maxItemBytes = Math.max(1024, HYDRATE_CHUNK_MAX_BYTES - shellBytes);
+  const batches = [];
+  let current = emptyShell();
+  let batchBytes = shellBytes;
+  const pushBatch = (isFinal = false) => {
+    batches.push({
+      ...current,
+      resetPolicies: batches.length === 0,
+      recallReady: isFinal,
+      startup: false,
+      configRevision: revision,
+    });
+    current = emptyShell();
+    batchBytes = shellBytes;
+  };
+  for (const [key, list] of [['sessions', sessions], ['audits', audits], ['prewarms', prewarms], ['sessionPolicies', sessionPolicies]]) {
+    for (const rawItem of list) {
+      const item = clampCoreItemToBudget(key, rawItem, maxItemBytes);
+      const itemBytes = utf8ByteLength(JSON.stringify(item)) + 1;
+      if (batchBytes > shellBytes && batchBytes + itemBytes > HYDRATE_CHUNK_MAX_BYTES) {
+        pushBatch(false);
+      }
+      current[key].push(item);
+      batchBytes += itemBytes;
+    }
+  }
+  pushBatch(true);
+  return batches;
+}
+
+async function hydratePendingInBackground(epoch, pending, revision) {
+  if (!Array.isArray(pending) || pending.length === 0) return;
+  const shellBytes = utf8ByteLength(JSON.stringify({
+    pending: [], startup: true, pendingDone: true, configRevision: revision,
+  })) + 32;
+  const maxBatchBodyBytes = Math.max(1024, HYDRATE_CHUNK_MAX_BYTES - shellBytes);
+  const requests = [];
+  let current = [];
+  let batchBytes = 0;
+  const flushCurrent = () => {
+    if (current.length > 0) {
+      requests.push({ params: { pending: current }, groupStart: requests.length });
+      current = [];
+      batchBytes = 0;
+    }
+  };
+  for (let i = 0; i < pending.length; i++) {
+    const item = pending[i];
+    const itemJson = JSON.stringify(item);
+    const itemBytes = utf8ByteLength(itemJson) + 1;
+    if (itemBytes > maxBatchBodyBytes) {
+      flushCurrent();
+      const pieces = sliceUtf8StringsByBytes(itemJson, HYDRATE_OVERSIZED_PIECE_BYTES);
+      const id = `${epoch}:${Date.now()}:${i}`;
+      const groupStart = requests.length;
+      for (let idx = 0; idx < pieces.length; idx++) {
+        requests.push({
+          params: { pendingChunk: { id, index: idx, total: pieces.length, slice: pieces[idx] } },
+          groupStart,
+        });
+      }
+      continue;
+    }
+    if (current.length > 0 && batchBytes + itemBytes > maxBatchBodyBytes) {
+      flushCurrent();
+    }
+    current.push(item);
+    batchBytes += itemBytes;
+  }
+  flushCurrent();
+
+  let activeRevision = revision;
+  let revisionRetries = 0;
+  let transientRetries = 0;
+  let sentFinalPendingDone = false;
+  for (let i = 0; i < requests.length; ) {
+    if (configGate.workerEpoch() !== epoch) return;
+    const entry = requests[i];
+    const isLast = i === requests.length - 1;
+    const res = await cindy.node.request({
+      method: 'ov/hydrate',
+      params: {
+        ...entry.params,
+        configRevision: activeRevision,
+        startup: isLast,
+        ...(isLast ? { pendingDone: true } : {}),
+      },
+      timeoutMs: 8000,
+    }).catch(() => null);
+    if (res?.ok && res.result?.hydrated === true) {
+      // Only reset transient retry budget after finishing an entire group (batch or final chunk slice).
+      if (requests[i + 1]?.groupStart !== entry.groupStart) {
+        transientRetries = 0;
+      }
+      if (isLast) sentFinalPendingDone = true;
+      i++;
+      continue;
+    }
+    if (configGate.workerEpoch() !== epoch) return;
+    const latest = await syncConfigToWorker();
+    if (configGate.workerEpoch() !== epoch || (latest && latest.epoch !== epoch)) return;
+    if (!latest) break;
+    if (latest.revision !== activeRevision) {
+      activeRevision = latest.revision;
+      if (++revisionRetries > 8) break;
+      transientRetries = 0;
+      i = entry.groupStart;
+      continue;
+    }
+    if (++transientRetries <= 2) {
+      await new Promise((r) => setTimeout(r, 150 * transientRetries));
+      i = entry.groupStart;
+      continue;
+    }
+    break;
+  }
+  if (!sentFinalPendingDone && configGate.workerEpoch() === epoch) {
+    // Ensure worker never stays blocked on pendingHydrateGate if background chunks exited early.
+    const sendDone = (rev) => cindy.node.request({
+      method: 'ov/hydrate',
+      params: { pending: [], configRevision: rev, startup: true, pendingDone: true },
+      timeoutMs: 8000,
+    }).catch(() => null);
+    const doneRes = await sendDone(activeRevision);
+    if (!doneRes?.ok && configGate.workerEpoch() === epoch) {
+      const latest = await syncConfigToWorker();
+      if (latest && latest.epoch === epoch && configGate.workerEpoch() === epoch && latest.revision !== activeRevision) {
+        await sendDone(latest.revision);
+      }
+    }
+  }
+}
+
 function ensureWorkerHydration() {
   const epoch = configGate.workerEpoch();
   if (workerHydration?.epoch === epoch && workerHydration.state !== 'failed') return workerHydration;
@@ -1450,7 +1668,7 @@ async function initLibraryAndHydrate(epoch) {
     if (!openDb || !openDb.ok) return;
 
     const uvRes = await cindy.library({ op: 'db.userVersion', dbPath: DB_PATH }).catch(() => null);
-    const currentVersion = uvRes && uvRes.ok ? Number(uvRes.userVersion || 0) : 0;
+    const currentVersion = uvRes && uvRes.ok ? (Number(uvRes.version ?? uvRes.userVersion) || 0) : 0;
 
     if (currentVersion < 9) {
       const migrated = await cindy.library({
@@ -1720,12 +1938,27 @@ async function initLibraryAndHydrate(epoch) {
     const snapshot = await syncConfigToWorker();
     if (snapshot?.epoch !== epoch || configGate.workerEpoch() !== epoch ||
       pendingPolicyWrites.length > 0 || policyWriteSeq !== policySeqAtRead) return false;
-    const hydrated = await cindy.node.request({
-      method: 'ov/hydrate',
-      params: { sessions, pending, audits, sessionPolicies, prewarms, configRevision: snapshot.revision },
-      timeoutMs: 8000,
-    });
-    return configGate.workerEpoch() === epoch && hydrated?.ok === true && hydrated.result?.hydrated === true;
+    const coreBatches = buildCoreHydrateBatches({ sessions, audits, prewarms, sessionPolicies }, snapshot.revision);
+    for (let i = 0; i < coreBatches.length; i++) {
+      if (configGate.workerEpoch() !== epoch) return false;
+      const isLastCore = i === coreBatches.length - 1;
+      const hydrated = await cindy.node.request({
+        method: 'ov/hydrate',
+        params: {
+          ...coreBatches[i],
+          startup: isLastCore && pending.length === 0,
+          hasMorePending: isLastCore && pending.length > 0,
+        },
+        timeoutMs: 8000,
+      });
+      if (configGate.workerEpoch() !== epoch || hydrated?.ok !== true || hydrated.result?.hydrated !== true) {
+        return false;
+      }
+    }
+    if (pending.length > 0) {
+      void hydratePendingInBackground(epoch, pending, snapshot.revision);
+    }
+    return configGate.workerEpoch() === epoch;
   } catch {
     // keep running cleanly in memory if library is temporarily unavailable
   } finally {
@@ -2637,6 +2870,13 @@ function buildUiActionConfirmSpec(action, opArgs, config) {
     case 'discard_pending': {
       const msgKey = sanitizeConfirmLabel(opArgs.msgKey, 120) || '(未指定消息)';
       return buildConfirmPrompt(`从待投递队列永久移除消息「${msgKey}」？此操作不可撤销。`, '确认移除', true);
+    }
+    case 'discard_pending_unknown': {
+      const rawCount = Number(opArgs.count);
+      const count = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
+      const scopeLabel = opArgs.sessionId ? '当前会话下' : '全部会话下';
+      const targetText = count > 0 ? ` ${count} 条归属未知的暂停消息` : '所有归属未知的暂停消息';
+      return buildConfirmPrompt(`永久清理${scopeLabel}${targetText}？此操作不可撤销。`, '确认清理', true);
     }
     case 'assign_pending': {
       const endpoint = sanitizeConfirmLabel(config.endpoint || DEFAULT_ENDPOINT, 160);
